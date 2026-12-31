@@ -671,3 +671,21 @@ test("宿主机拒绝比本地记录更小的写者代次", () => {
   kernel.adoptAuthorityEpoch(5);
   assert.throws(() => kernel.adoptAuthorityEpoch(4), { code: "AUTHORITY_LEASE_FENCED" });
 });
+
+test("宿主机关闭时仍有帧到达，不会访问已关闭的数据库", async () => {
+  const gateway = await startGateway({ southHeartbeatIntervalMs: 1 });
+  try {
+    for (let i = 0; i < 20; i++) {
+      const host = await startEnrolledHost(gateway, {
+        ...hostDefaults,
+        agentId: "ag-closing",
+        accountId: ACCOUNT,
+        dbPath: ":memory:",
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      await host.close();
+    }
+  } finally {
+    await gateway.close();
+  }
+});

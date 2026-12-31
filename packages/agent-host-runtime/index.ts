@@ -115,6 +115,7 @@ class SouthConnectionClosed extends Error {
 }
 
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+const CLOSE_TIMEOUT_MS = 500;
 const DEFAULT_KEY_MAX_AGE_MS = 90 * 24 * 60 * 60_000;
 
 export interface AgentHostDaemonHandle {
@@ -243,8 +244,35 @@ export async function startAgentHostDaemon(opts: {
     }
   >();
 
-  const southUrl = (path: "control" | "data"): string =>
-    `${gatewayWsBaseUrl}/southbound/${path}?agentId=${encodeURIComponent(agentId)}`;
+  /** 所有尚未关闭的南向连接，包括正在拨号的；它们的回调都会用到数据库。 */
+  const openSockets = new Set<WebSocket>();
+  const dialSouth = (path: "control" | "data"): WebSocket => {
+    const ws = new WebSocket(
+      `${gatewayWsBaseUrl}/southbound/${path}?agentId=${encodeURIComponent(agentId)}`,
+      { handshakeTimeout: HANDSHAKE_TIMEOUT_MS },
+    );
+    openSockets.add(ws);
+    ws.once("close", () => openSockets.delete(ws));
+    return ws;
+  };
+
+  /** 等到每条连接都不会再有回调。对方不配合关闭握手时直接切断。 */
+  const closeSockets = async (): Promise<void> => {
+    await Promise.all(
+      [...openSockets].map(
+        (ws) =>
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(() => ws.terminate(), CLOSE_TIMEOUT_MS);
+            ws.once("close", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+            ws.on("error", () => {});
+            ws.close();
+          }),
+      ),
+    );
+  };
 
   const signSouthProof = (key: HostKey, pool: SouthboundPoolKind, nonce: string): Promise<string> =>
     signWithHostKey(key, AGENT_JWS_TYPE.southProof, "kid", {
@@ -475,7 +503,7 @@ export async function startAgentHostDaemon(opts: {
 
     dataDialCount += 1;
     const dialPromise = new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(southUrl("data"), { handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
+      const ws = dialSouth("data");
       let welcomed = false;
       const candidateSeq = workerFence.current.activeConnSeq + 1;
       const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
@@ -900,7 +928,7 @@ export async function startAgentHostDaemon(opts: {
     }
 
     const openedControlWs = await new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(southUrl("control"), { handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
+      const ws = dialSouth("control");
       let welcomed = false;
       let handshakeNonce = "";
       let rotationStarted = false;
@@ -1144,8 +1172,7 @@ export async function startAgentHostDaemon(opts: {
     if (acpProvider) {
       await acpProvider.shutdown();
     }
-    controlWs?.close();
-    dataWs?.close();
+    await closeSockets();
     await runtime.dispose();
     try {
       db.close();
