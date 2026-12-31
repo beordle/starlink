@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.2（在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
+- **文档版本**：v6.3（在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -24,7 +24,7 @@
 9. [`Starlink-Forward` 多集群反向隧道织网：`1+0` 按需建连、`N/R` 机群防雪崩、四级流控、Redis 回滚免疫、`105s` 优雅摘流与 BYOM 安全规范](#9-南向控制数据双通道反向连接与-agent-endpoint-安全规范)
 10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#35）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
 11. [基于 `Effect v4` 的传输无关 `Layer` 架构、JS 控制面/数据面性能纪律与五层全自动化测试基座](#11-基于-effect-ts-的可替换-layer-架构与五层全自动化测试基座学习-t3code-工程精髓)
-12. [全量协议一致性与故障注入验收矩阵（`T01–T158` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t158与收敛研发优先级)
+12. [全量协议一致性与故障注入验收矩阵（`T01–T168` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t168与收敛研发优先级)
 
 ---
 
@@ -109,7 +109,7 @@ Starlink 需要一套面向移动端 App（主消费端）及 Web / Desktop 的*
 - **从 `Starlink-Forward` 完整吸收并已在 `packages/tunnel-forward` 落地跑绿的五大生产机制**：
   1. **`1` 常驻 `Control/Notify` + `0..1` 按需单飞合并 `Data/Forward`（`OnDemandForwardPool`，`VF1`）**：99% 静默在线机器仅维持 **1 条** 极轻 `Control` 连接（省去闲置机器双倍 FD 与心跳开销）；当活跃 `Run` 启动流式输出或外部请求命中 `/a/{agentId}/*` 时，通过 `ENSURE_FORWARD_TUNNEL` 单飞合并拨号（100 个并发冷请求仅触发 **1 次** `Forward` 握手，部分调用方取消不误杀共享拨号，全部取消不留空转连接），活跃流归零后按 **`60s ± 20%`** 抖动空闲自动释放且**不计入退避失败次数**；
   2. **`N/R` 机群首波重连散列、`60s + 2 Pongs` 稳定度重置与双层令牌桶准入（`TunnelBackoffController` + `LayeredGatewayAdmissionGate`，`VF2`）**：拒绝“握手成功即清零 `failures`”的经典闪断风暴陷阱，要求连续 `READY >= 60s` 且收到 `>= 2` 次合法 `Pong` 才清零退避计数；`50,000` 台断连机器按 `W >= N / R` 独立种子均匀铺开，配合服务端 `Retry-After`（秒数或 HTTP-date，不受客户端本地 `cap` 截断）与 `429`（单租户桶）/ `503`（连接池握手前+注册后双桶）；
-  3. **零 Fiber 分配四级流控与断链零自动重放（`FourTierStreamMux` + `PodMemoryBudget`，`VF3 / VF4`）**：`16KiB` 帧切片 + 交互流 `3:1` 加权字节轮转（大文件批流不饿死终端交互）+ 单流 `64KiB` 阻塞满 `5s` 独立 `RST(SLOW_CONSUMER)` + 单隧道 `2MiB` + 单 Pod `512MiB`（`80%` 停止新批流，`<= 65%` 持续 `30s` 恢复）；物理隧道中途断开对已发上线的 `OPEN` **自动重放次数恒为 `0`**，确定性返回 `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`，交由 `AMG` `getMailboxCommandOutcome / command_receipts` 幂等裁决；
+  3. **零 Fiber 分配四级流控与断链零自动重放（`FourTierStreamMux` + `PodMemoryBudget`，`VF3 / VF4`）**：`16KiB` 帧切片 + 交互流 `3:1` 加权字节轮转（大文件批流不饿死终端交互）+ 单流积压有上限，读得慢就反压到对端，停滞满 `120s` 才独立 `RST(SLOW_CONSUMER)` + 单隧道 `2MiB` + 单 Pod `512MiB`（`80%` 停止新批流，`<= 65%` 持续 `30s` 恢复）；物理隧道中途断开对已发上线的 `OPEN` **自动重放次数恒为 `0`**，确定性返回 `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`，交由 `AMG` `getMailboxCommandOutcome / command_receipts` 幂等裁决；
   4. **多集群 `(clusterId, gatewayId, bootId, connId)` 四元组目录、心跳 `0` Redis 写与 Redis 回滚免疫（`MultiClusterDirectory` + `WorkerActiveConnectionFence`，`VF5 / VF6`）**：网关按进程续租 `(gatewayId, bootId)`（`SIGKILL` 重启换新 `bootId` 即刻使旧路由失效），Worker `20s ± 10%` 双向心跳完全在网关内存闭环（**`0` 次 Redis 写**），断连走 `(gatewayId, bootId, connId)` 条件 CAS 注销；Worker 本地通过单串行点先切 `activeConnSeq` 再发注册，即使 Redis 主从切换把路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A`），`A` 仍 `100%` 拒绝新 `OPEN(STALE_ROUTE)` 并触发 `B` 自愈覆盖路由；
   5. **K8s `105s` 四阶段幂等摘流、BYOM 签名握手与开流门禁（`PodDrainStateMachine` + `ByomSecurityGate`，`VF7 / VF8 / VF9`）**：`preStop` 与 `SIGTERM` 共享同一幂等 `DRAINING` 截止线（`0s` 摘除 `readiness` 拒新升级/新 `OPEN` → `0~30s` 按活跃连接分批下发 `(earliestRedialAtMs, spreadMs, hardCloseAtMs)` → `30~75s` 排空存量流 → `75~90s` 对残余流发 `DRAIN_DEADLINE` 并 CAS 注销，留足 `15~30s` 安全裕量早于 `105s` `SIGKILL`）；BYOM 拨号须以 Host 私钥签名网关下发的一次性 `nonce`（§6.6），`ByomSecurityGate` 拦截跨租户 `OPEN` 与客户端指定内网 Pod IP（防 SSRF），且审计日志零密钥/零票据/零命令与终端载荷泄露。
 
@@ -130,7 +130,7 @@ flowchart TB
     subgraph CloudGW["云端轻网关集群 (apps/agent-gateway · 纯 TS + 传统 Redis · 零聊天历史库)"]
         TicketAuth["HTTP 票据端 (POST /v1/ws-tickets)\n10s 一次性 wsTicket + 逐 RPC Scope 鉴权"]
         North["北向多 Agent 汇聚层 (/ws/client)\n按 agentId 独立维护 STATE_SYNCWAIT + Wire 压缩"]
-        EndpointGW["Agent Endpoint 网关 (/a/{agentId}/*)\nendpoint_allowlist 白名单 + 禁 HTML 防同源 XSS + 4MiB 缓冲上限"]
+        EndpointGW["Agent Endpoint 网关 (/a/{agentId}/*)\nendpoint_allowlist 白名单 + 禁 HTML 防同源 XSS + 边收边转、按额度流控"]
         Redis[("传统 Redis\n在线路由 + connectionGeneration\nheadPts 心跳水位 + 设备焦点态 + 一次性 Ticket")]
         Mailbox[("单表 mailbox_commands\n(原子 claimed 领取/撤回 + 消费置 command_json=NULL 留 30d 幂等键)")]
         LeaseSvc["AgentRegistry & AuthorityLease\n(号段高水位持久化 + 跨实例单写者租约)"]
@@ -1678,7 +1678,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 ### 9.2 `1 + 0` 常驻控制 / 按需数据双池架构与单飞合并（`OnDemandForwardPool`，`T09 / VF1 / VF10`）
 1. **稳态 `1 + 0` 连接模型**：
    - **`Control / Notify WSS`（`/southbound/control`，常驻 `1` 条）**：承载 `Mailbox` 领取、增量同步 RPC、审批与中断、`SOUTH_COMMITTED_BATCH` / `SOUTH_PUSH_SIGNALS` + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)`**、双向 `20s ± 10%` `SOUTH_PING/PONG` 以及 `ENSURE_FORWARD_TUNNEL` 唤醒信令；
-   - **`Data / Forward WSS`（`/southbound/data`，静默期 `0` 条，按需拉起）**：专职承载 `Agent Endpoint` HTTP/API/MCP/文件流多路复用子流（`FWD_STREAM_*`）与高频终端旁路流（`DATA_OUTPUT_CHUNK`）。静默在线机器占 `0` 条 `Forward` 连接；当 `EffectWorker` 启动活跃 `Run` 或网关收到 `/a/{agentId}/*` 请求时按需单飞拉起，所有活跃流结束且静默满 **`60s ± 20%`**（`[48s, 72s]`）后自动优雅关闭回 `0` 条（正常空闲关闭绝不计入退避失败计数）。
+   - **`Data / Forward WSS`（`/southbound/data`，静默期 `0` 条，按需拉起）**：专职承载 `Agent Endpoint` HTTP/API/MCP/文件流多路复用子流（`FWD_STREAM_*`）与高频终端旁路流（`DATA_OUTPUT_CHUNK`）。静默在线机器占 `0` 条 `Forward` 连接；当 `EffectWorker` 启动活跃 `Run` 或网关收到 `/a/{agentId}/*` 请求时按需单飞拉起，所有活跃流结束且静默满 **`60s ± 20%`**（`[48s, 72s]`）后自动优雅关闭回 `0` 条（正常空闲关闭绝不计入退避失败计数）。**空闲关闭只由网关决定**：只有网关知道是否正要开流，若 Host 也自行计时关闭，就会与网关开流相撞而返回 `502`。Host 主动拨出的连接同样登记进 `OnDemandForwardPool` 计时；Host 仅在收到 `FWD_DRAIN` 且存量流全部结束后主动关闭。
 2. **单飞拨号合并与取消隔离（`VF1`）**：
    - 同一 `agentId` 冷态下并发到达 100 个请求时，`OnDemandForwardPool` 通过 `Effect` `Semaphore(1) + Deferred` 合并为 **唯一 `1` 次** `ENSURE_FORWARD_TUNNEL` 拨号；
    - 单个等待者超时取消仅递减 `pendingWaiters`，只要仍有其他等待者或活跃流，共享拨号继续完成；仅当**全部**等待者均已取消且 `activeStreams === 0` 时，才中断在途拨号（或即刻释放刚建好的空连接），绝不留下无人消费的幽灵连接。
@@ -1688,25 +1688,44 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 2. **退避重置铁律（严禁“连上即清零”）**：仅当连接连续保持 `READY >= 60s` **且** 累计收到 `>= 2` 次 nonce 匹配的合法 `Pong` 时，才将 `failures` 清零为 `0`；若升级成功后 `1~59s` 内闪断，必须递增 `failures` 指数退避。
 3. **服务端 `Retry-After` 硬下限与双层准入**：支持解析秒数或 HTTP-date 格式 `Retry-After` 及 `DRAIN(earliestRedialAtMs, spreadMs)`，客户端本地 `capMs` **绝不截断**服务端下发的退避下限；网关侧按 **单租户桶（超限返 `429`）+ 池级握手前/注册后双桶（超限返 `503 + Retry-After`）** 分级保护，噪声租户重连绝不挤占其他租户配额。
 
-### 9.4 零 Fiber 分配四级流控、慢消费者单流熔断与断链零自动重放（`VF3 / VF4`）
+### 9.4 零 Fiber 分配四级流控、反压与断链零自动重放（`VF3 / VF4`）
 1. **四级硬内存配额与加权字节轮转（`FourTierStreamMux` + `PodMemoryBudget`）**：
-   - **切片层**：所有 `FWD_STREAM_DATA` 按 **`<= 16 KiB`** 切片交织发送，`interactive / endpoint_http` 流与 `batch` 文件流按 **`3 : 1` 量子加权轮转**，大文件下载绝不饿死终端交互或控制信令；
-   - **单流层（`<= 64 KiB`）**：单流待发积压触顶或下游信用归零持续满 **`5,000ms`** 无写进展时，`sweepSlowConsumersSync` 仅对该慢流发 `FWD_STREAM_RST(SLOW_CONSUMER)` 并立即归还配额（健康空闲 `0` 积压流永不误判为慢消费者）；
-   - **单隧道层（`<= 2 MiB`，`<= 64` 并发流）** 与 **单 Pod 层（`<= 512 MiB`）**：Pod 流缓冲达 **`80%`** 立即锁存拒绝新 `batch` 流（优先保交互流），回落至 **`<= 65%` 并持续稳定 `30s`** 后解除锁存（迟滞防抖）。
+   - **切片层**：流数据按 **`<= 16 KiB`** 切片交织发送，`interactive / endpoint_http` 流与 `batch` 文件流按 **`3 : 1` 量子加权轮转**，大文件下载绝不饿死终端交互或控制信令；
+   - **单流层**：每个方向各有 `256 KiB` 接收额度和 `<= 64 KiB` 待发积压。接收方把数据**真正交给下游之后**才归还额度；额度用完，发送方停止读取自己的来源，于是慢客户端会一路反压到 Agent 上的服务，数据不在网关堆积；
+   - **读得慢不是错误**：只要仍有进展就一直保持。单流额度用尽且持续 **`120s`** 毫无进展时，才仅对该流发 `RESET(SLOW_CONSUMER)`（没有积压的空闲流，例如安静的 SSE，永不因此重置）。原先的 `5s` 会切断暂停播放的视频和切到后台的手机；
+   - **单隧道层（`<= 2 MiB` 待发，`<= 64` 并发流）** 与 **单 Pod 层（`<= 512 MiB`）**：Pod 配额在**开流时**按单流上限（`256 + 64 KiB`）一次预留、关流时归还，因此已打开的流不会中途因 Pod 内存不足失败；预留不到即以可重试的 `503` 拒绝新流。预留达 **`80%`** 立即锁存拒绝新 `batch` 流（优先保交互流），回落至 **`<= 65%` 并持续稳定 `30s`** 后解除锁存（迟滞防抖）。
 2. **断链零自动重放与 `SOUTH_PUB_ACK` 半开黑洞保护（`VF4 / VF7 / VF10`）**：
-   - 物理隧道在 `FWD_STREAM_OPEN` 已发出后断开时，网关代理层**自动重放次数恒为 `0`**：未获 `OPEN_OK` 返 `OUTCOME_UNKNOWN(retryable=false)`，已流式传输部分字节返 `STREAM_INTERRUPTED(retryable=false)`；
+   - 物理隧道在 `OPEN` 已发出后断开时，网关代理层**自动重放次数恒为 `0`**：未收到响应头返 `OUTCOME_UNKNOWN(retryable=false)`；响应头已转给调用方的，状态码无法再改，直接切断该连接，调用方据此得知响应不完整（`STREAM_INTERRUPTED`）；
    - `AgentHostDaemon` 开启 `deferPublicationAck: true`：**`sync_state.published_pts` 与 `push_outbox.dispatched` 仅在收到网关返回的 `SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 后才推进落盘**；若遇 NAT 静默丢包导致 TCP 半开黑洞（`ws.send` 写入死内核缓冲区但对端未收），双向 `20s ± 10%` `SOUTH_PING/PONG` 在连续 **2 次** 未收到匹配 nonce 的 `Pong`（约 `40s`）后主动掐断半开连接，重连握手 `SOUTH_WELCOME` 后自动重刷未获 `SOUTH_PUB_ACK` 的 `pts` 批次与高优审批系统 Push，实现**半开黑洞下零丢消息、零漏锁屏通知**。
 
 ### 9.5 Redis 主从回滚免疫（`A -> B -> A`）、K8s `105s` 优雅摘流与 BYOM 安全门禁（`VF5 / VF6 / VF8 / VF9`）
 1. **四元组路由与 Redis 回滚自愈（`VF5 / VF6`）**：
    - 路由键保存完整 `(clusterId, gatewayId, bootId, connId, workerBootId, workerConnSeq)`；网关进程以 `30s` TTL 独立续租 `(gatewayId, bootId)`（崩溃重启换新 `bootId` 即刻淘汰旧路由），Worker 心跳 **`0` 次 Redis 写**；
-   - Worker 本地由 `WorkerActiveConnectionFence` 单串行点管理活跃连接：切换至新连接 `B(seq=2)` 后，即便 Redis 主从故障切换将目录回滚至仍未关闭的旧连接 `A(seq=1)`，Worker 对落到 `A` 上的新 `FWD_STREAM_OPEN` **100% 拒绝返回 `STALE_ROUTE(activeWorkerConnSeq=2)`** 并立即触发 `B` 重新注册自愈路由，旧连接 `A` 仅排空存量流后退出。
+   - Worker 本地由 `WorkerActiveConnectionFence` 单串行点管理活跃连接：切换至新连接 `B(seq=2)` 后，即便 Redis 主从故障切换将目录回滚至仍未关闭的旧连接 `A(seq=1)`，Worker 对落到 `A` 上的新 `OPEN` **100% 拒绝返回 `STALE_ROUTE(activeWorkerConnSeq=2)`** 并立即触发 `B` 重新注册自愈路由，旧连接 `A` 仅排空存量流后退出。
 2. **K8s `terminationGracePeriodSeconds: 105` 四阶段幂等摘流（`PodDrainStateMachine`，`VF8`）**：
    - `preStop` 与 `SIGTERM` 共用幂等 `initiateDrain(nowMs)`（重复触发绝不重置截止时间）：**`0s`** `/healthz` 立即返 `503` 摘除 LB `readiness` 并拒绝一切新 WS 升级与新 `OPEN`；**`0~30s`** 按活跃连接分批下发 `SOUTH_DRAIN / FWD_DRAIN(earliestRedialAtMs, spreadMs, hardCloseAtMs)`（`0` 活跃流空闲连接即刻释放）；**`30~75s`** 仅服务存量流；**`75~90s`** 对未完结残余流显式发 `DRAIN_DEADLINE`、关闭全部 Socket 并执行 CAS 注销，留足 **`15~30s`** 安全余量早于 K8s `105s` `SIGKILL`。
 3. **南向身份与 `Agent Endpoint` 安全红线（`T19 / B8 / B17 / B25 / VF9`）**：
    - **南向身份（v6.2 起见 §6.6）**：Control 与 Data 连接都由 Host 用登记过的私钥签名网关下发的一次性 `nonce`，账号由登记记录得出。v6.0 的 `HMAC-SHA256` 拨号票据已删除；
    - **开流门禁（`ByomSecurityGate`）**：**严禁客户端请求头/参数指定内网 Pod IP 或任意拨号目标**（`ARBITRARY_TARGET_FORBIDDEN` 防 SSRF），**严禁跨租户复用同一 Worker 隧道开流**（`AUTH_FORBIDDEN`），安全审计日志强制剥离一切密钥、原始票据、命令正文、终端输入输出与文件块；
    - **一期 `Agent Endpoint`（`/a/{agentId}/{subpath}`）禁 HTML 防同源 XSS + 未鉴权前置拦截**：未授权/越权/SSRF 请求在唤醒按需 `Forward` 隧道**之前**即 `403` 拦截（攻击者无法借无效请求唤醒闲置机器）；POSIX 路径归一化拦截 `..`，上游返回 `text/html` 或 `application/xhtml+xml` 一律拦截返 `406 HTML_REQUIRES_PREVIEW_ORIGIN` 并强制 `Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`；Host 侧 ACP `fs/read_text_file` 与 `fs/write_text_file` 强制 `fs.realpathSync` 工作区沙箱校验（`B25`）。
+
+### 9.6 `Agent Endpoint` 流式转发与传输接口（v6.3，`T159–T168`）
+
+**转发对象**：Host 以 `--endpoint-origin` 指定本机的一个 HTTP 服务，`/a/{agentId}/{subpath}` 的请求都转给它；地址只由机器主人配置，调用方无法指定。未配置时返回 `404`。
+
+1. **边收边转，任何一段都不攒完整正文**：请求体与响应体都不设总大小上限，内存只受 §9.4 的额度约束。响应头一到就转给调用方，SSE 因此能立即建立。
+2. **时限**：拨号 `5s`；请求体发完后等待响应头 `60s`；之后不限总时长，只受 `120s` 停滞规则约束。请求在开始时鉴权一次，因此**单条流最长 `1h`**，到期切断，调用方带新令牌重连。解绑或吊销 Agent 仍然立即切断全部流。
+3. **取消**：任何一端离开（调用方断开、服务报错、隧道断开、凭证吊销）都立即结束这条流，并通知另一端停止读取和计算；其他流不受影响。
+4. **WebSocket 升级**：`Upgrade: websocket` 经同一条流转发，`101` 之后两个方向都是原始字节，网关不解析帧。其他协议的升级一律拒绝。
+5. **请求头**：逐跳头、`Authorization`、`Cookie`、`X-Forwarded-*` 与 `X-Starlink-*` 不转给 Agent，访问令牌不离开网关。响应中的 `Set-Cookie`、`Clear-Site-Data`、`Strict-Transport-Security`、`Service-Worker-Allowed`、`Alt-Svc` 会影响所有 Agent 共用的主域名，一律去掉。§9.5 的禁 HTML 与安全响应头不变，在转出响应头之前判定。
+6. **尚不支持**：浏览器直接打开 Agent 上的网页。主域名禁止返回 HTML，浏览器也无法给 WebSocket 附带 `Authorization`；两者都要等独立预览域名（`*.starlink-preview.net`）接入实时网关。
+
+**传输接口（`packages/tunnel-forward/transport.ts`）**：上层只依赖 `TunnelConnection`，它提供三样东西：可靠有序、各自独立流控、可单独取消的双向流；按序送达的短消息；连接断开事件。每条流的两个方向都先送一个头，再送字节。帧格式、额度记账、心跳都是具体传输的内部细节，不得出现在接口里。
+
+- **WebSocket（当前唯一实现）**：短消息走文本帧（JSON），流走二进制帧：`类型(1) | 流编号(4，大端) | 内容`，类型为 `OPEN / ACCEPT / DATA / CREDIT / FIN / RESET`。正文不再经过 Base64 与 JSON。两端每 `20s` 互发 `Ping`，`45s` 没有收到任何数据即断开。超出额度或违反帧顺序的对端会被断开整条连接。
+- **QUIC（将来）**：流、流控、取消和保活都由 QUIC 自带，实现只需把头写在流的开头，上层不改。WebSocket 须一直保留，因为部分网络会封锁 UDP。
+
+**版本约束**：`DATA_HELLO` 与 `DATA_WELCOME` 携带 `streamProtocol`，两端一致才能开流，不做多版本兼容；不一致时开流返回 `ENDPOINT_PROTOCOL_MISMATCH`，提示升级宿主机，实时输出与 Control 连接不受影响。
 
 ---
 
@@ -1741,7 +1760,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 | 25 | 只传 `{ log, ids }` 最小恢复范围误释放后发 `awaiting_handoff` 预约；`11KiB` 长会话标题击穿固定摘要预留使分批恢复持续报错；全文查询未本地复算正文哈希漏检末尾单字符变化或跨代拼接；旧客户端打开 `user_version=410` 新库将其回写降级为 `409` | `ExpectedRecoveryScope` 五字段必填且缺省类别按 `[]` 零授权核验；全拆批路径采用 SQLite `SAVEPOINT` + 队首提升后 `JSON.stringify(finalEvents)` 精确字节回退（配 `16KiB` 标题上限）；全读路径校验身份/代次并本地复算 UTF-8 长度与 SHA-256；三端 SQLite 前置拦截 `user_version > 409` 回滚保原标记 | `T118–T121` |
 | 26 | 100 个并发冷请求同时打向静默 Agent 引发 100 条 `Data WSS` 建链风暴；或闲置 10 万台机器常驻双连接耗尽网关内存 | `1+0` 稳态模型 + `OnDemandForwardPool` 单飞 `Deferred` 合并为 **1 次** `Forward` 握手（部分取消不杀拨号，全取消即刻释放），流归零后 `60s ± 20%` 空闲自动关闭且不记退避失败 | `VF1, VF10` |
 | 27 | 网关节点故障断开 `50,000` 台机器引发 `t=0` 同步重连雪崩；或“握手成功即清零 `failures`”导致升级后 `1s` 闪断无限高频重锤网关 | `W >= N / R` 首波独立种子均匀散列 + 连续 `READY >= 60s` 且 `>= 2` 次合法 `Pong` 才重置退避计数 + `Retry-After` 下限不截断 + `429` 租户 / `503` 池双层令牌桶 | `VF2` |
-| 28 | 单个慢速终端/HTTP 调用方不读数据拖垮同隧道其他交互流与网关 Pod 内存；或隧道中途断链代理层盲目自动重放导致副作用执行两次 | 同步零 Fiber 分配 `FourTierStreamMux`（`16KiB` 切片、`3:1` 交互优先轮转、`64KiB / 5s SLOW_CONSUMER` 单流独立重置、`2MiB` 隧道 / `512MiB` Pod `80%->65%×30s` 削峰）；断链**零自动重放**返 `OUTCOME_UNKNOWN / STREAM_INTERRUPTED` | `VF3, VF4` |
+| 28 | 单个慢速终端/HTTP 调用方不读数据拖垮同隧道其他交互流与网关 Pod 内存；或隧道中途断链代理层盲目自动重放导致副作用执行两次 | 同步零 Fiber 分配 `FourTierStreamMux`（`16KiB` 切片、`3:1` 交互优先轮转、读得慢则反压到对端、停滞 `120s` 才单流重置、`2MiB` 隧道 / `512MiB` Pod `80%->65%×30s` 削峰）；断链**零自动重放**返 `OUTCOME_UNKNOWN / STREAM_INTERRUPTED` | `VF3, VF4` |
 | 29 | 网关 `SIGKILL` 崩溃未来得及清路由表；百万心跳打爆 Redis 写入；或 Redis 主从切换把路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A` 双活脑裂） | `(clusterId, gatewayId, bootId, connId)` 四元组 + 网关进程独立 `(gatewayId, bootId)` 租约（心跳 **`0` 次 Redis 写**）；Worker `WorkerActiveConnectionFence` 单串行点拒收 `A` 上 `100%` 新 `OPEN(STALE_ROUTE)` 并触发 `B` 自愈覆盖路由 | `VF5, VF6` |
 | 30 | NAT 静默丢包导致 `Control WSS` 半开黑洞，Host `ws.send` 写入死内核缓冲区即提前推进 `published_pts` 与 `push_outbox.dispatched=1` 永久吞掉手机锁屏审批通知 | `SOUTH_WELCOME` 后才挂载监听器 + `deferPublicationAck: true`（仅收到网关 `SOUTH_PUB_ACK` 才推进水位）+ 双向 `20s ± 10%` `SOUTH_PING/PONG` 满 2 次丢 `Pong` 强断半开连接并自动重连补发 | `B32, VF7, VF10` |
 | 31 | K8s 滚动升级时 `preStop` 与 `SIGTERM` 重复重置截止时间，或瞬间踢断所有长连接引发重连尖峰与在途流大面积报错 | `105s` 四阶段幂等 `PodDrainStateMachine`（`0s` 摘除 `readiness` 拒新流 → `0~30s` 分批 `DRAIN` 抖动迁移 → `30~75s` 排空存量流 → `75~90s` `DRAIN_DEADLINE` 收尾早于 `105s` `SIGKILL`） | `VF8` |
@@ -1870,7 +1889,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ---
 
-## 12. 协议一致性验收矩阵（T01–T158）与收敛研发优先级
+## 12. 协议一致性验收矩阵（T01–T168）与收敛研发优先级
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
@@ -2036,6 +2055,16 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T156** | **解绑 Agent 或更换密钥时，Cell 内失效广播丢失** | 持旧凭证的连接最迟 `30s` 断开；Host 收到 `4403` 后不再重连，本地数据保留 |
 | **T157** | **控制面数据库不可用时 Host 重连** | 以可重试错误关闭，Host 退避重试，不清除密钥、不要求重新配对 |
 | **T158** | **缺少 `agent.manage` 的用户令牌批准配对；用户令牌调用启动接口；编排方令牌操作 `local_hosted` Agent；Host 凭证换取 `wsTicket`** | 全部拒绝，且无状态变化 |
+| **T159** | **响应体远大于全部缓冲，调用方读到一半停下** | Agent 上的服务随之停止产出，网关占用不超过单流额度；恢复读取后逐字节完整 |
+| **T160** | **SSE 服务先发响应头，隔一段时间才发第一条事件** | 调用方立即收到响应头，每条事件到达即转出 |
+| **T161** | **上传远大于额度的请求体，服务边读边处理** | 全程流式送达，不再有 `2 MiB` 上限 |
+| **T162** | **调用方在下载中途断开** | Agent 上的请求随即中止，流与配额归还，隧道继续服务其他流 |
+| **T163** | **响应头送出前 / 送出后隧道断开** | 分别返回 `OUTCOME_UNKNOWN` 与切断响应，均不重放 |
+| **T164** | **一条流完全不读，其他流同时传输** | 其他流全部完成；停滞满 `120s` 仅该流被重置 |
+| **T165** | **经隧道升级 WebSocket，双向收发后关闭** | 消息完整，任一端关闭后另一端随即关闭 |
+| **T166** | **Agent 上的服务返回 `Set-Cookie`；调用方携带 `Authorization` 与 `Cookie`** | 均不越过网关 |
+| **T167** | **Host 主动拨出的 Data 连接长期闲置** | 由网关关闭，不计入退避；关闭前到达的请求不受影响 |
+| **T168** | **两端 `streamProtocol` 不一致** | 开流返回 `ENDPOINT_PROTOCOL_MISMATCH`，实时输出照常 |
 
 ### 12.2 `Effect v4` 真多进程 + `Starlink-Forward` 故障注入与异步对抗实测矩阵（`@starlink/workspace` 实测全绿）
 
@@ -2054,7 +2083,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | --- | --- | --- |
 | **VF1** | `100` 个并发冷 `Attach` 请求（`40` 个中途超时取消、`60` 个等待完成）及全取消与空闲回收（`TestClock`） | 单飞合并为 **`1` 次** `Forward` 拨号，`60` 个未取消请求全部成功；全取消 `0` 残留空连接；流归零后 `60s ± 20%` 自动关闭且 `failures === 0` |
 | **VF2** | `50,000` 台断连机器 `N/R` 重连风暴（`R = 1,000/s`）、`<60s` 闪断重置陷阱与 `429/503` 令牌桶 | `50s` 窗口内每秒桶峰值 `<= 1,150/s`（零 `t=0` 同步尖峰）；仅 `>=60s + >=2 Pongs` 清零退避；噪声租户 `429` 不影响安静租户 |
-| **VF3** | 单慢速终端消费者（`0` 信用卡满 `64KiB` 持续 `>5s`）与健康交互流同跑 | 健康流按 `16KiB` 切片零阻塞持续排空；满 `5s` 仅慢流收到 `SLOW_CONSUMER` 重置并全额释放 `64KiB` 配额 |
+| **VF3** | 单慢速终端消费者（`0` 额度卡满 `64KiB`，停滞时限设为 `5s`）与健康交互流同跑 | 健康流按 `16KiB` 切片零阻塞持续排空；停滞期满仅慢流收到 `SLOW_CONSUMER` 重置并全额释放配额 |
 | **VF4** | 任务进行中 `Forward` 物理隧道突然断开（未获 `OPEN_OK` vs 已传输 `16KiB`） | 代理层**自动重放次数 `= 0`**，分别显式返回 `OUTCOME_UNKNOWN` 与 `STREAM_INTERRUPTED` 并释放全部 Pod 配额 |
 | **VF5** | 网关进程 `SIGKILL` 崩溃未注销路由，同 `gatewayId` 重启获得新 `bootId` | 旧 `(gatewayId, oldBootId)` 进程租约失效，`resolveRoute` 立即拒绝陈旧四元组路由，零黑洞误投 |
 | **VF6** | `1,000` 次心跳写压测 + Redis 主从故障切换导致路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A`） | `1,000` 次心跳 **`0` 次 Redis 写**；`WorkerActiveConnectionFence` 拒收 `A` 上 `100%` 新 `OPEN(STALE_ROUTE)` 并自动修复目录回 `B` |
