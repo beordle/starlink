@@ -1,5 +1,5 @@
 /**
- * 升级（规范 §5.4）：旧网关让位，协议版本检查，宿主机排空与数据独占，App 升级后解锁。
+ * 升级（规范 §5.5）：旧网关让位，协议版本检查，宿主机排空与数据独占，App 升级后解锁。
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -73,7 +73,7 @@ const setUp = async (t: TestContext) => {
   return { dir, users, gateway, started, startHost, openPhone, close };
 };
 
-test("更新的网关迁移控制库后，旧副本拒绝写入、摘除就绪并断开全部连接", async (t) => {
+test("T171：更新的网关迁移控制库后，旧副本拒绝写入、摘除就绪并断开全部连接", async (t) => {
   const { gateway, startHost, openPhone } = await setUp(t);
   await startHost();
   const phone = openPhone();
@@ -85,7 +85,7 @@ test("更新的网关迁移控制库后，旧副本拒绝写入、摘除就绪�
   assert.equal((await fetch(`${gateway.httpBaseUrl}/healthz`)).status, 503);
 });
 
-test("协议版本：支持当前与上一个版本；太旧的要求升级，太新的稍后重试", async (t) => {
+test("T173：协议版本：支持当前与上一个版本；太旧的要求升级，太新的稍后重试", async (t) => {
   const supported = { min: 2, max: 3 };
   for (const version of [2, 3]) assertSupportedProtocol(version, supported);
   const refusals = [
@@ -119,7 +119,7 @@ test("协议版本：支持当前与上一个版本；太旧的要求升级，�
   assert.deepEqual(await south.closed, { code: 1013, reason: "PROTOCOL_VERSION_TOO_NEW" });
 });
 
-test("排空：不启动新任务，等正在执行的结束；期间照常收指令，留给接替的进程", async (t) => {
+test("T172：排空：不启动新任务，等正在执行的结束；期间照常收指令，留给接替的进程", async (t) => {
   const { started, startHost, openPhone, close } = await setUp(t);
   const old = await startHost();
   await assert.rejects(startHost(), { code: "HOST_DATA_IN_USE" });
@@ -177,7 +177,7 @@ test("排空：不启动新任务，等正在执行的结束；期间照常收�
   assert.equal(next.kernel.getRunStatus("r1"), "completed");
 });
 
-test("App 升级后认识了当初拦下它的事件，自动解锁；仍不认识则保持锁定", async (t) => {
+test("T174：App 升级后认识了当初拦下它的事件，自动解锁；仍不认识则保持锁定", async (t) => {
   const { dir, startHost, openPhone, close } = await setUp(t);
   const host = await startHost();
   host.kernel.createConversation({

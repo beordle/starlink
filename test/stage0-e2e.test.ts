@@ -175,6 +175,13 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
         ),
       10_000,
     );
+
+    // 没有任务在执行时，排空立即完成，进程仍在运行，由 Launcher 决定何时结束它。
+    let output = "";
+    hostProc.proc.stdout.on("data", (d) => (output += String(d)));
+    process.kill(hostProc.pid, "SIGUSR1");
+    await waitForCondition("HOST_DRAINED", () => output, (o) => o.includes("HOST_DRAINED\n"), 5_000);
+    assert.equal(hostProc.proc.exitCode, null);
   } finally {
     await phoneSdk.close();
     await hostProc.stopGracefully();

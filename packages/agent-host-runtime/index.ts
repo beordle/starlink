@@ -126,7 +126,7 @@ export interface AgentHostDaemonHandle {
   /** 云端托管的宿主机此刻能否认领新的外部副作用；本机托管只取决于凭证。 */
   readonly canClaimEffects: () => boolean;
   /**
-   * 换下这个进程之前调用（规范 §5.4）：不再启动新任务，等正在执行的任务全部结束。
+   * 换下这个进程之前调用（规范 §5.5）：不再启动新任务，等正在执行的任务全部结束。
    * 期间照常收指令、停止和审批；新任务留在本地队列，由接替的进程启动。不可撤销。
    */
   readonly drain: () => Promise<void>;

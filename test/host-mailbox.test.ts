@@ -91,7 +91,7 @@ test("停止一个从未到达的任务：留下提示和回执，不会反复�
   assert.equal(item?.payload.kind, "command_rejected_notice");
 });
 
-test("T159：灾备恢复后，从未同步过的客户端也能停掉自己刚提交的任务；没有依据的停止照旧拒绝", () => {
+test("T169：灾备恢复后，从未同步过的客户端也能停掉自己刚提交的任务；没有依据的停止照旧拒绝", () => {
   const { host } = makeHost();
   host.createConversation({ principalId: ACCOUNT, commandId: "c", conversationId: "cv", title: "cv", nowMs: 0 });
   host.bootstrapFromAsyncDisasterBackup("log-2", 0);
@@ -113,7 +113,7 @@ test("T159：灾备恢复后，从未同步过的客户端也能停掉自己刚�
   assert.equal(host.stepEffectWorker(undefined, 1_000), null);
 });
 
-test("无人接力的预约到期后，运行中的宿主机自行放弃，并启动后面排队的任务", async () => {
+test("T175：无人接力的预约到期后，运行中的宿主机自行放弃，并启动后面排队的任务", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-handoff-"));
   const dbPath = path.join(dir, "host.sqlite");
   const started: string[] = [];
