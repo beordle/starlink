@@ -99,9 +99,9 @@ export interface OutboxEntryView {
   readonly clientCommandId: string;
   readonly command: MailboxCommand;
   /**
-   * - `queued`：从未发出，撤回立即生效；
-   * - `sending`：已发出，正在等答复；
-   * - `unconfirmed`：发出过但没有得到答复，结果未知；联网后以同一 ID 核对，不会重复执行；
+   * - `queued`：从未发出，可以撤回，立即生效；
+   * - `sending`：已发出，正在等答复；不能撤回，只能停止；
+   * - `unconfirmed`：发出过但没有得到答复，可能已送达；不能撤回，只能停止。联网后以同一 ID 核对，不会重复执行；
    * - `rejected`：不会再发送，留到用户清除或重新提交。
    */
   readonly status: "queued" | "sending" | "unconfirmed" | "rejected";
@@ -542,7 +542,14 @@ export interface AmgMobileWebSdk {
     readonly command: MailboxCommand;
   }): Promise<CommandSubmitReceipt>;
   listPendingMailbox(agentId: string): Promise<ReadonlyArray<{ readonly clientCommandId: string; readonly status: string }>>;
-  /** 撤回一条指令，或清除 `outbox` 中被拒绝的记录。返回 true 即保证它不会执行；从未发出的指令离线也能撤回。 */
+  /**
+   * 撤回一条指令，返回 true 即保证它不会执行：
+   * - 在 `outbox` 中为 `queued`：离线也能撤回；
+   * - 在 `outbox` 中为 `sending` / `unconfirmed`：以 `OUTBOX_DELIVERY_UNKNOWN` 拒绝，请改发 `turn.interrupt`；
+   * - 已离开 `outbox`：由网关裁决，已派发给 Agent 的以 `MAILBOX_ALREADY_CLAIMED` 拒绝。
+   *
+   * 对 `rejected` 的记录，它只清除这条提示。
+   */
   cancelPendingMailbox(agentId: string, clientCommandId: string): Promise<boolean>;
   bindApprovalTarget(
     agentId: string,

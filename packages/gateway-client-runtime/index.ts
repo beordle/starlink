@@ -597,11 +597,6 @@ export class AmgClientService extends Context.Service<
                 });
                 return result.cancelled;
               }),
-            getOutcome: (agentId, clientCommandId) =>
-              callReadRpc<MailboxCommandOutcomeView>({
-                method: "mailbox.getOutcome",
-                params: { agentId, clientCommandId },
-              }).pipe(Effect.map(({ result }) => result)),
           },
           assertWritable: (agentId) => kernel.assertAgentNotUpgradeLockedForEpoch(agentId),
           onChange: () => emitSnapshot(),

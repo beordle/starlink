@@ -70,11 +70,16 @@ interface Socket {
   readonly report: ReportTransport;
 }
 
-/** 按 `clientCommandId` 去重的网关；每条连接的上行与下行各自保序，断线后两个方向在途的帧都丢失。 */
+/**
+ * 按 `clientCommandId` 去重的网关；每条连接的上行与下行各自保序。断线后在途的下行帧都丢失，
+ * 上行帧则滞留在路上，由 `deliverStragglers` 决定何时到达：客户端可能早已换了连接。
+ */
 const makeGateway = (interleaving: Interleaving, refusals: readonly boolean[]) => {
   /** 登记先后即插入先后。 */
   const ledger = new Map<string, "pending" | "committed" | "cancelled">();
   const sockets: Socket[] = [];
+  /** 断线时仍在路上的请求，按发出先后。 */
+  const stragglers: (() => void)[] = [];
   let reachable = false;
   let dials = 0;
   let submissions = 0;
@@ -100,10 +105,6 @@ const makeGateway = (interleaving: Interleaving, refusals: readonly boolean[]) =
         return submit(req.params.clientCommandId);
       case "mailbox.cancel":
         return cancel(req.params.clientCommandId);
-      case "mailbox.getOutcome": {
-        const status = ledger.get(req.params.clientCommandId);
-        return status ? { found: true, status } : { found: false, reason: "absent" };
-      }
       case "ping":
         return {};
       default:
@@ -133,18 +134,19 @@ const makeGateway = (interleaving: Interleaving, refusals: readonly boolean[]) =
         Effect.sync(() => sockets.push(socket)),
         () => Effect.sync(() => kill(socket)),
       );
-      const channel = (direction: string) => {
+      const channel = (direction: string, onDead: (frame: () => void) => void) => {
         const queue: (() => void)[] = [];
         return (label: string, run: () => void): void => {
           queue.push(run);
           interleaving.event(`${direction} ${id} ${label}`, () => {
             const next = queue.shift()!;
             if (socket.alive) next();
+            else onDead(next);
           });
         };
       };
-      const uplink = channel("上行");
-      const downlink = channel("下行");
+      const uplink = channel("上行", (frame) => stragglers.push(frame));
+      const downlink = channel("下行", () => {});
       const closed = Effect.fail(new ProtocolInvariantError("NORTHBOUND_WS_CLOSED", "dropped", true));
       const rpc = (req: NorthboundRpcCallPayload) =>
         Effect.suspend(() => {
@@ -179,6 +181,7 @@ const makeGateway = (interleaving: Interleaving, refusals: readonly boolean[]) =
     ledger,
     connect,
     dropAll: () => sockets.forEach(kill),
+    deliverStragglers: () => stragglers.splice(0).forEach((deliver) => deliver()),
     setReachable: (next: boolean) => {
       reachable = next;
       if (!next) sockets.forEach(kill);
@@ -189,7 +192,7 @@ const makeGateway = (interleaving: Interleaving, refusals: readonly boolean[]) =
 type UserStep =
   | { readonly kind: "submit"; readonly command: MailboxCommand }
   | { readonly kind: "withdraw"; readonly pick: number }
-  | { readonly kind: "online" | "offline" | "drop" | "resume" | "restart" | "wait" };
+  | { readonly kind: "online" | "offline" | "drop" | "straggle" | "resume" | "restart" | "wait" };
 
 const only = <K extends string>(kind: K) => fc.constant({ kind });
 const userStep: fc.Arbitrary<UserStep> = fc.oneof(
@@ -201,6 +204,7 @@ const userStep: fc.Arbitrary<UserStep> = fc.oneof(
   { weight: 3, arbitrary: only("online") },
   { weight: 1, arbitrary: only("offline") },
   { weight: 2, arbitrary: only("drop") },
+  { weight: 1, arbitrary: only("straggle") },
   { weight: 2, arbitrary: only("resume") },
   { weight: 1, arbitrary: only("restart") },
   { weight: 2, arbitrary: only("wait") },
@@ -222,7 +226,7 @@ const startApp = (gateway: ReturnType<typeof makeGateway>, dbDir: string) =>
     return { scope, client: yield* Effect.provide(AmgClientService, context) };
   });
 
-test("发件箱属性：断网、丢答复、撤回与重启任意交错，联网后每条指令恰有一个下落且不越序", () =>
+test("发件箱属性：断网、丢答复、请求迟到、撤回与重启任意交错，联网后每条指令恰有一个下落且不越序", () =>
   checkProperty(
     fc.asyncProperty(
       fc.scheduler(),
@@ -296,6 +300,8 @@ test("发件箱属性：断网、丢答复、撤回与重启任意交错，联�
                         return gateway.setReachable(false);
                       case "drop":
                         return gateway.dropAll();
+                      case "straggle":
+                        return gateway.deliverStragglers();
                       case "resume":
                         return request(client.resumeForeground, () => {});
                       case "wait":
@@ -320,6 +326,9 @@ test("发件箱属性：断网、丢答复、撤回与重启任意交错，联�
                   await interleaving.advanceClock(30_000);
                   await interleaving.drain();
                 }
+                // 最不利的情形：滞留的请求在一切都有了结果之后才到达。
+                gateway.deliverStragglers();
+                await interleaving.drain();
               });
 
               const left = new Map(

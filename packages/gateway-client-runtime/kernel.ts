@@ -56,7 +56,8 @@ export class ClientDatabaseRegistry {
       if (this.dbDir) {
         const safeName = `${env}__${accountId}`.replace(/[^a-zA-Z0-9._-]/g, "_");
         db = new DatabaseSync(`${this.dbDir}/${safeName}.sqlite`);
-        db.exec("PRAGMA journal_mode = WAL;");
+        // 发件箱的“已尝试”必须先于网络发送真正落盘，否则断电重启后会把发出过的指令当成可以撤回。
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
       } else {
         db = new DatabaseSync(":memory:");
       }
@@ -277,10 +278,12 @@ export class GatewayClientRuntime {
           );
         }
         if (!pendingCols.has("attempted")) {
+          // 旧版本没有记录是否发出过，一律按可能已送达处理。
           this.db.exec(
             `ALTER TABLE local_pending_commands ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE local_pending_commands ADD COLUMN reject_code TEXT;
-             ALTER TABLE local_pending_commands ADD COLUMN reject_message TEXT;`,
+             ALTER TABLE local_pending_commands ADD COLUMN reject_message TEXT;
+             UPDATE local_pending_commands SET attempted = 1;`,
           );
         }
       }

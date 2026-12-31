@@ -37,8 +37,8 @@ SDK 通过 `accessToken: () => Promise<string>` 向应用索取令牌，拨号�
 
 - 创建 SDK 时必须传 `dbDir`，排队的指令才能在 App 重启后保留；不传则只存在内存里。
 - 启动后调用一次 `connect()`，上次没送出的指令随连接一起发送。
-- 界面从快照的 `outbox` 显示仍在本机的指令：`queued`、`sending`、`unconfirmed`（结果未知，正在核对）、`rejected`（不会再发送，附原因）。
-- `cancelPendingMailbox` 撤回指令，也用来清除 `rejected` 的记录；从未发出的指令离线也能撤回。
+- 界面从快照的 `outbox` 显示仍在本机的指令：`queued`、`sending`、`unconfirmed`（可能已送达，联网后核对）、`rejected`（不会再发送，附原因）。
+- `cancelPendingMailbox` 撤回指令，也用来清除 `rejected` 的记录。`queued` 的离线也能撤回，保证不执行；`sending` 和 `unconfirmed` 的不能撤回（`OUTBOX_DELIVERY_UNKNOWN`），界面应只提供“停止”，即提交 `turn.interrupt`。
 - 审批必须联网，不会排队。停止的有效期是 15 分钟，App 重启后作废。
 
 ## 宿主机登记与鉴权（规范 §6.6）
@@ -95,7 +95,7 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (15/15) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) -> 129/129 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) -> 130/130 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
 npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17

@@ -25,7 +25,6 @@ import {
   ProtocolInvariantError,
   type CommandSubmitResult,
   type MailboxCommand,
-  type MailboxCommandOutcomeView,
 } from "@starlink/gateway-contracts";
 import {
   createTestIdentityProvider,
@@ -158,12 +157,24 @@ test("同一 ID 只保存一份：内容不同则拒绝，已被拒绝的重新�
   assert.throws(() => put(store, "t1", submitTurn("cv", "r2")), /mutated semantic payload/);
   put(store, "t2", submitTurn("cv", "r2"));
   store.reject(first.seq, "X", "x");
-  assert.equal(put(store, "t1", submitTurn("cv", "r1")).rejection, null);
+  const again = put(store, "t1", submitTurn("cv", "r1"));
+  assert.deepEqual([again.rejection, again.attempted], [null, false]);
   assert.deepEqual(store.list().map((e) => e.clientCommandId), ["t2", "t1"]);
   assert.throws(() => put(store, "a1", approve("cv")), /cannot enter local offline outbox/);
 });
 
-test("旧库升级：保留排队中的指令，也不作废已有来源证据的缓存行", () => {
+test("发出过的事实不会丢：重启后仍在，被拒绝后重新提交也仍在", () => {
+  const { boot } = phone();
+  const before = boot();
+  before.markAttempted(put(before, "t1", submitTurn("cv", "r1")).seq);
+  put(before, "t2", submitTurn("cv", "r2"));
+  const store = boot();
+  assert.deepEqual(store.list().map((e) => e.attempted), [true, false]);
+  store.reject(store.find("t1")!.seq, "X", "x");
+  assert.equal(put(store, "t1", submitTurn("cv", "r1")).attempted, true);
+});
+
+test("旧库升级：保留排队中的指令并按可能已送达处理，也不作废已有来源证据的缓存行", () => {
   const registry = new ClientDatabaseRegistry();
   const open = () =>
     new GatewayClientRuntime({ env: "test", accountId: "acc-1", deviceId: "dev-1", registry });
@@ -181,7 +192,7 @@ test("旧库升级：保留排队中的指令，也不作废已有来源证据�
   ).run(JSON.stringify(submitTurn("cv", "r1")));
   open();
   const row = db.prepare("SELECT attempted FROM local_pending_commands").get()!;
-  assert.equal(row.attempted, 0);
+  assert.equal(row.attempted, 1);
   const cached = db.prepare("SELECT cached_timeline_revision AS rev FROM local_conversations").get()!;
   assert.equal(cached.rev, 7);
 });
@@ -207,7 +218,6 @@ interface Bench {
   readonly status: () => Record<string, string>;
   readonly gateway: {
     cancel: Effect.Effect<boolean, ProtocolInvariantError>;
-    outcome: MailboxCommandOutcomeView;
   };
   readonly writable: { error: ProtocolInvariantError | null };
 }
@@ -224,7 +234,6 @@ const withBench = (body: (bench: Bench) => Effect.Effect<void, unknown, Scope.Sc
         let connected = false;
         const gateway: Bench["gateway"] = {
           cancel: Effect.succeed(false),
-          outcome: { found: false, reason: "absent" },
         };
         const writable: Bench["writable"] = { error: null };
         const outbox = yield* makeOutbox({
@@ -240,7 +249,6 @@ const withBench = (body: (bench: Bench) => Effect.Effect<void, unknown, Scope.Sc
                 return Deferred.await(reply);
               }),
             cancel: () => gateway.cancel,
-            getOutcome: () => Effect.sync(() => gateway.outcome),
           },
           assertWritable: () => {
             if (writable.error) throw writable.error;
@@ -369,7 +377,7 @@ test("离线超过时限的停止不再发送，并留下提示", () =>
     }),
   ));
 
-test("撤回：从未发出的离线即可撤回；发出过的以网关的答复为准", () =>
+test("撤回：只有从未发出的能在本机撤回；可能已送达的只能停止，受理后由网关裁决", () =>
   withBench((b) =>
     Effect.gen(function* () {
       yield* b.submit("a1", submitTurn("cv-a", "r1"));
@@ -377,25 +385,23 @@ test("撤回：从未发出的离线即可撤回；发出过的以网关的答�
 
       yield* b.submit("a2", submitTurn("cv-a", "r2"));
       yield* b.setConnected(true);
-      const inFlight = yield* Effect.flip(b.outbox.withdraw(AGENT, "a2"));
-      assert.equal(inFlight.code, "OUTBOX_SUBMISSION_IN_FLIGHT");
-      yield* b.answer("a2", lost);
-
-      b.gateway.cancel = Effect.fail(
-        new ProtocolInvariantError("MAILBOX_ALREADY_CLAIMED", "running", false),
+      b.gateway.cancel = Effect.die("结果未知时不应询问网关");
+      const refuse = Effect.map(Effect.flip(b.outbox.withdraw(AGENT, "a2")), (err) =>
+        assert.equal(err.code, "OUTBOX_DELIVERY_UNKNOWN"),
       );
-      const running = yield* Effect.flip(b.outbox.withdraw(AGENT, "a2"));
-      assert.equal(running.code, "MAILBOX_ALREADY_CLAIMED");
+      yield* refuse;
+      yield* b.setConnected(false);
+      yield* b.answer("a2", lost);
+      yield* refuse;
       assert.deepEqual(b.status(), { a2: "unconfirmed" });
 
-      // 等待网关答复期间，到期的重试不得把它再发出去。
-      b.gateway.cancel = Effect.as(Effect.sleep("40 seconds"), false);
-      const withdrawal = yield* Effect.forkScoped(b.outbox.withdraw(AGENT, "a2"));
-      yield* TestClock.adjust("40 seconds");
-      assert.equal(yield* Fiber.join(withdrawal), true);
-      assert.deepEqual(b.status(), {});
-      yield* TestClock.adjust("1 minute");
-      assert.deepEqual(b.sent, ["a2"]);
+      // 停止随后送达，排在重新核对的提交之后。
+      yield* b.submit("a2-stop", stop("cv-a", "r2"));
+      yield* b.setConnected(true);
+      yield* b.answer("a2", { delivery: "accepted_by_mailbox", mailboxSeq: 1, expiresAtMs: 1, ledgerStatus: "pending" });
+      assert.deepEqual(b.sent, ["a2", "a2", "a2-stop"]);
+      b.gateway.cancel = Effect.succeed(true);
+      assert.equal(yield* b.outbox.withdraw(AGENT, "a2"), true);
     }),
   ));
 

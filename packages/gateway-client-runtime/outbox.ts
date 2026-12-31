@@ -6,6 +6,8 @@
  * 它从落盘记录重新计算，不依赖之前算到哪里。连接归 supervisor 所有，这里只请求它、读取它的状态。
  *
  * 重发总是使用同一个 `clientCommandId`，网关据此去重，所以答复丢失后重发不会让任务执行两遍。
+ *
+ * 一条指令只要还在这里且发出过，就可能已经送达，而且迟到的请求随时可能到达，所以不能撤回，只能停止。
  */
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -21,7 +23,6 @@ import {
   type CommandSubmitReceipt,
   type CommandSubmitResult,
   type MailboxCommand,
-  type MailboxCommandOutcomeView,
   type OutboxEntryView,
 } from "@starlink/gateway-contracts";
 import type { OutboxEntry, OutboxStore } from "./outboxStore.ts";
@@ -42,10 +43,6 @@ export interface OutboxGateway {
     agentId: string,
     clientCommandId: string,
   ) => Effect.Effect<boolean, ProtocolInvariantError>;
-  readonly getOutcome: (
-    agentId: string,
-    clientCommandId: string,
-  ) => Effect.Effect<MailboxCommandOutcomeView, ProtocolInvariantError>;
 }
 
 export interface Outbox {
@@ -59,7 +56,10 @@ export interface Outbox {
     readonly command: MailboxCommand;
     readonly originEventLogId: string | null;
   }) => Effect.Effect<CommandSubmitReceipt, ProtocolInvariantError>;
-  /** 撤回一条指令，或清除一条已被拒绝的记录。返回 true 即保证它不会执行。 */
+  /**
+   * 撤回从未发出的指令，或已由网关受理、尚未派发的指令：返回 true 即保证它不会执行。
+   * 发出过而结果未知的，以 `OUTBOX_DELIVERY_UNKNOWN` 拒绝。对已被拒绝的记录则只是清除提示。
+   */
   readonly withdraw: (
     agentId: string,
     clientCommandId: string,
@@ -103,8 +103,6 @@ export const makeOutbox = (opts: {
 
     const waiters = new Map<number, Deferred.Deferred<CommandSubmitReceipt, ProtocolInvariantError>[]>();
     const sending = new Set<number>();
-    /** 正在撤回的记录，期间不得重发。同一条可以被同时撤回多次，所以不是集合。 */
-    const withdrawing: number[] = [];
     /** 发送失败过的记录；`waitingFor` 非空时处于等待期。 */
     const retries = new Map<number, { readonly failures: number; waitingFor: ProtocolInvariantError | null }>();
     let connectRequests = 0;
@@ -199,14 +197,11 @@ export const makeOutbox = (opts: {
           Effect.map((exit) => {
             sending.delete(seq);
             dirty = true;
-            // 等待答复期间可能已经撤回。
-            if (store.find(entry.clientCommandId)?.seq === seq) {
-              if (exit._tag === "Success") settle(seq, exit.value);
-              else {
-                const err = toProtocolError(exit.cause);
-                if (err.retryable) retryLater(seq, err);
-                else reject(seq, err);
-              }
+            if (exit._tag === "Success") settle(seq, exit.value);
+            else {
+              const err = toProtocolError(exit.cause);
+              if (err.retryable) retryLater(seq, err);
+              else reject(seq, err);
             }
             pump();
           }),
@@ -235,7 +230,7 @@ export const makeOutbox = (opts: {
 
       for (const entry of entries) {
         const { seq } = entry;
-        if (sending.has(seq) || withdrawing.includes(seq)) continue;
+        if (sending.has(seq)) continue;
 
         const age = store.age(entry);
         if (age.kind === "expired") {
@@ -328,47 +323,19 @@ export const makeOutbox = (opts: {
         Deferred.await,
       );
 
-    const withdrawFromGateway = (
-      entry: OutboxEntry,
-    ): Effect.Effect<boolean, ProtocolInvariantError> =>
-      Effect.gen(function* () {
-        const { seq, agentId, clientCommandId } = entry;
-        if (!(yield* gateway.cancel(agentId, clientCommandId))) {
-          const outcome = yield* gateway.getOutcome(agentId, clientCommandId);
-          // 已有结果，撤不回来；随后的重发会取回这个结果并清除本地记录。
-          if (outcome.found || outcome.reason !== "absent") return false;
-          if (sending.has(seq)) {
-            return yield* Effect.fail(
-              new ProtocolInvariantError(
-                "OUTBOX_SUBMISSION_IN_FLIGHT",
-                "Command is on its way to the Gateway; retry the withdrawal",
-                true,
-              ),
-            );
-          }
-        }
-        settle(seq, { delivery: "already_settled_tombstone", outcome: "cancelled" });
-        return true;
-      }).pipe(
-        (effect) =>
-          Effect.acquireUseRelease(
-            Effect.sync(() => withdrawing.push(entry.seq)),
-            () => effect,
-            () =>
-              Effect.sync(() => {
-                withdrawing.splice(withdrawing.indexOf(entry.seq), 1);
-                pump();
-              }),
-          ),
-      );
-
     const withdraw: Outbox["withdraw"] = (agentId, clientCommandId) =>
       Effect.flatten(
         // 判断“从未发出”与删除必须在同一步完成，否则它可能在两步之间发出。
         attempt(() => {
           const entry = store.find(clientCommandId);
           if (!entry || entry.agentId !== agentId) return gateway.cancel(agentId, clientCommandId);
-          if (entry.attempted && entry.rejection === null) return withdrawFromGateway(entry);
+          if (entry.attempted && entry.rejection === null) {
+            throw new ProtocolInvariantError(
+              "OUTBOX_DELIVERY_UNKNOWN",
+              "Command may already have reached the Gateway; issue turn.interrupt instead",
+              false,
+            );
+          }
           settle(entry.seq, { delivery: "already_settled_tombstone", outcome: "cancelled" });
           pump();
           return Effect.succeed(true);
