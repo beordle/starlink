@@ -1,5 +1,5 @@
 /**
- * 宿主机对信箱指令的拒绝必须是终局：有回执、不重发，迟到的同一请求也不能再执行。
+ * 宿主机对信箱指令的处理：拒绝必须是终局，停止要认准时间线，无人接力的预约到期自行放弃。
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -9,10 +9,11 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { startAgentGateway } from "@starlink/agent-gateway";
+import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
 import { AgentHostRuntime } from "@starlink/agent-host-runtime";
 import { PROTOCOL_LIMITS, type MailboxCommand } from "@starlink/gateway-contracts";
-import { startEnrolledHost } from "@starlink/gateway-testkit";
+import { createTestIdentityProvider, startEnrolledHost } from "@starlink/gateway-testkit";
 
 const ACCOUNT = "acc-1";
 
@@ -124,7 +125,13 @@ test("无人接力的预约到期后，运行中的宿主机自行放弃，并�
     inspectTurnAfterCrash: () => ({ status: "unknown" as const }),
   };
   const db = new DatabaseSync(dbPath);
-  const before = new AgentHostRuntime({ agentId: "ag-1", accountId: ACCOUNT, db, provider });
+  const before = new AgentHostRuntime({
+    agentId: "ag-1",
+    accountId: ACCOUNT,
+    db,
+    provider,
+    defaultProviderInstanceId: "inst_acp_local",
+  });
   // 再过 300 毫秒就满 30 分钟。
   const nowMs = Date.now() - PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS + 300;
   const by = (commandId: string) => ({ principalId: ACCOUNT, commandId, conversationId: "cv", nowMs });
@@ -143,7 +150,9 @@ test("无人接力的预约到期后，运行中的宿主机自行放弃，并�
   });
   db.close();
 
-  const gateway = await startAgentGateway({ port: 0 });
+  const gateway = await startLiveGatewayServer({
+    clientAuthenticator: makeJwtClientAuthenticator(await createTestIdentityProvider()),
+  });
   const host = await startEnrolledHost(gateway, {
     agentId: "ag-1",
     accountId: ACCOUNT,
