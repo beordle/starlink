@@ -80,6 +80,31 @@ export type CommandSubmitResult =
     }
   | { readonly delivery: "already_settled_tombstone"; readonly outcome: MailboxLedgerStatus };
 
+/** SDK 提交指令的回执：网关的答复，或“已保存在本机，稍后自动发送”。 */
+export type CommandSubmitReceipt =
+  | CommandSubmitResult
+  | {
+      readonly delivery: "queued_on_device";
+      /** 暂时没有送出的原因，例如没有网络或需要重新登录。 */
+      readonly reason: WireErrorPayload;
+    };
+
+/** 本机发件箱里的一条指令。得到网关受理或终态答复后就从这里消失，转由时间线与信箱体现。 */
+export interface OutboxEntryView {
+  readonly agentId: string;
+  readonly clientCommandId: string;
+  readonly command: MailboxCommand;
+  /**
+   * - `queued`：从未发出，撤回立即生效；
+   * - `sending`：已发出，正在等答复；
+   * - `unconfirmed`：发出过但没有得到答复，结果未知；联网后以同一 ID 核对，不会重复执行；
+   * - `rejected`：不会再发送，留到用户清除或重新提交。
+   */
+  readonly status: "queued" | "sending" | "unconfirmed" | "rejected";
+  /** 仅 `rejected` 时非空；过期为 `MAILBOX_COMMAND_TTL_EXPIRED`。 */
+  readonly rejection: { readonly code: string; readonly message: string } | null;
+}
+
 /** `mailbox.getOutcome` 的应答：区分“从未到达网关”和“结算记录已过保留期”。 */
 export type MailboxCommandOutcomeView =
   | {
@@ -537,6 +562,8 @@ export interface AmgClientUiSnapshot {
   readonly socketGeneration: number;
   readonly conversations: readonly ConversationSummaryView[];
   readonly pendingMailboxCountByAgent: Readonly<Record<string, number>>;
+  /** 仍在本机的指令，按提交顺序。 */
+  readonly outbox: readonly OutboxEntryView[];
   readonly liveOutputByRunId: Readonly<Record<string, string>>;
 }
 
@@ -568,12 +595,18 @@ export interface AmgMobileWebSdk {
     toSeq: number,
   ): Promise<readonly TimelineItemView[]>;
   getTimelineItems(agentId: string, conversationId: string): readonly TimelineItemView[];
+  /**
+   * 提交一条指令。允许离线的指令先存入本机发件箱（立即出现在快照的 `outbox`），再按会话顺序发送：
+   * 网关答复后返回答复；没有网络时返回 `queued_on_device`，联网后自动发送，不需要重新提交。
+   * 审批等不允许离线的指令只在联网时直接发送，失败即告知，不会留在本机。
+   */
   submitMailboxCommand(input: {
     readonly agentId: string;
     readonly clientCommandId: string;
     readonly command: MailboxCommand;
-  }): Promise<{ readonly delivery: string; readonly ledgerStatus?: MailboxLedgerStatus }>;
+  }): Promise<CommandSubmitReceipt>;
   listPendingMailbox(agentId: string): Promise<ReadonlyArray<{ readonly clientCommandId: string; readonly status: string }>>;
+  /** 撤回一条指令，或清除 `outbox` 中被拒绝的记录。返回 true 即保证它不会执行；从未发出的指令离线也能撤回。 */
   cancelPendingMailbox(agentId: string, clientCommandId: string): Promise<boolean>;
   bindApprovalTarget(
     agentId: string,

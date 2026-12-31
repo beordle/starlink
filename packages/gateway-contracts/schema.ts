@@ -1,5 +1,5 @@
 /**
- * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `411` for Host, `412` for Gateway and `410` for Client).
+ * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `411` for Host, `412` for Gateway and `411` for Client).
  *
  * Every runtime (`AgentHostRuntime`, `StatelessAgentGateway`, `GatewayClientRuntime`) executes these
  * exact DDL strings directly inside a forward-only `PRAGMA user_version` guarded transaction (refusing
@@ -9,7 +9,7 @@
 
 export const AGENT_HOST_SCHEMA_VERSION = 411;
 export const GATEWAY_CONTROL_SCHEMA_VERSION = 413;
-export const CLIENT_REPLICA_SCHEMA_VERSION = 410;
+export const CLIENT_REPLICA_SCHEMA_VERSION = 411;
 
 export const AGENT_HOST_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -389,7 +389,12 @@ CREATE TABLE IF NOT EXISTS local_pending_commands (
   enqueued_wall_clock_ms   INTEGER NOT NULL DEFAULT 0,
   enqueued_server_clock_ms INTEGER,
   payload_json             TEXT NOT NULL,
-  status                   TEXT NOT NULL
+  -- 'queued' | 'rejected'
+  status                   TEXT NOT NULL,
+  -- 至少发出过一次，网关可能已经受理
+  attempted                INTEGER NOT NULL DEFAULT 0,
+  reject_code              TEXT,
+  reject_message           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS local_approval_commands (

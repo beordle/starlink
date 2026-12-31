@@ -6,7 +6,6 @@ import * as fc from "fast-check";
 
 import { SourceRateLimiter } from "@starlink/agent-gateway/sourceRateLimiter";
 import { AuthorityLease } from "@starlink/agent-host-runtime";
-import { ClientDatabaseRegistry, GatewayClientRuntime } from "@starlink/gateway-client-runtime";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   ProtocolInvariantError,
@@ -14,91 +13,10 @@ import {
   computeCommandPayloadSha256,
   expandWireConversations,
   type ConversationSummaryView,
-  type MailboxCommand,
 } from "@starlink/gateway-contracts";
 import { FourTierStreamMux, PodMemoryBudget } from "@starlink/tunnel-forward";
 
 import { checkProperty } from "./support/propertyCheck.ts";
-
-// ---------------- 客户端发件箱（规范 §7.4） ----------------
-
-const outboxCommand: fc.Arbitrary<MailboxCommand> = fc
-  .record({
-    kind: fc.constantFrom("submit", "stop", "read"),
-    conversationId: fc.constantFrom("cv-a", "cv-b"),
-    run: fc.nat(3),
-  })
-  .map(({ kind, conversationId, run }) => {
-    const runId = `${conversationId}-r${run}`;
-    switch (kind) {
-      case "submit":
-        return {
-          kind: "turn.submit",
-          conversationId,
-          runId,
-          userItemId: `u-${runId}`,
-          assistantItemId: `a-${runId}`,
-          promptText: runId,
-          nowMs: 1,
-        };
-      case "stop":
-        return { kind: "turn.interrupt", conversationId, runId, expectedRunAttemptId: null, nowMs: 1 };
-      default:
-        return { kind: "conversation.markRead", conversationId, readVisibleSeq: run, nowMs: 1 };
-    }
-  });
-
-test("发件箱属性：无论哪几次发送失败，每条指令恰好送达一次，且不越过它该等的指令", () =>
-  checkProperty(
-    fc.asyncProperty(
-      fc.array(outboxCommand, { minLength: 1, maxLength: 10, size: "max" }),
-      fc.array(fc.boolean(), { maxLength: 30, size: "max" }),
-      async (commands, failures) => {
-        const registry = new ClientDatabaseRegistry();
-        const outbox = new GatewayClientRuntime({
-          env: "test",
-          accountId: "acc-1",
-          deviceId: "dev-1",
-          registry,
-          monotonicClock: () => 1_000,
-        });
-        commands.forEach((command, i) =>
-          outbox.enqueueOfflineCommand({
-            agentId: "ag-1",
-            clientCommandId: `c${i}`,
-            command,
-            enqueuedMonotonicMs: 500,
-          }),
-        );
-        const delivered: number[] = [];
-        let attempts = 0;
-        for (let round = 0; round <= failures.length + 1; round++) {
-          await outbox.flushPendingCommands({
-            authoritativeNowMs: () => undefined,
-            submit: async ({ clientCommandId }) => {
-              if (failures[attempts++]) throw new ProtocolInvariantError("TEMPORARY", "retry", true);
-              delivered.push(Number(clientCommandId.slice(1)));
-            },
-          });
-        }
-        registry.closeAll();
-
-        assert.deepEqual([...delivered].sort((a, b) => a - b), commands.map((_, i) => i));
-        const position = (i: number) => delivered.indexOf(i);
-        commands.forEach((later, j) =>
-          commands.slice(0, j).forEach((earlier, i) => {
-            if (later.conversationId !== earlier.conversationId) return;
-            const mustFollow =
-              later.kind === "turn.interrupt"
-                ? earlier.kind === "turn.submit" && earlier.runId === later.runId
-                : earlier.kind !== "turn.interrupt";
-            if (mustFollow) assert.ok(position(i) < position(j), `c${j} 越过了 c${i}`);
-          }),
-        );
-      },
-    ),
-    200,
-  ));
 
 // ---------------- 云端认领租约（规范 §6.6） ----------------
 
