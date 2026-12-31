@@ -117,14 +117,14 @@ test("限流属性：一个窗口内不超额，来源互不影响，窗口过�
 // ---------------- 多路流控（规范 §7.4 VF3/VF4） ----------------
 
 type MuxStep =
-  | { readonly kind: "open" | "close" | "reset"; readonly id: number }
+  | { readonly kind: "open" | "close"; readonly id: number }
   | { readonly kind: "push" | "grant"; readonly id: number; readonly bytes: number }
   | { readonly kind: "drain"; readonly slices: number };
 
 const streamId = fc.integer({ min: 1, max: 4 });
 const muxStep: fc.Arbitrary<MuxStep> = fc.oneof(
   { weight: 2, arbitrary: fc.record({ kind: fc.constantFrom("open" as const), id: streamId }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constantFrom("close" as const, "reset" as const), id: streamId }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("close" as const), id: streamId }) },
   {
     weight: 6,
     arbitrary: fc.record({
@@ -136,15 +136,17 @@ const muxStep: fc.Arbitrary<MuxStep> = fc.oneof(
   { weight: 3, arbitrary: fc.record({ kind: fc.constant("drain" as const), slices: fc.integer({ min: 1, max: 6 }) }) },
 );
 
-test("流控属性：每条流的字节不丢、不重、不乱序，不超信用，配额与实际积压始终相等", () =>
+test("流控属性：每条流的字节不丢、不重、不乱序，不超信用，积压与预留的配额始终相符", () =>
   checkProperty(
     fc.property(fc.array(muxStep, { maxLength: 60, size: "max" }), (steps) => {
-      const pod = new PodMemoryBudget(120);
+      // 单流预留 64 + 6，只容得下 3 条流。
+      const pod = new PodMemoryBudget(3 * 70);
       const mux = new FourTierStreamMux({
         podBudget: pod,
         maxFrameSliceBytes: 16,
         maxStreamQueuedBytes: 64,
         maxTunnelQueuedBytes: 100,
+        receiveWindowBytes: 6,
       });
       interface Model {
         queued: number[];
@@ -163,15 +165,8 @@ test("流控属性：每条流的字节不丢、不重、不乱序，不超信�
             }
             break;
           case "close":
-          case "reset": {
-            const existed = model.delete(step.id);
-            const done =
-              step.kind === "close"
-                ? mux.closeStreamNormallySync(step.id)
-                : mux.resetStreamSync(step.id, "CANCELLED");
-            assert.equal(done, existed);
+            assert.equal(mux.closeStreamSync(step.id), model.delete(step.id));
             break;
-          }
           case "push": {
             const chunk = Uint8Array.from({ length: step.bytes }, () => nextByte++ % 251);
             if (mux.pushChunkSync(step.id, chunk, 0).ok) model.get(step.id)!.queued.push(...chunk);
@@ -194,7 +189,7 @@ test("流控属性：每条流的字节不丢、不重、不乱序，不超信�
         }
         const queued = [...model.values()].reduce((sum, st) => sum + st.queued.length, 0);
         assert.equal(mux.stats.tunnelQueuedBytes, queued);
-        assert.equal(pod.currentUsedBytes, queued);
+        assert.equal(pod.currentUsedBytes, model.size * 70);
       }
       mux.drainScheduledSlicesSync(0, 1_000);
       for (const id of model.keys()) mux.grantDownstreamCreditSync(id, 1_000, 0);

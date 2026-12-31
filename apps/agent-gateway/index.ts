@@ -13,6 +13,8 @@
  */
 import { randomUUID } from "node:crypto";
 import * as http from "node:http";
+import type { Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { URL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -29,6 +31,8 @@ import {
   AGENT_JWS_TYPE,
   AUTHORITY_LEASE_MS,
   CREDENTIAL_PROPAGATION_MS,
+  ENDPOINT_STREAM_LIMITS,
+  ENDPOINT_STREAM_PROTOCOL,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   WS_CLOSE_AUTH_EXPIRED,
@@ -53,13 +57,14 @@ import {
 import {
   BidirectionalHeartbeatMonitor,
   ByomSecurityGate,
-  FourTierStreamMux,
   MultiClusterDirectory,
   OnDemandForwardPool,
   PodDrainStateMachine,
   PodMemoryBudget,
   TunnelBackoffController,
 } from "@starlink/tunnel-forward";
+import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
+import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import { EnrollmentService } from "./agentEnrollment.ts";
 import { makeAgentHttpApi } from "./agentHttpApi.ts";
 import type { CredentialEnded } from "./agentRegistry.ts";
@@ -72,6 +77,7 @@ import {
 } from "./kernel.ts";
 import type { OrchestratorAuthenticator } from "./orchestratorAuth.ts";
 import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
+import { makeEndpointProxy, type ForwardTunnel } from "./endpointProxy.ts";
 import { SourceRateLimiter } from "./sourceRateLimiter.ts";
 import { closeSouthSocket, startSouthHandshake, type SouthIdentity } from "./southHandshake.ts";
 
@@ -83,6 +89,14 @@ const CREDENTIAL_RECHECK_MS = 20_000;
 /** 判断持有同一凭证的旧进程是否仍在运行时，等待其应答的时间。 */
 const TAKEOVER_PROBE_MS = 2_000;
 const MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE = 600;
+
+const HTTP_SERVER_OPTIONS: http.ServerOptions = {
+  // 默认 5 分钟内必须收完请求体，会切断大文件上传；与单条流的最长时间一致。
+  requestTimeout: ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS,
+  // 安静的 SSE 不写数据，靠它发现已经消失的调用方。
+  keepAlive: true,
+  keepAliveInitialDelay: 30_000,
+};
 
 interface RemoteAgentControlSession {
   readonly agentId: string;
@@ -105,36 +119,6 @@ interface RemoteAgentControlSession {
   readonly pendingRpcs: Map<
     string,
     Deferred.Deferred<{ readonly hostEventLogId: string; readonly result: unknown }, ProtocolInvariantError>
-  >;
-}
-
-interface ActiveForwardTunnelHandle {
-  readonly agentId: string;
-  readonly accountId: string;
-  readonly connId: string;
-  readonly workerBootId: string;
-  readonly workerConnSeq: number;
-  readonly ws: WebSocket;
-  readonly mux: FourTierStreamMux;
-}
-
-interface PendingGatewayHttpEndpointStream {
-  readonly streamId: number;
-  readonly requestId: string;
-  readonly agentId: string;
-  openConfirmed: boolean;
-  httpStatus: number;
-  contentType: string;
-  headers: Readonly<Record<string, string>>;
-  readonly responseChunks: Buffer[];
-  readonly doneDeferred: Deferred.Deferred<
-    {
-      readonly status: number;
-      readonly contentType: string;
-      readonly headers: Readonly<Record<string, string>>;
-      readonly body: Buffer;
-    },
-    ProtocolInvariantError
   >;
 }
 
@@ -198,6 +182,8 @@ export async function startLiveGatewayServer(opts: {
   readonly southHeartbeatIntervalMs?: number;
   readonly forwardIdleCloseMs?: number;
   readonly endpointDialBudgetMs?: number;
+  readonly endpointResponseHeadTimeoutMs?: number;
+  readonly endpointMaxLifetimeMs?: number;
 }): Promise<LiveGatewayServerHandle> {
   const onlineLeaseMs = opts.onlineLeaseMs ?? 30_000;
   const clusterId = opts.clusterId ?? "cell-local-1";
@@ -234,87 +220,41 @@ export async function startLiveGatewayServer(opts: {
   const runtime = ManagedRuntime.make(Layer.empty);
 
   const controlSessions = new Map<string, RemoteAgentControlSession>();
-  const dataSocketsByAgent = new Map<string, Map<WebSocket, { credentialId: string }>>();
-  const activeForwardHandleByAgent = new Map<string, ActiveForwardTunnelHandle>();
-  const pendingForwardDialByAgent = new Map<
+  const dataSocketsByAgent = new Map<
     string,
-    Deferred.Deferred<ActiveForwardTunnelHandle, ProtocolInvariantError>
+    Map<WebSocket, { credentialId: string; readonly connection: TunnelConnection }>
   >();
-  const forwardPoolsByAgent = new Map<string, OnDemandForwardPool<ActiveForwardTunnelHandle>>();
-  const pendingEndpointStreams = new Map<number, PendingGatewayHttpEndpointStream>();
+  const forwardPoolsByAgent = new Map<string, OnDemandForwardPool<ForwardTunnel>>();
   const northboundSocketsByAccount = new Map<string, Set<WebSocket>>();
   const blackholedNorthboundSockets = new WeakSet<WebSocket>();
   const blackholedSouthControlAgents = new Set<string>();
   let nextSouthRpcSeq = 1;
   let nextSouthConnSeq = 1;
-  let nextForwardStreamId = 1;
 
-  const getOrCreateForwardPool = (
-    agentId: string,
-  ): OnDemandForwardPool<ActiveForwardTunnelHandle> => {
+  const getOrCreateForwardPool = (agentId: string): OnDemandForwardPool<ForwardTunnel> => {
     let pool = forwardPoolsByAgent.get(agentId);
     if (!pool) {
-      const backoff = new TunnelBackoffController({
-        baseMs: 150,
-        capMs: 3_000,
-        minDialBudgetMs: 100,
-      });
-      pool = new OnDemandForwardPool<ActiveForwardTunnelHandle>({
-        backoff,
+      pool = new OnDemandForwardPool<ForwardTunnel>({
+        backoff: new TunnelBackoffController({ baseMs: 150, capMs: 3_000, minDialBudgetMs: 100 }),
         idleBaseMs: forwardIdleCloseMs,
+        // 只能请宿主机拨过来；连接到达后由 `openDataTunnel` 交给池，拨号随之完成。
         dial: (attemptEpoch) =>
-          Effect.acquireRelease(
-            Effect.gen(function* () {
-              const existing = activeForwardHandleByAgent.get(agentId);
-              if (existing && existing.ws.readyState === existing.ws.OPEN) {
-                return existing;
-              }
-              const ctrl = controlSessions.get(agentId);
-              if (!ctrl || !ctrl.handle.active || ctrl.ws.readyState !== ctrl.ws.OPEN) {
-                return yield* Effect.fail(
-                  new ProtocolInvariantError("AGENT_OFFLINE", `Agent ${agentId} is offline`, true),
-                );
-              }
-              const waitDef = yield* Deferred.make<
-                ActiveForwardTunnelHandle,
-                ProtocolInvariantError
-              >();
-              pendingForwardDialByAgent.set(agentId, waitDef);
-              const reqId = `fwd_dial_${agentId}_${attemptEpoch}`;
-              if (ctrl.ws.readyState === ctrl.ws.OPEN) {
-                ctrl.ws.send(
-                  JSON.stringify({
-                    type: "ENSURE_FORWARD_TUNNEL",
-                    pool: "forward",
-                    requestId: reqId,
-                    targetClusterId: clusterId,
-                    deadlineMs: Date.now() + endpointDialBudgetMs,
-                  } satisfies SouthboundControlGatewayToHostFrame),
-                );
-              }
-              return yield* Deferred.await(waitDef).pipe(
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    if (pendingForwardDialByAgent.get(agentId) === waitDef) {
-                      pendingForwardDialByAgent.delete(agentId);
-                    }
-                  }),
-                ),
+          Effect.suspend(() => {
+            const ctrl = controlSessions.get(agentId);
+            if (!ctrl || !ctrl.handle.active || ctrl.ws.readyState !== ctrl.ws.OPEN) {
+              return Effect.fail(
+                new ProtocolInvariantError("AGENT_OFFLINE", `Agent ${agentId} is offline`, true),
               );
-            }),
-            (handle) =>
-              Effect.sync(() => {
-                if (activeForwardHandleByAgent.get(agentId) === handle) {
-                  activeForwardHandleByAgent.delete(agentId);
-                }
-                try {
-                  handle.ws.close(1000, "FORWARD_POOL_IDLE_CLOSE");
-                } catch {
-                  // ignore
-                }
-              }),
-            { interruptible: true },
-          ),
+            }
+            sendJson(ctrl.ws, {
+              type: "ENSURE_FORWARD_TUNNEL",
+              pool: "forward",
+              requestId: `fwd_dial_${agentId}_${attemptEpoch}`,
+              targetClusterId: clusterId,
+              deadlineMs: Date.now() + endpointDialBudgetMs,
+            } satisfies SouthboundControlGatewayToHostFrame);
+            return Effect.never;
+          }),
       });
       forwardPoolsByAgent.set(agentId, pool);
     }
@@ -357,15 +297,7 @@ export async function startLiveGatewayServer(opts: {
     for (const [ws, binding] of sockets ?? []) {
       if (binding.credentialId !== credentialId) continue;
       sockets!.delete(ws);
-      if (activeForwardHandleByAgent.get(agentId)?.ws === ws) {
-        activeForwardHandleByAgent.delete(agentId);
-        for (const [sid, st] of [...pendingEndpointStreams.entries()]) {
-          if (st.agentId === agentId) {
-            pendingEndpointStreams.delete(sid);
-            Effect.runSync(Deferred.fail(st.doneDeferred, err));
-          }
-        }
-      }
+      binding.connection.abort(err);
       closeSouthSocket(ws, err);
     }
     securityGate.recordAudit(`DISCONNECT agent=${agentId} credential=${credentialId} reason=${reason}`);
@@ -558,268 +490,16 @@ export async function startLiveGatewayServer(opts: {
       .catch(() => res.destroy());
   };
 
-  const proxyEndpointRequest = (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    reqUrl: URL,
-    callerAccountId: string,
-  ): void => {
-    const clientRequestedTargetAddress =
-      typeof req.headers["x-starlink-target-pod-ip"] === "string"
-        ? req.headers["x-starlink-target-pod-ip"]
-        : undefined;
-    const requestId =
-      typeof req.headers["x-request-id"] === "string"
-        ? req.headers["x-request-id"]
-        : `epreq_${randomUUID()}`;
-
-    const precheck = kernel.authorizeLiveEndpointPrecheck({
-      path: reqUrl.pathname,
-      callerAccountId,
-    });
-    if (!precheck.ok) {
-      // Also record BYOM security audit if caller attempted arbitrary target IP or cross-tenant access:
-      try {
-        securityGate.authorizeStreamOpen({
-          callerAccountId,
-          tunnelOwnerAccountId: callerAccountId,
-          agentId: reqUrl.pathname.split("/")[2] ?? "unknown",
-          requestId,
-          clientRequestedTargetAddress,
-        });
-      } catch (secErr) {
-        if (
-          secErr instanceof ProtocolInvariantError &&
-          secErr.code === "ARBITRARY_TARGET_FORBIDDEN"
-        ) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end("ARBITRARY_TARGET_FORBIDDEN");
-          return;
-        }
-      }
-      res.writeHead(precheck.status, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(precheck.body);
-      return;
-    }
-
-    try {
-      securityGate.authorizeStreamOpen({
-        callerAccountId,
-        tunnelOwnerAccountId: precheck.ownerAccountId,
-        agentId: precheck.agentId,
-        requestId,
-        clientRequestedTargetAddress,
-      });
-    } catch (secErr) {
-      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end(secErr instanceof ProtocolInvariantError ? secErr.code : "FORBIDDEN");
-      return;
-    }
-
-    if (podDrain.isDraining) {
-      res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "3" });
-      res.end(
-        JSON.stringify({
-          code: "GATEWAY_DRAINING",
-          message: "Gateway Pod is draining; retry against healthy Pod",
-          retryable: true,
-        }),
-      );
-      return;
-    }
-
-    const bodyChunks: Buffer[] = [];
-    let totalReqBytes = 0;
-    let abortedReq = false;
-    const maxReqBytes = 2 * 1024 * 1024;
-    req.on("data", (chunk: Buffer) => {
-      if (abortedReq) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-      totalReqBytes += buf.byteLength;
-      if (totalReqBytes > maxReqBytes) {
-        abortedReq = true;
-        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
-        res.end(
-          JSON.stringify({
-            code: "ENDPOINT_BODY_TOO_LARGE",
-            message: "Endpoint request body exceeds 2MiB tunnel quota",
-            retryable: false,
-          }),
-        );
-        req.destroy();
-        return;
-      }
-      bodyChunks.push(buf);
-    });
-
-    req.on("end", () => {
-      if (abortedReq) return;
-      const reqBody = Buffer.concat(bodyChunks);
-      const pool = getOrCreateForwardPool(precheck.agentId);
-
-      const proxyEffect = Effect.gen(function* () {
-        const handle = yield* pool.acquireStream({ budgetMs: endpointDialBudgetMs });
-        if (handle.ws.readyState !== handle.ws.OPEN) {
-          yield* pool.invalidateBrokenTunnel(handle, Date.now());
-          return yield* Effect.fail(
-            new ProtocolInvariantError(
-              "STREAM_INTERRUPTED",
-              "Forward tunnel closed before OPEN",
-              true,
-            ),
-          );
-        }
-
-        const streamId = nextForwardStreamId++;
-        const muxOpen = handle.mux.openStreamSync({
-          streamId,
-          requestId,
-          mode: "endpoint_http",
-          nowMs: Date.now(),
-        });
-        if (!muxOpen.ok) {
-          return yield* Effect.fail(
-            new ProtocolInvariantError(muxOpen.code, "Forward tunnel stream quota exceeded", true),
-          );
-        }
-
-        const doneDeferred = yield* Deferred.make<
-          {
-            readonly status: number;
-            readonly contentType: string;
-            readonly headers: Readonly<Record<string, string>>;
-            readonly body: Buffer;
-          },
-          ProtocolInvariantError
-        >();
-
-        pendingEndpointStreams.set(streamId, {
-          streamId,
-          requestId,
-          agentId: precheck.agentId,
-          openConfirmed: false,
-          httpStatus: 200,
-          contentType: "application/octet-stream",
-          headers: {},
-          responseChunks: [],
-          doneDeferred,
-        });
-
-        const safeHeaders: Record<string, string> = {};
-        if (typeof req.headers["content-type"] === "string") {
-          safeHeaders["content-type"] = req.headers["content-type"];
-        }
-        if (typeof req.headers["accept"] === "string") {
-          safeHeaders["accept"] = req.headers["accept"];
-        }
-
-        const openFrame: SouthboundDataFrame = {
-          type: "FWD_STREAM_OPEN",
-          streamId,
-          requestId,
-          mode: "endpoint_http",
-          expectedWorkerConnSeq: handle.workerConnSeq,
-          remainingBudgetMs: endpointDialBudgetMs,
-          httpMethod: req.method ?? "GET",
-          subpath: precheck.normSubpath + reqUrl.search,
-          headers: safeHeaders,
-        };
-        sendJson(handle.ws, openFrame);
-
-        // Slice request body using synchronous zero-Fiber-allocation `FourTierStreamMux`:
-        if (reqBody.byteLength > 0) {
-          const pushed = handle.mux.pushChunkSync(streamId, reqBody, Date.now());
-          if (!pushed.ok) {
-            pendingEndpointStreams.delete(streamId);
-            handle.mux.closeStreamNormallySync(streamId);
-            return yield* Effect.fail(
-              new ProtocolInvariantError(pushed.code, "Endpoint request backpressure", true),
-            );
-          }
-          const slices = handle.mux.drainScheduledSlicesSync(Date.now(), 256);
-          for (const sl of slices) {
-            sendJson(handle.ws, {
-              type: "FWD_STREAM_DATA",
-              streamId: sl.streamId,
-              chunkSeq: sl.chunkSeq,
-              payloadBase64: Buffer.from(sl.payload).toString("base64"),
-              byteLength: sl.payload.byteLength,
-            } satisfies SouthboundDataFrame);
-          }
-        }
-        sendJson(handle.ws, {
-          type: "FWD_STREAM_EOF",
-          streamId,
-        } satisfies SouthboundDataFrame);
-
-        const upstream = yield* Deferred.await(doneDeferred).pipe(
-          Effect.timeoutOption(`${endpointDialBudgetMs} millis`),
-          Effect.ensuring(
-            Effect.sync(() => {
-              pendingEndpointStreams.delete(streamId);
-              handle.mux.closeStreamNormallySync(streamId);
-            }),
-          ),
-        );
-
-        if (upstream._tag === "None") {
-          sendJson(handle.ws, {
-            type: "FWD_STREAM_RST",
-            streamId,
-            code: "CANCELLED",
-            message: "Endpoint upstream timeout",
-          } satisfies SouthboundDataFrame);
-          return yield* Effect.fail(
-            new ProtocolInvariantError(
-              "ENDPOINT_UPSTREAM_TIMEOUT",
-              "Timed out waiting for Host endpoint response",
-              true,
-            ),
-          );
-        }
-        return upstream.value;
-      }).pipe(Effect.scoped);
-
-      void runtime
-        .runPromise(Effect.exit(proxyEffect))
-        .then((exit) => {
-          if (res.writableEnded) return;
-          if (exit._tag === "Failure") {
-            const err = Cause.squash(exit.cause);
-            const wire = toWireError(err);
-            const status =
-              wire.code === "AGENT_OFFLINE"
-                ? 503
-                : wire.code === "CREDENTIAL_REVOKED" || wire.code === "AUTH_FORBIDDEN"
-                  ? 403
-                  : 502;
-            res.writeHead(status, { "Content-Type": "application/json" });
-            res.end(JSON.stringify(wire));
-            return;
-          }
-          const up = exit.value;
-          // Enforce strict main-origin HTML block & CSP (`handleEndpointHttpRequest` SSOT invariant!):
-          if (/text\/html|application\/xhtml\+xml/i.test(up.contentType)) {
-            res.writeHead(406, {
-              "content-security-policy": "sandbox; default-src 'none'",
-              "x-content-type-options": "nosniff",
-              "content-type": "text/plain; charset=utf-8",
-            });
-            res.end("HTML_REQUIRES_PREVIEW_ORIGIN");
-            return;
-          }
-          res.writeHead(up.status, {
-            ...up.headers,
-            "content-type": up.contentType,
-            "content-security-policy": "sandbox; default-src 'none'",
-            "x-content-type-options": "nosniff",
-            "x-frame-options": "DENY",
-          });
-          res.end(up.body);
-        })
-        .catch(() => {});
-    });
-  };
+  const proxyEndpointRequest = makeEndpointProxy({
+    kernel,
+    securityGate,
+    poolFor: getOrCreateForwardPool,
+    isDraining: () => podDrain.isDraining,
+    fork: (effect) => runtime.runFork(effect),
+    dialBudgetMs: endpointDialBudgetMs,
+    responseHeadTimeoutMs: opts.endpointResponseHeadTimeoutMs,
+    maxLifetimeMs: opts.endpointMaxLifetimeMs,
+  });
 
   const issueTicketFor = (
     req: http.IncomingMessage,
@@ -925,7 +605,7 @@ export async function startLiveGatewayServer(opts: {
     audit: (line) => securityGate.recordAudit(line),
   });
 
-  const httpServer = http.createServer((req, res) => {
+  const httpServer = http.createServer(HTTP_SERVER_OPTIONS, (req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
       if (podDrain.isDraining) {
@@ -1262,16 +942,61 @@ export async function startLiveGatewayServer(opts: {
 
     const dataConnId = `sfwd_${++nextSouthConnSeq}`;
     const workerConnSeq = hello.workerConnSeq ?? 1;
-    const fwdHandle: ActiveForwardTunnelHandle = {
-      agentId,
-      accountId,
-      connId: dataConnId,
-      workerBootId,
-      workerConnSeq,
-      ws,
-      mux: new FourTierStreamMux({ podBudget: podMemoryBudget }),
+    const pool = getOrCreateForwardPool(agentId);
+    const receiveDataMessage = (text: string): void => {
+      let frame: SouthboundDataFrame;
+      try {
+        frame = JSON.parse(text) as SouthboundDataFrame;
+      } catch {
+        ws.close(1007, "MALFORMED_JSON");
+        return;
+      }
+      if (!frame || typeof frame !== "object" || !("type" in frame)) {
+        ws.close(1007, "INVALID_FRAME");
+        return;
+      }
+      if (frame.type !== "DATA_OUTPUT_CHUNK") return;
+      // 只有仍持有 Control 连接的 Agent 才能输出（B8、B10）。
+      if (!controlSessions.get(agentId)?.handle.active) return;
+      pool.noteTraffic(tunnel, Date.now());
+      const targets = northboundSocketsByAccount.get(accountId);
+      if (!targets) return;
+      const outFrame: NorthboundDownlinkFrame = {
+        type: "OUTPUT_STREAM_FRAME",
+        agentId,
+        conversationId: frame.conversationId,
+        runId: frame.runId,
+        mode: frame.mode,
+        chunk: frame.chunk,
+      };
+      for (const clientWs of targets) {
+        if (!blackholedNorthboundSockets.has(clientWs)) {
+          sendJson(clientWs, outFrame);
+        }
+      }
     };
-    activeForwardHandleByAgent.set(agentId, fwdHandle);
+    const connection = makeWebSocketTunnel({
+      socket: ws,
+      memory: podMemoryBudget,
+      onMessage: receiveDataMessage,
+      onClosed: () => {
+        dset.delete(ws);
+        directory.unregisterWorkerRouteCas({
+          pool: "forward",
+          agentId,
+          expectedGatewayId: gatewayId,
+          expectedBootId: gatewayBootId,
+          expectedConnId: dataConnId,
+        });
+        void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, Date.now())).catch(() => {});
+      },
+    });
+    const tunnel: ForwardTunnel = {
+      connId: dataConnId,
+      workerConnSeq,
+      streamProtocol: hello.streamProtocol,
+      connection,
+    };
     directory.registerWorkerRoute({
       clusterId,
       pool: "forward",
@@ -1286,12 +1011,9 @@ export async function startLiveGatewayServer(opts: {
     });
     podDrain.registerConnection(dataConnId, agentId);
 
-    let dset = dataSocketsByAgent.get(agentId);
-    if (!dset) {
-      dset = new Map();
-      dataSocketsByAgent.set(agentId, dset);
-    }
-    dset.set(ws, { credentialId: identity.credentialId });
+    const dset = dataSocketsByAgent.get(agentId) ?? new Map();
+    dataSocketsByAgent.set(agentId, dset);
+    dset.set(ws, { credentialId, connection });
 
     sendJson(ws, {
       type: "DATA_WELCOME",
@@ -1299,173 +1021,48 @@ export async function startLiveGatewayServer(opts: {
       gatewayId,
       bootId: gatewayBootId,
       serverNowMs: Date.now(),
+      streamProtocol: ENDPOINT_STREAM_PROTOCOL,
     } satisfies SouthboundDataFrame);
 
-    const waiter = pendingForwardDialByAgent.get(agentId);
-    if (waiter) {
-      pendingForwardDialByAgent.delete(agentId);
-      Effect.runSync(Deferred.succeed(waiter, fwdHandle));
+    void runtime
+      .runPromise(
+        pool.adopt(
+          tunnel,
+          Effect.sync(() => ws.close(1000, "FORWARD_POOL_IDLE_CLOSE")),
+        ),
+      )
+      .catch(() => {});
+  };
+
+  /** 直到确认 `101` 之前，升级请求与普通请求走同一套鉴权和错误应答。 */
+  const acceptEndpointUpgrade = (
+    req: http.IncomingMessage,
+    socket: Duplex,
+    first: Buffer,
+    reqUrl: URL,
+  ): void => {
+    socket.on("error", () => {});
+    const res = new http.ServerResponse(req);
+    res.shouldKeepAlive = false;
+    res.assignSocket(socket as Socket);
+    res.once("finish", () => socket.end());
+    if (req.headers.upgrade?.toLowerCase() !== "websocket") {
+      res.writeHead(501, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("UPGRADE_NOT_SUPPORTED");
+      return;
     }
-
-    ws.once("close", () => {
-      dset?.delete(ws);
-      directory.unregisterWorkerRouteCas({
-        pool: "forward",
-        agentId,
-        expectedGatewayId: gatewayId,
-        expectedBootId: gatewayBootId,
-        expectedConnId: dataConnId,
-      });
-      if (activeForwardHandleByAgent.get(agentId) === fwdHandle) {
-        activeForwardHandleByAgent.delete(agentId);
-      }
-      const pool = forwardPoolsByAgent.get(agentId);
-      if (pool) {
-        void runtime
-          .runPromise(pool.invalidateBrokenTunnel(fwdHandle, Date.now()))
-          .catch(() => {});
-      }
-      // Zero auto-replay on transport break (`Starlink-Forward` §4 / `VF4`):
-      const brokenOutcomes = fwdHandle.mux.abortEntireTunnelOnTransportBreakSync();
-      for (const b of brokenOutcomes) {
-        const pendingSt = pendingEndpointStreams.get(b.streamId);
-        if (pendingSt) {
-          pendingEndpointStreams.delete(b.streamId);
-          Effect.runSync(
-            Deferred.fail(
-              pendingSt.doneDeferred,
-              new ProtocolInvariantError(
-                b.status,
-                `Forward tunnel broke (${b.status}, autoReplayed=${b.autoReplayed})`,
-                false,
-              ),
-            ),
-          );
-        }
-      }
-      // Also fail any streams waiting for response on this agent whose mux already drained request bytes:
-      for (const [sid, st] of [...pendingEndpointStreams.entries()]) {
-        if (st.agentId === agentId) {
-          pendingEndpointStreams.delete(sid);
-          Effect.runSync(
-            Deferred.fail(
-              st.doneDeferred,
-              new ProtocolInvariantError(
-                "STREAM_INTERRUPTED",
-                "Forward tunnel closed mid-response; zero auto-replay enforced",
-                false,
-              ),
-            ),
-          );
-        }
-      }
-    });
-
-    ws.on("message", (raw) => {
-      let frame: SouthboundDataFrame;
-      try {
-        frame = JSON.parse(String(raw)) as SouthboundDataFrame;
-      } catch {
-        ws.close(1007, "MALFORMED_JSON");
-        return;
-      }
-      if (!frame || typeof frame !== "object" || !("type" in frame)) {
-        ws.close(1007, "INVALID_FRAME");
-        return;
-      }
-
-      if (frame.type === "FWD_PONG") {
-        return;
-      }
-
-      if (frame.type === "FWD_STREAM_OPEN_OK") {
-        const st = pendingEndpointStreams.get(frame.streamId);
-        if (!st || st.agentId !== agentId) return;
-        st.openConfirmed = true;
-        st.httpStatus = frame.httpStatus ?? 200;
-        st.contentType = frame.contentType ?? "application/octet-stream";
-        st.headers = frame.headers ?? {};
-        fwdHandle.mux.confirmOpenOkSync(frame.streamId, Date.now());
-        return;
-      }
-
-      if (frame.type === "FWD_STREAM_OPEN_ERR") {
-        const st = pendingEndpointStreams.get(frame.streamId);
-        if (!st || st.agentId !== agentId) return;
-        pendingEndpointStreams.delete(frame.streamId);
-        Effect.runSync(
-          Deferred.fail(
-            st.doneDeferred,
-            new ProtocolInvariantError(
-              frame.code,
-              frame.message,
-              frame.code === "STALE_ROUTE",
-            ),
-          ),
-        );
-        return;
-      }
-
-      if (frame.type === "FWD_STREAM_DATA") {
-        const st = pendingEndpointStreams.get(frame.streamId);
-        if (!st || st.agentId !== agentId) return;
-        st.responseChunks.push(Buffer.from(frame.payloadBase64, "base64"));
-        return;
-      }
-
-      if (frame.type === "FWD_STREAM_EOF") {
-        const st = pendingEndpointStreams.get(frame.streamId);
-        if (!st || st.agentId !== agentId) return;
-        pendingEndpointStreams.delete(frame.streamId);
-        Effect.runSync(
-          Deferred.succeed(st.doneDeferred, {
-            status: st.httpStatus,
-            contentType: st.contentType,
-            headers: st.headers,
-            body: Buffer.concat(st.responseChunks),
-          }),
-        );
-        return;
-      }
-
-      if (frame.type === "FWD_STREAM_RST") {
-        const st = pendingEndpointStreams.get(frame.streamId);
-        if (!st || st.agentId !== agentId) return;
-        pendingEndpointStreams.delete(frame.streamId);
-        Effect.runSync(
-          Deferred.fail(
-            st.doneDeferred,
-            new ProtocolInvariantError(frame.code, frame.message, false),
-          ),
-        );
-        return;
-      }
-
-      if (frame.type === "DATA_OUTPUT_CHUNK") {
-        // 只有仍持有 Control 连接的 Agent 才能输出（B8、B10）。
-        if (!controlSessions.get(agentId)?.handle.active) return;
-        forwardPoolsByAgent.get(agentId)?.noteTraffic(fwdHandle, Date.now());
-        const targets = northboundSocketsByAccount.get(accountId);
-        if (!targets) return;
-        const outFrame: NorthboundDownlinkFrame = {
-          type: "OUTPUT_STREAM_FRAME",
-          agentId,
-          conversationId: frame.conversationId,
-          runId: frame.runId,
-          mode: frame.mode,
-          chunk: frame.chunk,
-        };
-        for (const clientWs of targets) {
-          if (!blackholedNorthboundSockets.has(clientWs)) {
-            sendJson(clientWs, outFrame);
-          }
-        }
-      }
-    });
+    withPrincipal(req, res, "agent.endpoint", (principal) =>
+      proxyEndpointRequest(req, res, reqUrl, principal.accountId, { socket, first }),
+    );
   };
 
   httpServer.on("upgrade", (req, socket, head) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+
+    if (reqUrl.pathname.startsWith("/a/")) {
+      acceptEndpointUpgrade(req, socket, head, reqUrl);
+      return;
+    }
 
     if (reqUrl.pathname === "/northbound") {
       const ticket = reqUrl.searchParams.get("ticket") ?? "";
@@ -1921,14 +1518,16 @@ export async function startLiveGatewayServer(opts: {
               reason: "pod_draining",
             } satisfies SouthboundControlGatewayToHostFrame);
           }
-          const fwd = activeForwardHandleByAgent.get(df.agentId);
+          const fwd = forwardPoolsByAgent.get(df.agentId)?.current;
           if (fwd && fwd.connId === df.connId) {
-            sendJson(fwd.ws, {
-              type: "FWD_DRAIN",
-              earliestRedialAtMs: df.earliestRedialAtMs,
-              spreadMs: df.spreadMs,
-              hardCloseAtMs: df.hardCloseAtMs,
-            } satisfies SouthboundDataFrame);
+            fwd.connection.sendMessage(
+              JSON.stringify({
+                type: "FWD_DRAIN",
+                earliestRedialAtMs: df.earliestRedialAtMs,
+                spreadMs: df.spreadMs,
+                hardCloseAtMs: df.hardCloseAtMs,
+              } satisfies SouthboundDataFrame),
+            );
           }
         }
       }

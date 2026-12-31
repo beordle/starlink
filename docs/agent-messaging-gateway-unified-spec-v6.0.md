@@ -1678,7 +1678,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 ### 9.2 `1 + 0` 常驻控制 / 按需数据双池架构与单飞合并（`OnDemandForwardPool`，`T09 / VF1 / VF10`）
 1. **稳态 `1 + 0` 连接模型**：
    - **`Control / Notify WSS`（`/southbound/control`，常驻 `1` 条）**：承载 `Mailbox` 领取、增量同步 RPC、审批与中断、`SOUTH_COMMITTED_BATCH` / `SOUTH_PUSH_SIGNALS` + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)`**、双向 `20s ± 10%` `SOUTH_PING/PONG` 以及 `ENSURE_FORWARD_TUNNEL` 唤醒信令；
-   - **`Data / Forward WSS`（`/southbound/data`，静默期 `0` 条，按需拉起）**：专职承载 `Agent Endpoint` HTTP/API/MCP/文件流多路复用子流（`FWD_STREAM_*`）与高频终端旁路流（`DATA_OUTPUT_CHUNK`）。静默在线机器占 `0` 条 `Forward` 连接；当 `EffectWorker` 启动活跃 `Run` 或网关收到 `/a/{agentId}/*` 请求时按需单飞拉起，所有活跃流结束且静默满 **`60s ± 20%`**（`[48s, 72s]`）后自动优雅关闭回 `0` 条（正常空闲关闭绝不计入退避失败计数）。**空闲关闭只由网关决定**：只有网关知道是否正要开流，若 Host 也自行计时关闭，就会与网关开流相撞而返回 `502`。Host 主动拨出的连接同样登记进 `OnDemandForwardPool` 计时；Host 仅在收到 `FWD_DRAIN` 且存量流全部结束后主动关闭。
+   - **`Data / Forward WSS`（`/southbound/data`，静默期 `0` 条，按需拉起）**：专职承载 `Agent Endpoint` HTTP/API/MCP/文件流多路复用子流（§9.6）与高频终端旁路流（`DATA_OUTPUT_CHUNK`）。静默在线机器占 `0` 条 `Forward` 连接；当 `EffectWorker` 启动活跃 `Run` 或网关收到 `/a/{agentId}/*` 请求时按需单飞拉起，所有活跃流结束且静默满 **`60s ± 20%`**（`[48s, 72s]`）后自动优雅关闭回 `0` 条（正常空闲关闭绝不计入退避失败计数）。**空闲关闭只由网关决定**：只有网关知道是否正要开流，若 Host 也自行计时关闭，就会与网关开流相撞而返回 `502`。Host 主动拨出的连接同样登记进 `OnDemandForwardPool` 计时；Host 仅在收到 `FWD_DRAIN` 且存量流全部结束后主动关闭。
 2. **单飞拨号合并与取消隔离（`VF1`）**：
    - 同一 `agentId` 冷态下并发到达 100 个请求时，`OnDemandForwardPool` 通过 `Effect` `Semaphore(1) + Deferred` 合并为 **唯一 `1` 次** `ENSURE_FORWARD_TUNNEL` 拨号；
    - 单个等待者超时取消仅递减 `pendingWaiters`，只要仍有其他等待者或活跃流，共享拨号继续完成；仅当**全部**等待者均已取消且 `activeStreams === 0` 时，才中断在途拨号（或即刻释放刚建好的空连接），绝不留下无人消费的幽灵连接。
@@ -1691,9 +1691,9 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 ### 9.4 零 Fiber 分配四级流控、反压与断链零自动重放（`VF3 / VF4`）
 1. **四级硬内存配额与加权字节轮转（`FourTierStreamMux` + `PodMemoryBudget`）**：
    - **切片层**：流数据按 **`<= 16 KiB`** 切片交织发送，`interactive / endpoint_http` 流与 `batch` 文件流按 **`3 : 1` 量子加权轮转**，大文件下载绝不饿死终端交互或控制信令；
-   - **单流层**：每个方向各有 `256 KiB` 接收额度和 `<= 64 KiB` 待发积压。接收方把数据**真正交给下游之后**才归还额度；额度用完，发送方停止读取自己的来源，于是慢客户端会一路反压到 Agent 上的服务，数据不在网关堆积；
+   - **单流层**：每个方向各有 `256 KiB` 接收额度和 `<= 32 KiB` 待发积压。接收方把数据**真正交给下游之后**才归还额度；额度用完，发送方停止读取自己的来源，于是慢客户端会一路反压到 Agent 上的服务，数据不在网关堆积；
    - **读得慢不是错误**：只要仍有进展就一直保持。单流额度用尽且持续 **`120s`** 毫无进展时，才仅对该流发 `RESET(SLOW_CONSUMER)`（没有积压的空闲流，例如安静的 SSE，永不因此重置）。原先的 `5s` 会切断暂停播放的视频和切到后台的手机；
-   - **单隧道层（`<= 2 MiB` 待发，`<= 64` 并发流）** 与 **单 Pod 层（`<= 512 MiB`）**：Pod 配额在**开流时**按单流上限（`256 + 64 KiB`）一次预留、关流时归还，因此已打开的流不会中途因 Pod 内存不足失败；预留不到即以可重试的 `503` 拒绝新流。预留达 **`80%`** 立即锁存拒绝新 `batch` 流（优先保交互流），回落至 **`<= 65%` 并持续稳定 `30s`** 后解除锁存（迟滞防抖）。
+   - **单隧道层（`<= 64` 并发流，待发合计 `<= 2 MiB`，恰好容纳每条流各自排满，因此停滞的流不会挤占其他流）** 与 **单 Pod 层（`<= 512 MiB`）**：Pod 配额在**开流时**按单流上限（`256 + 32 KiB`）一次预留、关流时归还，因此已打开的流不会中途因 Pod 内存不足失败；预留不到即以可重试的 `503` 拒绝新流。预留达 **`80%`** 立即锁存拒绝新 `batch` 流（优先保交互流），回落至 **`<= 65%` 并持续稳定 `30s`** 后解除锁存（迟滞防抖）。
 2. **断链零自动重放与 `SOUTH_PUB_ACK` 半开黑洞保护（`VF4 / VF7 / VF10`）**：
    - 物理隧道在 `OPEN` 已发出后断开时，网关代理层**自动重放次数恒为 `0`**：未收到响应头返 `OUTCOME_UNKNOWN(retryable=false)`；响应头已转给调用方的，状态码无法再改，直接切断该连接，调用方据此得知响应不完整（`STREAM_INTERRUPTED`）；
    - `AgentHostDaemon` 开启 `deferPublicationAck: true`：**`sync_state.published_pts` 与 `push_outbox.dispatched` 仅在收到网关返回的 `SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 后才推进落盘**；若遇 NAT 静默丢包导致 TCP 半开黑洞（`ws.send` 写入死内核缓冲区但对端未收），双向 `20s ± 10%` `SOUTH_PING/PONG` 在连续 **2 次** 未收到匹配 nonce 的 `Pong`（约 `40s`）后主动掐断半开连接，重连握手 `SOUTH_WELCOME` 后自动重刷未获 `SOUTH_PUB_ACK` 的 `pts` 批次与高优审批系统 Push，实现**半开黑洞下零丢消息、零漏锁屏通知**。

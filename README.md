@@ -8,12 +8,13 @@
 2. **`packages/tunnel-forward`**：`Starlink-Forward` 反向隧道核心库（`Effect v4` 控制面 + **零 Fiber 分配同步 `Uint8Array` 热路径**）：
    - `OnDemandForwardPool`（100 并发冷请求单飞合并为 1 次拨号、部分/全取消隔离、`60s ± 20%` 空闲自动释放回 `0` 连接）；
    - `TunnelBackoffController` & `LayeredGatewayAdmissionGate`（`W >= N / R` 机群首波散列、`>= 60s + >= 2 Pongs` 稳定度重置、`Retry-After` 下限、`429` 租户 / `503` 池双层令牌桶）；
-   - `FourTierStreamMux` & `PodMemoryBudget`（`16KiB` 切片、`3:1` 交互优先轮转、`64KiB / 5s SLOW_CONSUMER` 单流独立熔断、`2MiB` 隧道 / `512MiB` Pod `80% -> 65%×30s` 批流削峰、断链**零自动重放** `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）；
+   - `FourTierStreamMux` & `PodMemoryBudget`（`16KiB` 切片、`3:1` 交互优先轮转、读得慢则反压到对端、停滞 `120s` 才单流重置、`2MiB` 隧道 / `512MiB` Pod `80% -> 65%×30s` 批流削峰、断链**零自动重放** `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）；
+   - `transport.ts`（与 WebSocket 无关的隧道传输接口：流、短消息、断线事件）与它的首个实现 `webSocketTunnel.ts`（二进制帧、双向额度、心跳）；
    - `MultiClusterDirectory` & `WorkerActiveConnectionFence`（`(clusterId, gatewayId, bootId, connId)` 四元组路由、心跳 **`0` Redis 写**、CAS 注销、Redis 主从回滚 `A -> B -> A` 免疫与路由自愈）；
    - `BidirectionalHeartbeatMonitor`（`20s ± 10%` 双向探测，2 次丢 `Pong` 掐断半开连接）、`PodDrainStateMachine`（K8s `105s` 四阶段幂等摘流）、`ByomSecurityGate`（跨租户与内网 Pod IP SSRF 拦截、零敏感载荷脱敏审计）。
 3. **`packages/effect-acp`**：直接引入 `t3code` 的纯 `Effect v4` ACP v1.21 + v2 alpha.3 双向协议引擎与官方测试桩 `test/fixtures/acp-mock-peer.ts`。
-4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /v1/ws-tickets`（须带访问令牌）、`WS /northbound`、`/v1/agent-enrollments`（宿主机配对）、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（前置鉴权/防 SSRF/禁 HTML `406` + `16KiB` 多路复用流）。
-5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data` + 空闲自动回收）、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
+4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /v1/ws-tickets`（须带访问令牌）、`WS /northbound`、`/v1/agent-enrollments`（宿主机配对）、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（`endpointProxy.ts`：前置鉴权/防 SSRF/禁 HTML `406`，请求与响应边收边转，支持大文件、SSE 与 WebSocket 升级）。
+5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data`，何时空闲关闭由网关决定）、`--endpoint-origin` 指定的本机 HTTP 服务转发、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
 6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，断线退避重连、后台 `30s` 停止重连、`150ms` 亮屏竞速）、本地发件箱（`outbox.ts`，指令先落盘再按会话顺序发送）、`1s` 静默探活、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
 7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
 
@@ -74,6 +75,10 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 
 做内存快照之前先向宿主机发送 `SIGUSR2`，等它输出 `HOST_SNAPSHOT_READY` 再拍摄，拍摄之后才签发下一份授权。
 
+### 开放本机的 HTTP 服务
+
+宿主机以 `--endpoint-origin http://127.0.0.1:3000` 启动后，持 `agent.endpoint` 权限的令牌即可经 `https://<网关>/a/{agentId}/...` 访问这个服务，路径还须在该 Agent 的白名单内。大文件、SSE、上传和 WebSocket 都是边收边转，没有总大小上限；单条流最长 1 小时（规范 §9.6）。主域名不返回 HTML，因此还不能直接用浏览器打开 Agent 上的网页。网关与宿主机须一起升级：版本不一致时这一功能返回 `ENDPOINT_PROTOCOL_MISMATCH`，其他功能不受影响。
+
 ## 一键运行全量验收
 
 需要 Node.js `>= 22.19`。仓库是 npm workspaces：每个包在自己的 `package.json` 声明运行时依赖，根目录只放工具链与跨包测试的依赖。
@@ -81,7 +86,7 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (13/13) + 宿主机信箱拒绝 (2/2) + 客户端发件箱 (15/15) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + 属性测试 (9/9) -> 104/104 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (13/13) + 宿主机信箱拒绝 (2/2) + 客户端发件箱 (15/15) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) -> 122/122 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/mailbox.qnt 生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
 npm run verify:model  # 穷举检查协议性质（四个小场景），需要 Java 17

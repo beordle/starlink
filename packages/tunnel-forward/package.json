@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./transport": "./transport.ts",
+    "./webSocketTunnel": "./webSocketTunnel.ts"
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",

@@ -26,7 +26,7 @@ type DialPlan = "ok" | "refused" | "hangs";
 type UserStep =
   | { readonly kind: "acquire"; readonly budgetMs: number }
   | { readonly kind: "cancel" | "release" | "break"; readonly pick: number }
-  | { readonly kind: "shutdown" }
+  | { readonly kind: "shutdown" | "adopt" }
   | { readonly kind: "advance"; readonly ms: number };
 
 const pick = fc.nat(7);
@@ -41,7 +41,7 @@ const userStep: fc.Arbitrary<UserStep> = fc.oneof(
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("cancel" as const), pick }) },
   { weight: 3, arbitrary: fc.record({ kind: fc.constant("release" as const), pick }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("break" as const), pick }) },
-  { weight: 1, arbitrary: fc.constant({ kind: "shutdown" as const }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constantFrom("shutdown" as const, "adopt" as const) }) },
   {
     weight: 3,
     arbitrary: fc.record({
@@ -55,7 +55,7 @@ interface Tunnel {
   readonly id: number;
 }
 
-test("隧道池属性：请求必在预算内有结果，使用中的隧道不被关闭，闲置后全部释放", () =>
+test("隧道池属性：请求必在预算内有结果，无论隧道由哪一端建立，使用中的隧道不被关闭，闲置后全部释放", () =>
   checkProperty(
     fc.asyncProperty(
       fc.scheduler(),
@@ -150,6 +150,18 @@ test("隧道池属性：请求必在预算内有结果，使用中的隧道不�
                       if (!entry) return;
                       broken.add(entry[1].tunnel.id);
                       return interleaving.fork(pool.invalidateBrokenTunnel(entry[1].tunnel, 0));
+                    }
+                    case "adopt": {
+                      // 对端只在旧隧道已不可用时才主动建立，因此现有的那条允许被关掉。
+                      for (const id of open) broken.add(id);
+                      const tunnel = { id: 1_000 + i };
+                      open.add(tunnel.id);
+                      const release = Effect.sync(() => {
+                        const inUse = [...leases.values()].some((lease) => lease.tunnel === tunnel);
+                        check(!inUse || broken.has(tunnel.id) || stopped, "接管的隧道仍在使用就被关闭");
+                        open.delete(tunnel.id);
+                      });
+                      return interleaving.fork(pool.adopt(tunnel, release));
                     }
                     case "shutdown":
                       stopped = true;
