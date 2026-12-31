@@ -3,14 +3,14 @@
  *
  * Wraps the `v5.3` `StatelessAgentGateway` SQLite control plane (`mailbox_commands`, `agent_registry`,
  * 10s one-time `wsTicket` `GETDEL`) with:
- * - `POST /auth/ws-ticket` -> issues short-lived single-use `wsTicket`
+ * - `POST /v1/ws-tickets` (Bearer access token) -> issues short-lived single-use `wsTicket`
  * - `WS /northbound?ticket=...` -> Client multiplexed RPCs + real-time `NOTIFY_DATA` / `MAILBOX_UPDATED`
  * - `WS /southbound/control` -> Agent Control WSS (async `Semaphore(1)` FIFO Mailbox drain, online approvals,
  *   disconnect -> `dispatched_unconfirmed` reconciliation)
  * - `WS /southbound/data` -> Physically isolated Agent Data WSS (`OUTPUT_STREAM_FRAME` bypass streaming,
  *   zero head-of-line blocking against Control WSS!)
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { URL } from "node:url";
@@ -25,8 +25,14 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import {
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
+  WS_CLOSE_AUTH_EXPIRED,
   assertRoutingIdentifierBounds,
+  assertScope,
+  requiredScopeForRpc,
   type AgentAuthorityLease,
+  type AuthRefreshResult,
+  type ClientPrincipal,
+  type ClientScope,
   type CommandReceiptStatus,
   type IssueWsTicketRequest,
   type IssueWsTicketResponse,
@@ -48,8 +54,16 @@ import {
   PodMemoryBudget,
   TunnelBackoffController,
 } from "@starlink/tunnel-forward";
-import { StatelessAgentGateway, type AgentConnectionHandle } from "./kernel.ts";
+import { authHttpStatus, authenticateBearer, type ClientAuthenticator } from "./clientAuth.ts";
+import {
+  StatelessAgentGateway,
+  type AgentConnectionHandle,
+  type ConnectedDeviceSession,
+} from "./kernel.ts";
 import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
+
+/** `setTimeout` 的上限，超过会立即触发。 */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 interface RemoteAgentControlSession {
   readonly agentId: string;
@@ -134,35 +148,37 @@ export interface LiveGatewayServerHandle {
   readonly close: () => Promise<void>;
 }
 
-export async function startLiveGatewayServer(opts?: {
+export async function startLiveGatewayServer(opts: {
+  readonly clientAuthenticator: ClientAuthenticator;
   readonly dbPath?: string;
   readonly port?: number;
   readonly onlineLeaseMs?: number;
   readonly clusterId?: string;
   readonly gatewayId?: string;
   readonly bootId?: string;
+  /** 南向拨号票据的签名密钥；多副本部署必须显式配置同一个值，缺省为本进程随机生成。 */
   readonly dialSecret?: string;
   readonly requireDialTickets?: boolean;
   readonly southHeartbeatIntervalMs?: number;
   readonly forwardIdleCloseMs?: number;
   readonly endpointDialBudgetMs?: number;
 }): Promise<LiveGatewayServerHandle> {
-  const onlineLeaseMs = opts?.onlineLeaseMs ?? 30_000;
-  const clusterId = opts?.clusterId ?? "cell-local-1";
-  const gatewayId = opts?.gatewayId ?? "gw-1";
-  const gatewayBootId = opts?.bootId ?? `gboot_${randomUUID()}`;
-  const requireDialTickets = opts?.requireDialTickets ?? false;
-  const southHeartbeatIntervalMs = opts?.southHeartbeatIntervalMs ?? 20_000;
-  const forwardIdleCloseMs = opts?.forwardIdleCloseMs ?? 60_000;
-  const endpointDialBudgetMs = opts?.endpointDialBudgetMs ?? 5_000;
+  const onlineLeaseMs = opts.onlineLeaseMs ?? 30_000;
+  const clusterId = opts.clusterId ?? "cell-local-1";
+  const gatewayId = opts.gatewayId ?? "gw-1";
+  const gatewayBootId = opts.bootId ?? `gboot_${randomUUID()}`;
+  const requireDialTickets = opts.requireDialTickets ?? false;
+  const southHeartbeatIntervalMs = opts.southHeartbeatIntervalMs ?? 20_000;
+  const forwardIdleCloseMs = opts.forwardIdleCloseMs ?? 60_000;
+  const endpointDialBudgetMs = opts.endpointDialBudgetMs ?? 5_000;
 
-  const db = new DatabaseSync(opts?.dbPath ?? ":memory:");
-  if (opts?.dbPath && opts.dbPath !== ":memory:") {
+  const db = new DatabaseSync(opts.dbPath ?? ":memory:");
+  if (opts.dbPath && opts.dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   const kernel = new StatelessAgentGateway(db);
   const directory = new MultiClusterDirectory();
-  const securityGate = new ByomSecurityGate(opts?.dialSecret ?? "amg-stage0-default-dial-secret");
+  const securityGate = new ByomSecurityGate(opts.dialSecret ?? randomBytes(32).toString("hex"));
   const podDrain = new PodDrainStateMachine();
   const podMemoryBudget = new PodMemoryBudget();
 
@@ -405,6 +421,381 @@ export async function startLiveGatewayServer(opts?: {
     maxPayload: 256 * 1024,
   });
 
+  /** 所有 HTTP 入口共用：先验证身份和权限，通过后才处理请求。 */
+  const withPrincipal = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    required: ClientScope | null,
+    handle: (principal: ClientPrincipal) => void,
+  ): void => {
+    void runtime
+      .runPromise(
+        Effect.exit(
+          authenticateBearer(opts.clientAuthenticator, req.headers.authorization).pipe(
+            Effect.tap((principal) =>
+              Effect.try({
+                try: () => assertScope(principal, required, Date.now()),
+                catch: (err) => err as ProtocolInvariantError,
+              }),
+            ),
+          ),
+        ),
+      )
+      .then((exit) => {
+        if (exit._tag === "Success") {
+          handle(exit.value);
+          return;
+        }
+        const err = Cause.squash(exit.cause);
+        const status = (err instanceof ProtocolInvariantError && authHttpStatus(err)) || 500;
+        res.writeHead(status, {
+          "Content-Type": "application/json",
+          // 未读完的请求体不再接收。
+          Connection: "close",
+          ...(status === 401 ? { "WWW-Authenticate": "Bearer" } : {}),
+          ...(status === 503 ? { "Retry-After": "3" } : {}),
+        });
+        res.end(JSON.stringify(toWireError(err)));
+      })
+      .catch(() => res.destroy());
+  };
+
+  const proxyEndpointRequest = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    reqUrl: URL,
+    callerAccountId: string,
+  ): void => {
+    const clientRequestedTargetAddress =
+      typeof req.headers["x-starlink-target-pod-ip"] === "string"
+        ? req.headers["x-starlink-target-pod-ip"]
+        : undefined;
+    const requestId =
+      typeof req.headers["x-request-id"] === "string"
+        ? req.headers["x-request-id"]
+        : `epreq_${randomUUID()}`;
+
+    const precheck = kernel.authorizeLiveEndpointPrecheck({
+      path: reqUrl.pathname,
+      callerAccountId,
+    });
+    if (!precheck.ok) {
+      // Also record BYOM security audit if caller attempted arbitrary target IP or cross-tenant access:
+      try {
+        securityGate.authorizeStreamOpen({
+          callerAccountId,
+          tunnelOwnerAccountId: callerAccountId,
+          agentId: reqUrl.pathname.split("/")[2] ?? "unknown",
+          requestId,
+          clientRequestedTargetAddress,
+        });
+      } catch (secErr) {
+        if (
+          secErr instanceof ProtocolInvariantError &&
+          secErr.code === "ARBITRARY_TARGET_FORBIDDEN"
+        ) {
+          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("ARBITRARY_TARGET_FORBIDDEN");
+          return;
+        }
+      }
+      res.writeHead(precheck.status, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(precheck.body);
+      return;
+    }
+
+    try {
+      securityGate.authorizeStreamOpen({
+        callerAccountId,
+        tunnelOwnerAccountId: precheck.ownerAccountId,
+        agentId: precheck.agentId,
+        requestId,
+        clientRequestedTargetAddress,
+      });
+    } catch (secErr) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(secErr instanceof ProtocolInvariantError ? secErr.code : "FORBIDDEN");
+      return;
+    }
+
+    if (podDrain.isDraining) {
+      res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "3" });
+      res.end(
+        JSON.stringify({
+          code: "GATEWAY_DRAINING",
+          message: "Gateway Pod is draining; retry against healthy Pod",
+          retryable: true,
+        }),
+      );
+      return;
+    }
+
+    const bodyChunks: Buffer[] = [];
+    let totalReqBytes = 0;
+    let abortedReq = false;
+    const maxReqBytes = 2 * 1024 * 1024;
+    req.on("data", (chunk: Buffer) => {
+      if (abortedReq) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      totalReqBytes += buf.byteLength;
+      if (totalReqBytes > maxReqBytes) {
+        abortedReq = true;
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end(
+          JSON.stringify({
+            code: "ENDPOINT_BODY_TOO_LARGE",
+            message: "Endpoint request body exceeds 2MiB tunnel quota",
+            retryable: false,
+          }),
+        );
+        req.destroy();
+        return;
+      }
+      bodyChunks.push(buf);
+    });
+
+    req.on("end", () => {
+      if (abortedReq) return;
+      const reqBody = Buffer.concat(bodyChunks);
+      const pool = getOrCreateForwardPool(precheck.agentId);
+
+      const proxyEffect = Effect.gen(function* () {
+        const lease = yield* pool.acquireStream({ budgetMs: endpointDialBudgetMs });
+        return yield* Effect.gen(function* () {
+          const handle = lease.handle;
+          if (handle.ws.readyState !== handle.ws.OPEN) {
+            yield* pool.invalidateBrokenTunnel(handle, Date.now());
+            return yield* Effect.fail(
+              new ProtocolInvariantError(
+                "STREAM_INTERRUPTED",
+                "Forward tunnel closed before OPEN",
+                true,
+              ),
+            );
+          }
+
+          const streamId = nextForwardStreamId++;
+          const muxOpen = handle.mux.openStreamSync({
+            streamId,
+            requestId,
+            mode: "endpoint_http",
+            nowMs: Date.now(),
+          });
+          if (!muxOpen.ok) {
+            return yield* Effect.fail(
+              new ProtocolInvariantError(muxOpen.code, "Forward tunnel stream quota exceeded", true),
+            );
+          }
+
+          const doneDeferred = yield* Deferred.make<
+            {
+              readonly status: number;
+              readonly contentType: string;
+              readonly headers: Readonly<Record<string, string>>;
+              readonly body: Buffer;
+            },
+            ProtocolInvariantError
+          >();
+
+          pendingEndpointStreams.set(streamId, {
+            streamId,
+            requestId,
+            agentId: precheck.agentId,
+            openConfirmed: false,
+            httpStatus: 200,
+            contentType: "application/octet-stream",
+            headers: {},
+            responseChunks: [],
+            doneDeferred,
+          });
+
+          const safeHeaders: Record<string, string> = {};
+          if (typeof req.headers["content-type"] === "string") {
+            safeHeaders["content-type"] = req.headers["content-type"];
+          }
+          if (typeof req.headers["accept"] === "string") {
+            safeHeaders["accept"] = req.headers["accept"];
+          }
+
+          const openFrame: SouthboundDataFrame = {
+            type: "FWD_STREAM_OPEN",
+            streamId,
+            requestId,
+            accountId: precheck.ownerAccountId,
+            agentId: precheck.agentId,
+            mode: "endpoint_http",
+            expectedWorkerConnSeq: handle.workerConnSeq,
+            remainingBudgetMs: endpointDialBudgetMs,
+            httpMethod: req.method ?? "GET",
+            subpath: precheck.normSubpath + reqUrl.search,
+            headers: safeHeaders,
+          };
+          sendJson(handle.ws, openFrame);
+
+          // Slice request body using synchronous zero-Fiber-allocation `FourTierStreamMux`:
+          if (reqBody.byteLength > 0) {
+            const pushed = handle.mux.pushChunkSync(streamId, reqBody, Date.now());
+            if (!pushed.ok) {
+              pendingEndpointStreams.delete(streamId);
+              handle.mux.closeStreamNormallySync(streamId);
+              return yield* Effect.fail(
+                new ProtocolInvariantError(pushed.code, "Endpoint request backpressure", true),
+              );
+            }
+            const slices = handle.mux.drainScheduledSlicesSync(Date.now(), 256);
+            for (const sl of slices) {
+              sendJson(handle.ws, {
+                type: "FWD_STREAM_DATA",
+                streamId: sl.streamId,
+                chunkSeq: sl.chunkSeq,
+                payloadBase64: Buffer.from(sl.payload).toString("base64"),
+                byteLength: sl.payload.byteLength,
+              } satisfies SouthboundDataFrame);
+            }
+          }
+          sendJson(handle.ws, {
+            type: "FWD_STREAM_EOF",
+            streamId,
+          } satisfies SouthboundDataFrame);
+
+          const upstream = yield* Deferred.await(doneDeferred).pipe(
+            Effect.timeoutOption(`${endpointDialBudgetMs} millis`),
+            Effect.ensuring(
+              Effect.sync(() => {
+                pendingEndpointStreams.delete(streamId);
+                handle.mux.closeStreamNormallySync(streamId);
+              }),
+            ),
+          );
+
+          if (upstream._tag === "None") {
+            sendJson(handle.ws, {
+              type: "FWD_STREAM_RST",
+              streamId,
+              code: "CANCELLED",
+              message: "Endpoint upstream timeout",
+            } satisfies SouthboundDataFrame);
+            return yield* Effect.fail(
+              new ProtocolInvariantError(
+                "ENDPOINT_UPSTREAM_TIMEOUT",
+                "Timed out waiting for Host endpoint response",
+                true,
+              ),
+            );
+          }
+          return upstream.value;
+        }).pipe(Effect.ensuring(lease.releaseStream));
+      });
+
+      void runtime
+        .runPromise(Effect.exit(proxyEffect))
+        .then((exit) => {
+          if (res.writableEnded) return;
+          if (exit._tag === "Failure") {
+            const err = Cause.squash(exit.cause);
+            const wire = toWireError(err);
+            const status =
+              wire.code === "AGENT_OFFLINE"
+                ? 503
+                : wire.code === "CREDENTIAL_REVOKED" || wire.code === "AUTH_FORBIDDEN"
+                  ? 403
+                  : 502;
+            res.writeHead(status, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(wire));
+            return;
+          }
+          const up = exit.value;
+          // Enforce strict main-origin HTML block & CSP (`handleEndpointHttpRequest` SSOT invariant!):
+          if (/text\/html|application\/xhtml\+xml/i.test(up.contentType)) {
+            res.writeHead(406, {
+              "content-security-policy": "sandbox; default-src 'none'",
+              "x-content-type-options": "nosniff",
+              "content-type": "text/plain; charset=utf-8",
+            });
+            res.end("HTML_REQUIRES_PREVIEW_ORIGIN");
+            return;
+          }
+          res.writeHead(up.status, {
+            ...up.headers,
+            "content-type": up.contentType,
+            "content-security-policy": "sandbox; default-src 'none'",
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+          });
+          res.end(up.body);
+        })
+        .catch(() => {});
+    });
+  };
+
+  const issueTicketFor = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    principal: ClientPrincipal,
+  ): void => {
+    const chunks: Buffer[] = [];
+    let byteLen = 0;
+    let abortedTooLarge = false;
+    req.on("data", (chunk: Buffer) => {
+      if (abortedTooLarge) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      byteLen += buf.byteLength;
+      if (byteLen > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
+        abortedTooLarge = true;
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end(
+          JSON.stringify({
+            code: "REQUEST_BODY_TOO_LARGE",
+            message: `wsTicket request exceeds ${PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES} bytes`,
+            retryable: false,
+          }),
+        );
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (abortedTooLarge) return;
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<IssueWsTicketRequest>;
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          typeof parsed.deviceId !== "string"
+        ) {
+          throw new ProtocolInvariantError(
+            "INVALID_WS_TICKET_REQUEST",
+            "deviceId must be a non-empty string",
+            false,
+          );
+        }
+        assertRoutingIdentifierBounds("deviceId", parsed.deviceId);
+        if (
+          parsed.platform !== undefined &&
+          !["ios", "android", "web", "desktop"].includes(parsed.platform)
+        ) {
+          throw new ProtocolInvariantError(
+            "INVALID_WS_TICKET_PLATFORM",
+            "Unsupported client platform",
+            false,
+          );
+        }
+        const nowMs = Date.now();
+        const issued: IssueWsTicketResponse = {
+          ...kernel.issueWsTicket({ principal, deviceId: parsed.deviceId, nowMs }),
+          accountId: principal.accountId,
+          authorizationTtlMs: Math.max(0, principal.expiresAtMs - nowMs),
+        };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(issued));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(toWireError(err)));
+      }
+    });
+  };
+
   const httpServer = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
@@ -419,337 +810,14 @@ export async function startLiveGatewayServer(opts?: {
     }
 
     if (reqUrl.pathname.startsWith("/a/")) {
-      const callerAccountId =
-        typeof req.headers["x-starlink-account-id"] === "string"
-          ? req.headers["x-starlink-account-id"]
-          : undefined;
-      const clientRequestedTargetAddress =
-        typeof req.headers["x-starlink-target-pod-ip"] === "string"
-          ? req.headers["x-starlink-target-pod-ip"]
-          : undefined;
-      const requestId =
-        typeof req.headers["x-request-id"] === "string"
-          ? req.headers["x-request-id"]
-          : `epreq_${randomUUID()}`;
-
-      const precheck = kernel.authorizeLiveEndpointPrecheck({
-        path: reqUrl.pathname,
-        callerAccountId,
-      });
-      if (!precheck.ok) {
-        // Also record BYOM security audit if caller attempted arbitrary target IP or cross-tenant access:
-        try {
-          securityGate.authorizeStreamOpen({
-            callerAccountId: callerAccountId ?? "(anonymous)",
-            tunnelOwnerAccountId: callerAccountId ?? "(owner)",
-            agentId: reqUrl.pathname.split("/")[2] ?? "unknown",
-            requestId,
-            clientRequestedTargetAddress,
-          });
-        } catch (secErr) {
-          if (
-            secErr instanceof ProtocolInvariantError &&
-            secErr.code === "ARBITRARY_TARGET_FORBIDDEN"
-          ) {
-            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end("ARBITRARY_TARGET_FORBIDDEN");
-            return;
-          }
-        }
-        res.writeHead(precheck.status, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end(precheck.body);
-        return;
-      }
-
-      try {
-        securityGate.authorizeStreamOpen({
-          callerAccountId: callerAccountId!,
-          tunnelOwnerAccountId: precheck.ownerAccountId,
-          agentId: precheck.agentId,
-          requestId,
-          clientRequestedTargetAddress,
-        });
-      } catch (secErr) {
-        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end(secErr instanceof ProtocolInvariantError ? secErr.code : "FORBIDDEN");
-        return;
-      }
-
-      if (podDrain.isDraining) {
-        res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "3" });
-        res.end(
-          JSON.stringify({
-            code: "GATEWAY_DRAINING",
-            message: "Gateway Pod is draining; retry against healthy Pod",
-            retryable: true,
-          }),
-        );
-        return;
-      }
-
-      const bodyChunks: Buffer[] = [];
-      let totalReqBytes = 0;
-      let abortedReq = false;
-      const maxReqBytes = 2 * 1024 * 1024;
-      req.on("data", (chunk: Buffer) => {
-        if (abortedReq) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-        totalReqBytes += buf.byteLength;
-        if (totalReqBytes > maxReqBytes) {
-          abortedReq = true;
-          res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
-          res.end(
-            JSON.stringify({
-              code: "ENDPOINT_BODY_TOO_LARGE",
-              message: "Endpoint request body exceeds 2MiB tunnel quota",
-              retryable: false,
-            }),
-          );
-          req.destroy();
-          return;
-        }
-        bodyChunks.push(buf);
-      });
-
-      req.on("end", () => {
-        if (abortedReq) return;
-        const reqBody = Buffer.concat(bodyChunks);
-        const pool = getOrCreateForwardPool(precheck.agentId);
-
-        const proxyEffect = Effect.gen(function* () {
-          const lease = yield* pool.acquireStream({ budgetMs: endpointDialBudgetMs });
-          return yield* Effect.gen(function* () {
-            const handle = lease.handle;
-            if (handle.ws.readyState !== handle.ws.OPEN) {
-              yield* pool.invalidateBrokenTunnel(handle, Date.now());
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "STREAM_INTERRUPTED",
-                  "Forward tunnel closed before OPEN",
-                  true,
-                ),
-              );
-            }
-
-            const streamId = nextForwardStreamId++;
-            const muxOpen = handle.mux.openStreamSync({
-              streamId,
-              requestId,
-              mode: "endpoint_http",
-              nowMs: Date.now(),
-            });
-            if (!muxOpen.ok) {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(muxOpen.code, "Forward tunnel stream quota exceeded", true),
-              );
-            }
-
-            const doneDeferred = yield* Deferred.make<
-              {
-                readonly status: number;
-                readonly contentType: string;
-                readonly headers: Readonly<Record<string, string>>;
-                readonly body: Buffer;
-              },
-              ProtocolInvariantError
-            >();
-
-            pendingEndpointStreams.set(streamId, {
-              streamId,
-              requestId,
-              agentId: precheck.agentId,
-              openConfirmed: false,
-              httpStatus: 200,
-              contentType: "application/octet-stream",
-              headers: {},
-              responseChunks: [],
-              doneDeferred,
-            });
-
-            const safeHeaders: Record<string, string> = {};
-            if (typeof req.headers["content-type"] === "string") {
-              safeHeaders["content-type"] = req.headers["content-type"];
-            }
-            if (typeof req.headers["accept"] === "string") {
-              safeHeaders["accept"] = req.headers["accept"];
-            }
-
-            const openFrame: SouthboundDataFrame = {
-              type: "FWD_STREAM_OPEN",
-              streamId,
-              requestId,
-              accountId: precheck.ownerAccountId,
-              agentId: precheck.agentId,
-              mode: "endpoint_http",
-              expectedWorkerConnSeq: handle.workerConnSeq,
-              remainingBudgetMs: endpointDialBudgetMs,
-              httpMethod: req.method ?? "GET",
-              subpath: precheck.normSubpath + reqUrl.search,
-              headers: safeHeaders,
-            };
-            sendJson(handle.ws, openFrame);
-
-            // Slice request body using synchronous zero-Fiber-allocation `FourTierStreamMux`:
-            if (reqBody.byteLength > 0) {
-              const pushed = handle.mux.pushChunkSync(streamId, reqBody, Date.now());
-              if (!pushed.ok) {
-                pendingEndpointStreams.delete(streamId);
-                handle.mux.closeStreamNormallySync(streamId);
-                return yield* Effect.fail(
-                  new ProtocolInvariantError(pushed.code, "Endpoint request backpressure", true),
-                );
-              }
-              const slices = handle.mux.drainScheduledSlicesSync(Date.now(), 256);
-              for (const sl of slices) {
-                sendJson(handle.ws, {
-                  type: "FWD_STREAM_DATA",
-                  streamId: sl.streamId,
-                  chunkSeq: sl.chunkSeq,
-                  payloadBase64: Buffer.from(sl.payload).toString("base64"),
-                  byteLength: sl.payload.byteLength,
-                } satisfies SouthboundDataFrame);
-              }
-            }
-            sendJson(handle.ws, {
-              type: "FWD_STREAM_EOF",
-              streamId,
-            } satisfies SouthboundDataFrame);
-
-            const upstream = yield* Deferred.await(doneDeferred).pipe(
-              Effect.timeoutOption(`${endpointDialBudgetMs} millis`),
-              Effect.ensuring(
-                Effect.sync(() => {
-                  pendingEndpointStreams.delete(streamId);
-                  handle.mux.closeStreamNormallySync(streamId);
-                }),
-              ),
-            );
-
-            if (upstream._tag === "None") {
-              sendJson(handle.ws, {
-                type: "FWD_STREAM_RST",
-                streamId,
-                code: "CANCELLED",
-                message: "Endpoint upstream timeout",
-              } satisfies SouthboundDataFrame);
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "ENDPOINT_UPSTREAM_TIMEOUT",
-                  "Timed out waiting for Host endpoint response",
-                  true,
-                ),
-              );
-            }
-            return upstream.value;
-          }).pipe(Effect.ensuring(lease.releaseStream));
-        });
-
-        void runtime
-          .runPromise(Effect.exit(proxyEffect))
-          .then((exit) => {
-            if (res.writableEnded) return;
-            if (exit._tag === "Failure") {
-              const err = Cause.squash(exit.cause);
-              const wire = toWireError(err);
-              const status =
-                wire.code === "AGENT_OFFLINE"
-                  ? 503
-                  : wire.code === "CREDENTIAL_REVOKED" || wire.code === "AUTH_FORBIDDEN"
-                    ? 403
-                    : 502;
-              res.writeHead(status, { "Content-Type": "application/json" });
-              res.end(JSON.stringify(wire));
-              return;
-            }
-            const up = exit.value;
-            // Enforce strict main-origin HTML block & CSP (`handleEndpointHttpRequest` SSOT invariant!):
-            if (/text\/html|application\/xhtml\+xml/i.test(up.contentType)) {
-              res.writeHead(406, {
-                "content-security-policy": "sandbox; default-src 'none'",
-                "x-content-type-options": "nosniff",
-                "content-type": "text/plain; charset=utf-8",
-              });
-              res.end("HTML_REQUIRES_PREVIEW_ORIGIN");
-              return;
-            }
-            res.writeHead(up.status, {
-              ...up.headers,
-              "content-type": up.contentType,
-              "content-security-policy": "sandbox; default-src 'none'",
-              "x-content-type-options": "nosniff",
-              "x-frame-options": "DENY",
-            });
-            res.end(up.body);
-          })
-          .catch(() => {});
-      });
+      withPrincipal(req, res, "agent.endpoint", (principal) =>
+        proxyEndpointRequest(req, res, reqUrl, principal.accountId),
+      );
       return;
     }
 
-    if (req.method === "POST" && reqUrl.pathname === "/auth/ws-ticket") {
-      const chunks: Buffer[] = [];
-      let byteLen = 0;
-      let abortedTooLarge = false;
-      req.on("data", (chunk: Buffer) => {
-        if (abortedTooLarge) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-        byteLen += buf.byteLength;
-        if (byteLen > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
-          abortedTooLarge = true;
-          res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
-          res.end(
-            JSON.stringify({
-              code: "REQUEST_BODY_TOO_LARGE",
-              message: `wsTicket request exceeds ${PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES} bytes`,
-              retryable: false,
-            }),
-          );
-          req.destroy();
-          return;
-        }
-        chunks.push(buf);
-      });
-      req.on("end", () => {
-        if (abortedTooLarge) return;
-        try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<IssueWsTicketRequest>;
-          if (
-            !parsed ||
-            typeof parsed !== "object" ||
-            typeof parsed.accountId !== "string" ||
-            typeof parsed.deviceId !== "string"
-          ) {
-            throw new ProtocolInvariantError(
-              "INVALID_WS_TICKET_REQUEST",
-              "accountId and deviceId must be non-empty strings",
-              false,
-            );
-          }
-          assertRoutingIdentifierBounds("accountId", parsed.accountId);
-          assertRoutingIdentifierBounds("deviceId", parsed.deviceId);
-          if (
-            parsed.platform !== undefined &&
-            !["ios", "android", "web", "desktop"].includes(parsed.platform)
-          ) {
-            throw new ProtocolInvariantError(
-              "INVALID_WS_TICKET_PLATFORM",
-              "Unsupported client platform",
-              false,
-            );
-          }
-          const issued: IssueWsTicketResponse = kernel.issueWsTicket({
-            accountId: parsed.accountId,
-            deviceId: parsed.deviceId,
-            scopes: ["*"],
-            nowMs: Date.now(),
-          });
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(issued));
-        } catch (err) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(toWireError(err)));
-        }
-      });
+    if (req.method === "POST" && reqUrl.pathname === "/v1/ws-tickets") {
+      withPrincipal(req, res, null, (principal) => issueTicketFor(req, res, principal));
       return;
     }
 
@@ -769,11 +837,9 @@ export async function startLiveGatewayServer(opts?: {
         | "desktop";
 
       let clientWsRef: WebSocket | null = null;
-      let sessionDeviceId = "";
-      let sessionAccountId = "";
-      let boundDevSession: ReturnType<typeof kernel.upgradeClientWebSocketWithTicket> | null = null;
+      let session: ConnectedDeviceSession;
       try {
-        const devSession = kernel.upgradeClientWebSocketWithTicket({
+        session = kernel.upgradeClientWebSocketWithTicket({
           ticket,
           platform,
           nowMs: Date.now(),
@@ -792,9 +858,6 @@ export async function startLiveGatewayServer(opts?: {
             }
           },
         });
-        boundDevSession = devSession;
-        sessionDeviceId = devSession.deviceId;
-        sessionAccountId = devSession.accountId;
       } catch {
         socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
         socket.destroy();
@@ -804,20 +867,32 @@ export async function startLiveGatewayServer(opts?: {
       wssNorthbound.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
         clientWsRef = ws;
-        let accSet = northboundSocketsByAccount.get(sessionAccountId);
+        let accSet = northboundSocketsByAccount.get(session.accountId);
         if (!accSet) {
           accSet = new Set();
-          northboundSocketsByAccount.set(sessionAccountId, accSet);
+          northboundSocketsByAccount.set(session.accountId, accSet);
         }
         accSet.add(ws);
 
+        /** 授权到期即断开；续期后重新计时。 */
+        let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+        const armExpiryTimer = (): void => {
+          clearTimeout(expiryTimer);
+          if (ws.readyState !== ws.OPEN) return;
+          const leftMs = session.authorization.expiresAtMs - Date.now();
+          if (leftMs <= 0) {
+            ws.close(WS_CLOSE_AUTH_EXPIRED, "AUTH_EXPIRED");
+            return;
+          }
+          expiryTimer = setTimeout(armExpiryTimer, Math.min(leftMs, MAX_TIMER_MS));
+        };
+        armExpiryTimer();
+
         ws.on("close", () => {
           accSet?.delete(ws);
-          // B2 Fix: Pass exact `boundDevSession` reference so an old zombie socket closing after
-          // 150ms race replacement NEVER deletes the winning replacement socket's push registration!
-          if (boundDevSession) {
-            kernel.disconnectDevice(sessionDeviceId, boundDevSession);
-          }
+          clearTimeout(expiryTimer);
+          // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
+          kernel.disconnectDevice(session);
         });
 
         ws.on("message", (raw) => {
@@ -855,9 +930,40 @@ export async function startLiveGatewayServer(opts?: {
               );
             }
 
+            yield* Effect.try({
+              try: () => {
+                const required = requiredScopeForRpc(msg);
+                // 过期的连接仍可续期，其余请求一律拒绝。
+                if (msg.method !== "auth.refresh") {
+                  assertScope(session.authorization, required, Date.now());
+                }
+              },
+              catch: (err) => err as ProtocolInvariantError,
+            });
+
             switch (msg.method) {
               case "ping":
                 return { pong: true };
+
+              case "auth.refresh": {
+                const principal = yield* opts.clientAuthenticator.authenticate(
+                  String(msg.params.accessToken),
+                );
+                if (principal.accountId !== session.accountId) {
+                  return yield* Effect.fail(
+                    new ProtocolInvariantError(
+                      "AUTH_FORBIDDEN",
+                      "Cannot switch account on an open connection",
+                      false,
+                    ),
+                  );
+                }
+                session.authorization = principal;
+                armExpiryTimer();
+                return {
+                  authorizationTtlMs: Math.max(0, principal.expiresAtMs - Date.now()),
+                } satisfies AuthRefreshResult;
+              }
 
               case "sync.getDifference": {
                 const { result } = yield* callRemoteHostRpc<{
@@ -867,7 +973,7 @@ export async function startLiveGatewayServer(opts?: {
                   snapshotPts?: number;
                   headPts?: number;
                   hasMore?: boolean;
-                }>(msg.params.agentId, sessionAccountId, "host.getDifference", {
+                }>(msg.params.agentId, session.accountId, "host.getDifference", {
                   eventLogId: msg.params.eventLogId,
                   afterPts: msg.params.afterPts,
                   maxBytes: msg.params.maxBytes,
@@ -879,12 +985,11 @@ export async function startLiveGatewayServer(opts?: {
                       ? Number(result.snapshotPts ?? result.headPts ?? 0)
                       : Number(result.toPts ?? 0);
                   if (result.eventLogId) {
-                    kernel.markSyncReady(
-                      sessionDeviceId,
+                    kernel.markSynced(
+                      session,
                       msg.params.agentId,
                       result.eventLogId,
                       settledPts,
-                      boundDevSession ?? undefined,
                     );
                   }
                 }
@@ -892,12 +997,11 @@ export async function startLiveGatewayServer(opts?: {
               }
 
               case "sync.ack": {
-                kernel.ackSync(
-                  sessionDeviceId,
+                kernel.markSynced(
+                  session,
                   msg.params.agentId,
                   msg.params.eventLogId,
                   msg.params.toPts,
-                  boundDevSession ?? undefined,
                 );
                 return { acked: true };
               }
@@ -905,7 +1009,7 @@ export async function startLiveGatewayServer(opts?: {
               case "timeline.getRange": {
                 const { hostEventLogId, result } = yield* callRemoteHostRpc(
                   msg.params.agentId,
-                  sessionAccountId,
+                  session.accountId,
                   "host.getTimelineRange",
                   {
                     conversationId: msg.params.conversationId,
@@ -938,7 +1042,7 @@ export async function startLiveGatewayServer(opts?: {
                 }
                 const { hostEventLogId, result } = yield* callRemoteHostRpc(
                   msg.params.agentId,
-                  sessionAccountId,
+                  session.accountId,
                   "host.loadOlderConversations",
                   {
                     folder: msg.params.folder,
@@ -960,10 +1064,10 @@ export async function startLiveGatewayServer(opts?: {
               case "run.getPromptDetail": {
                 const { result } = yield* callRemoteHostRpc(
                   msg.params.agentId,
-                  sessionAccountId,
+                  session.accountId,
                   "host.getRunPromptDetail",
                   {
-                    principalId: sessionAccountId,
+                    principalId: session.accountId,
                     conversationId: msg.params.conversationId,
                     runId: msg.params.runId,
                   },
@@ -974,7 +1078,7 @@ export async function startLiveGatewayServer(opts?: {
               case "recovery.getScope": {
                 const { result } = yield* callRemoteHostRpc(
                   msg.params.agentId,
-                  sessionAccountId,
+                  session.accountId,
                   "host.getRecoveryScope",
                   {
                     conversationId: msg.params.conversationId,
@@ -986,10 +1090,10 @@ export async function startLiveGatewayServer(opts?: {
               case "recovery.resumeQueue": {
                 const { result } = yield* callRemoteHostRpc(
                   msg.params.agentId,
-                  sessionAccountId,
+                  session.accountId,
                   "host.resumeConversationQueue",
                   {
-                    principalId: sessionAccountId,
+                    principalId: session.accountId,
                     commandId: msg.params.commandId,
                     conversationId: msg.params.conversationId,
                     expectedRecovery: msg.params.expectedRecovery,
@@ -1001,7 +1105,7 @@ export async function startLiveGatewayServer(opts?: {
 
               case "command.submit": {
                 return yield* dispatcher.submit({
-                  accountId: sessionAccountId,
+                  accountId: session.accountId,
                   agentId: msg.params.agentId,
                   clientCommandId: msg.params.clientCommandId,
                   submittedEventLogId: msg.params.submittedEventLogId,
@@ -1011,12 +1115,12 @@ export async function startLiveGatewayServer(opts?: {
               }
 
               case "mailbox.listPending": {
-                return kernel.listMailboxEntries(sessionAccountId, msg.params.agentId);
+                return kernel.listMailboxEntries(session.accountId, msg.params.agentId);
               }
 
               case "mailbox.cancel": {
                 const cancelled = kernel.cancelMailboxCommand(
-                  sessionAccountId,
+                  session.accountId,
                   msg.params.agentId,
                   msg.params.clientCommandId,
                 );
@@ -1025,21 +1129,11 @@ export async function startLiveGatewayServer(opts?: {
 
               case "mailbox.getOutcome": {
                 return kernel.getMailboxCommandOutcome({
-                  accountId: sessionAccountId,
+                  accountId: session.accountId,
                   agentId: msg.params.agentId,
                   clientCommandId: msg.params.clientCommandId,
                   expectedPayloadSha256: msg.params.expectedPayloadSha256,
                 });
-              }
-
-              default: {
-                return yield* Effect.fail(
-                  new ProtocolInvariantError(
-                    "RPC_METHOD_NOT_FOUND",
-                    `Unknown northbound RPC method '${String((msg as { method?: unknown }).method)}'`,
-                    false,
-                  ),
-                );
               }
             }
           });
@@ -1653,7 +1747,7 @@ export async function startLiveGatewayServer(opts?: {
 
   const port = await new Promise<number>((resolve, reject) => {
     httpServer.once("error", reject);
-    httpServer.listen(opts?.port ?? 0, "127.0.0.1", () => {
+    httpServer.listen(opts.port ?? 0, "127.0.0.1", () => {
       const addr = httpServer.address() as { port: number };
       resolve(addr.port);
     });

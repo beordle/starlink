@@ -4,6 +4,7 @@
  * ARCHITECTURAL RED LINE:
  * ZERO imports from `effect` or `ws` are permitted anywhere in `packages/gateway-contracts`.
  */
+export * from "./clientAuth.ts";
 export * from "./contracts.ts";
 export * from "./schema.ts";
 
@@ -24,8 +25,8 @@ import type {
   TimelineItemView,
 } from "./contracts.ts";
 
+/** 请求须带 `Authorization: Bearer <访问令牌>`；账号由令牌决定，不接受请求体自报。 */
 export interface IssueWsTicketRequest {
-  readonly accountId: string;
   readonly deviceId: string;
   readonly platform: "ios" | "android" | "web" | "desktop";
 }
@@ -33,6 +34,15 @@ export interface IssueWsTicketRequest {
 export interface IssueWsTicketResponse {
   readonly ticket: string;
   readonly expiresAtMs: number;
+  /** 令牌所属账号；客户端据此确认没有把另一个账号的数据写进本地库。 */
+  readonly accountId: string;
+  /** 授权剩余时长。用相对值，避免依赖客户端时钟。 */
+  readonly authorizationTtlMs: number;
+}
+
+/** `auth.refresh`（规范 §6.3 的 `AUTH_REFRESH`）的应答。 */
+export interface AuthRefreshResult {
+  readonly authorizationTtlMs: number;
 }
 
 /** Host 对一条信箱指令的答复。 */
@@ -96,6 +106,12 @@ export type NorthboundRpcRequest =
       readonly type: "RPC_REQ";
       readonly rpcId: string;
       readonly method: "ping";
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "auth.refresh";
+      readonly params: { readonly accessToken: string };
     }
   | {
       readonly type: "RPC_REQ";

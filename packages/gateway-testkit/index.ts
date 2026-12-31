@@ -16,6 +16,10 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
 
+import type { TestIdentityProvider } from "./identity.ts";
+
+export { createTestIdentityProvider, type TestIdentityProvider } from "./identity.ts";
+
 export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -88,11 +92,27 @@ export interface SpawnedGatewayProcess {
 export async function spawnGatewayOsProcess(opts: {
   readonly gatewayBinPath: string;
   readonly dbPath: string;
+  readonly identity: Pick<TestIdentityProvider, "issuer" | "audience" | "jwks">;
   readonly port?: number;
 }): Promise<SpawnedGatewayProcess> {
+  const jwksPath = `${opts.dbPath}.jwks.json`;
+  fs.writeFileSync(jwksPath, JSON.stringify(opts.identity.jwks));
   const proc = spawn(
     process.execPath,
-    ["--no-warnings", opts.gatewayBinPath, "--db", opts.dbPath, "--port", String(opts.port ?? 0)],
+    [
+      "--no-warnings",
+      opts.gatewayBinPath,
+      "--db",
+      opts.dbPath,
+      "--port",
+      String(opts.port ?? 0),
+      "--auth-jwks",
+      jwksPath,
+      "--auth-issuer",
+      opts.identity.issuer,
+      "--auth-audience",
+      opts.identity.audience,
+    ],
     {
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],

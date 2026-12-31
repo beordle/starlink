@@ -25,6 +25,8 @@ import {
   type RunStatus,
 } from "@starlink/gateway-contracts/contracts";
 import type {
+  ClientAuthorization,
+  ClientPrincipal,
   CommandSubmitResult,
   MailboxCommandOutcomeView,
 } from "@starlink/gateway-contracts";
@@ -35,7 +37,8 @@ export interface ConnectedDeviceSession {
   readonly platform: "ios" | "android" | "web" | "desktop";
   foreground: boolean;
   focusedKey: string | null;
-  scopes?: Set<string>;
+  /** 连接内续期（`auth.refresh`）时整体替换。 */
+  authorization: ClientAuthorization;
   readonly syncWaitByAgent: Map<
     string,
     { syncWait: boolean; eventLogId: string; ackedPts: number }
@@ -149,7 +152,6 @@ export class StatelessAgentGateway {
   readonly controlDb: DatabaseSync;
   private redisGenState = new Map<string, { cur: number; ceil: number }>();
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
-  private readonly devices = new Map<string, ConnectedDeviceSession>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
   private readonly registeredPushDevices = new Map<
     string,
@@ -169,7 +171,7 @@ export class StatelessAgentGateway {
   >();
   private readonly redisWsTickets = new Map<
     string,
-    { accountId: string; deviceId: string; scopes: readonly string[]; expiresAtMs: number }
+    { principal: ClientPrincipal; deviceId: string; expiresAtMs: number }
   >();
   private wsTicketSeq = 0;
   public readonly publishShedder = new PublishShedder();
@@ -1149,10 +1151,8 @@ export class StatelessAgentGateway {
   }
 
   broadcastMailboxUpdated(accountId: string, agentId: string): void {
-    for (const dev of this.deviceConnections) {
-      if (dev.accountId === accountId) {
-        dev.onFrame({ type: "MAILBOX_UPDATED", agentId });
-      }
+    for (const dev of this.readableDevices(accountId)) {
+      dev.onFrame({ type: "MAILBOX_UPDATED", agentId });
     }
   }
 
@@ -1432,8 +1432,7 @@ export class StatelessAgentGateway {
   }
 
   private reconcileSubscribersAgainstHeadPts(handle: AgentConnectionHandle): void {
-    for (const dev of this.deviceConnections) {
-      if (dev.accountId !== handle.accountId) continue;
+    for (const dev of this.readableDevices(handle.accountId)) {
       const st = dev.syncWaitByAgent.get(handle.agentId);
       if (!st || st.eventLogId !== handle.eventLogId || st.ackedPts < handle.headPts) {
         dev.onFrame({
@@ -1525,25 +1524,8 @@ export class StatelessAgentGateway {
     }
   }
 
-  disconnectDevice(deviceId: string, expectedSession?: ConnectedDeviceSession): void {
-    if (expectedSession !== undefined) {
-      this.deviceConnections.delete(expectedSession);
-      if (this.devices.get(deviceId) === expectedSession) {
-        this.devices.delete(deviceId);
-        for (const candidate of this.deviceConnections) {
-          if (candidate.deviceId === deviceId) {
-            this.devices.set(deviceId, candidate);
-          }
-        }
-      }
-      return;
-    }
-    for (const candidate of [...this.deviceConnections]) {
-      if (candidate.deviceId === deviceId) {
-        this.deviceConnections.delete(candidate);
-      }
-    }
-    this.devices.delete(deviceId);
+  disconnectDevice(session: ConnectedDeviceSession): void {
+    this.deviceConnections.delete(session);
   }
 
   connectDevice(session: Omit<ConnectedDeviceSession, "syncWaitByAgent">): ConnectedDeviceSession {
@@ -1552,14 +1534,12 @@ export class StatelessAgentGateway {
       syncWaitByAgent: new Map(),
     };
     this.deviceConnections.add(full);
-    this.devices.set(session.deviceId, full);
     return full;
   }
 
   issueWsTicket(input: {
-    accountId: string;
+    principal: ClientPrincipal;
     deviceId: string;
-    scopes: readonly string[];
     nowMs: number;
     ttlMs?: number;
   }): { ticket: string; expiresAtMs: number } {
@@ -1572,11 +1552,11 @@ export class StatelessAgentGateway {
     const ttlMs = input.ttlMs ?? PROTOCOL_LIMITS.WS_TICKET_TTL_MS;
     const entropyHex = randomBytes(16).toString("hex");
     const ticket = `wst_${++this.wsTicketSeq}_${entropyHex}`;
-    const expiresAtMs = input.nowMs + ttlMs;
+    // 票据不能比换取它的凭证活得更久。
+    const expiresAtMs = Math.min(input.nowMs + ttlMs, input.principal.expiresAtMs);
     this.redisWsTickets.set(ticket, {
-      accountId: input.accountId,
+      principal: input.principal,
       deviceId: input.deviceId,
-      scopes: [...input.scopes],
       expiresAtMs,
     });
     return { ticket, expiresAtMs };
@@ -1608,51 +1588,30 @@ export class StatelessAgentGateway {
     }
     return this.connectDevice({
       deviceId: grant.deviceId,
-      accountId: grant.accountId,
+      accountId: grant.principal.accountId,
       platform: input.platform,
       foreground: input.foreground ?? true,
       focusedKey: input.focusedKey ?? null,
-      scopes: new Set(grant.scopes),
+      authorization: grant.principal,
       onFrame: input.onFrame,
     });
   }
 
-  assertClientRpcScope(deviceId: string, requiredScope: string): void {
-    const dev = this.devices.get(deviceId);
-    if (!dev) {
-      throw new ProtocolInvariantError("SESSION_NOT_CONNECTED", "Device disconnected", true);
-    }
-    if (dev.scopes && !dev.scopes.has(requiredScope)) {
-      throw new ProtocolInvariantError(
-        "INSUFFICIENT_RPC_SCOPE",
-        `403 Forbidden: missing scope ${requiredScope}`,
-        false,
-      );
-    }
+  /** 推送与 RPC 读取受同一个权限约束。 */
+  private readableDevices(accountId: string): ConnectedDeviceSession[] {
+    return [...this.deviceConnections].filter(
+      (dev) => dev.accountId === accountId && dev.authorization.scopes.has("agent.read"),
+    );
   }
 
-  markSyncReady(
-    deviceId: string,
+  /** 记录这条连接已同步到的位置，下一批可以直接推送。 */
+  markSynced(
+    session: ConnectedDeviceSession,
     agentId: string,
     eventLogId: string,
     ackedPts: number,
-    targetSession?: ConnectedDeviceSession,
   ): void {
-    const dev = targetSession ?? this.devices.get(deviceId);
-    if (!dev) return;
-    dev.syncWaitByAgent.set(agentId, { syncWait: true, eventLogId, ackedPts });
-  }
-
-  ackSync(
-    deviceId: string,
-    agentId: string,
-    eventLogId: string,
-    pts: number,
-    targetSession?: ConnectedDeviceSession,
-  ): void {
-    const dev = targetSession ?? this.devices.get(deviceId);
-    if (!dev) return;
-    dev.syncWaitByAgent.set(agentId, { syncWait: true, eventLogId, ackedPts: pts });
+    session.syncWaitByAgent.set(agentId, { syncWait: true, eventLogId, ackedPts });
   }
 
   private fanoutBatchToNorthbound(input: {
@@ -1662,8 +1621,7 @@ export class StatelessAgentGateway {
     prevPts: number;
     batch: PtsCommitBatch;
   }): void {
-    for (const dev of this.deviceConnections) {
-      if (dev.accountId !== input.accountId) continue;
+    for (const dev of this.readableDevices(input.accountId)) {
       const st = dev.syncWaitByAgent.get(input.agentId);
       if (
         st &&
@@ -1726,8 +1684,10 @@ export class StatelessAgentGateway {
 
     const mobileTargets = this.registeredPushDevices.get(signal.accountId) ?? [];
     for (const target of mobileTargets) {
-      const liveMobile = this.devices.get(target.deviceId);
-      if (liveMobile && liveMobile.foreground && signal.priority === "normal_completion") {
+      const isForeground = onlineAccountDevices.some(
+        (d) => d.deviceId === target.deviceId && d.foreground,
+      );
+      if (isForeground && signal.priority === "normal_completion") {
         continue;
       }
       this.sentSystemPushes.push({

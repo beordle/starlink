@@ -5,11 +5,13 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./identity": "./identity.ts",
     "./t3TranscriptReplay": "./t3TranscriptReplay.ts"
   },
   "dependencies": {
     "@effect/platform-node": "^4.2.3",
     "effect": "^4.2.3",
-    "effect-acp": "*"
+    "effect-acp": "*",
+    "jose": "^6.3.1"
   }
 }

@@ -9,11 +9,16 @@ import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
 import { startAgentHostDaemon } from "@starlink/agent-host-runtime";
 import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
-import { waitForCondition } from "@starlink/gateway-testkit";
+import { CLIENT_SCOPES } from "@starlink/gateway-contracts";
+import { createTestIdentityProvider, waitForCondition } from "@starlink/gateway-testkit";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const identity = await createTestIdentityProvider();
+const clientAuthenticator = makeJwtClientAuthenticator(identity);
 
 const PROBE_TIMEOUT_MS = 30_000;
 const selectedProbes = new Set(process.argv.slice(2).filter((arg) => /^B\d+$/.test(arg)));
@@ -60,7 +65,7 @@ await runProbe(
   "B1 multi-conversation-acp-crosstalk",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b1-"));
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -73,6 +78,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-1",
     });
@@ -164,7 +170,7 @@ await runProbe(
 await runProbe(
   "B2 same-device-reconnect-push-eviction",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -181,10 +187,10 @@ await runProbe(
     });
     try {
       const issue = async () => {
-        const res = await fetch(`${gw.httpBaseUrl}/auth/ws-ticket`, {
+        const res = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ accountId: "acc-1", deviceId: "iphone-same", platform: "ios" }),
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
+          body: JSON.stringify({ deviceId: "iphone-same", platform: "ios" }),
         });
         return (await res.json()).ticket;
       };
@@ -240,7 +246,7 @@ await runProbe(
 await runProbe(
   "B3 gateway-malformed-and-cross-account-southbound-isolation",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     try {
       // Legitimate owner registers ag-victim under acc-owner:
       gw.kernel.enqueueMailboxCommand({
@@ -300,7 +306,7 @@ await runProbe(
 await runProbe(
   "B4 client-approve-card-retry-idempotency",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     let approvedCount = 0;
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
@@ -346,6 +352,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-1",
     });
@@ -427,7 +434,7 @@ await runProbe(
   "B5 acp-subprocess-crash-auto-respawn",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b5-"));
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -440,6 +447,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-1",
     });
@@ -543,7 +551,7 @@ await runProbe(
       path.join(tmp, ".amg-effect-acp-sessions.json"),
       JSON.stringify({ ref_slow_restore: "sess_slow_restore_1" }),
     );
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -556,6 +564,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-1",
     });
@@ -646,7 +655,7 @@ await runProbe(
 await runProbe(
   "B7 client-auto-reconnect-after-socket-drop",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -664,6 +673,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-drop",
     });
@@ -710,7 +720,7 @@ await runProbe(
 await runProbe(
   "B8 southbound-data-channel-cross-account-spoof-blocked",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-legit",
       accountId: "acc-owner",
@@ -728,6 +738,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-owner"),
       accountId: "acc-owner",
       deviceId: "dev-owner",
     });
@@ -774,7 +785,7 @@ await runProbe(
 await runProbe(
   "B9 online-approval-lease-expiry-fence-and-ledger-preservation",
   async () => {
-    const gw = await startLiveGatewayServer({ onlineLeaseMs: 120 });
+    const gw = await startLiveGatewayServer({ clientAuthenticator, onlineLeaseMs: 120 });
     let approvedCount = 0;
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
@@ -820,6 +831,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b9",
     });
@@ -947,7 +959,7 @@ await runProbe(
 await runProbe(
   "B10 live-credential-revocation-kills-southbound-sockets",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-rev",
       accountId: "acc-1",
@@ -965,6 +977,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b10",
     });
@@ -1012,7 +1025,7 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b11-"));
     const hostDbPath = path.join(tmp, "host.sqlite");
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     let approvedCount = 0;
     const makeProvider = (getHost) => ({
       startTurn: (inp) => {
@@ -1063,6 +1076,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b11",
     });
@@ -1243,7 +1257,7 @@ await runProbe(
 await runProbe(
   "B12 concurrent-sync-agent-and-dr-rotation-serialization",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     let host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -1261,6 +1275,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b12",
     });
@@ -1325,7 +1340,7 @@ await runProbe(
   "B13 early-stop-grace-timeout-reaps-wedged-acp-startup",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b13-"));
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -1339,6 +1354,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b13",
     });
@@ -1425,7 +1441,7 @@ await runProbe(
   "B14 early-stop-kill-cleans-collateral-turns-and-respawns",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b14-"));
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -1439,6 +1455,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b14",
     });
@@ -1580,12 +1597,12 @@ await runProbe(
   (r) => r.collateralStatus !== "zombied_waiting_interaction" && r.freshCompleted === true,
 );
 
-// B15 (P1): `POST /auth/ws-ticket` MUST reject missing/oversized identifiers & >16KiB body bombs,
+// B15 (P1): `POST /v1/ws-tickets` MUST reject missing/oversized identifiers & >16KiB body bombs,
 // AND Client `silentRpcTimeoutMs` watchdog MUST recover from a half-open blackholed Northbound WebSocket!
 await runProbe(
   "B15 ws-ticket-input-bounds-and-silent-socket-rpc-watchdog",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -1603,25 +1620,26 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b15",
       silentRpcTimeoutMs: 220,
     });
     try {
-      const emptyRes = await fetch(`${gw.httpBaseUrl}/auth/ws-ticket`, {
+      const emptyRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
         body: JSON.stringify({}),
       });
-      const hugeIdRes = await fetch(`${gw.httpBaseUrl}/auth/ws-ticket`, {
+      const hugeIdRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: "acc-1", deviceId: "d".repeat(700), platform: "ios" }),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
+        body: JSON.stringify({ deviceId: "d".repeat(700), platform: "ios" }),
       });
-      const bombRes = await fetch(`${gw.httpBaseUrl}/auth/ws-ticket`, {
+      const bombRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: "acc-1", deviceId: "dev-1", junk: "B".repeat(32_768) }),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
+        body: JSON.stringify({ deviceId: "dev-1", junk: "B".repeat(32_768) }),
       });
 
       await phone.connect();
@@ -1675,7 +1693,7 @@ await runProbe(
 await runProbe(
   "B16 wiped-disk-fresh-db-unique-event-log-id-prevents-silent-blindness",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     let host1 = await startAgentHostDaemon({
       agentId: "ag-reborn",
       accountId: "acc-1",
@@ -1693,6 +1711,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b16",
     });
@@ -1762,7 +1781,7 @@ await runProbe(
 await runProbe(
   "B17 cross-tenant-southbound-batch-and-push-spoofing-blocked",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     gw.kernel.registerMobilePushToken({
       accountId: "acc-victim",
       deviceId: "ios-victim-offline",
@@ -1785,6 +1804,7 @@ await runProbe(
     const victimPhone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-victim"),
       accountId: "acc-victim",
       deviceId: "dev-victim",
     });
@@ -1916,7 +1936,7 @@ await runProbe(
 await runProbe(
   "B18 host-daemon-auto-reconnects-southbound-and-drains-offline-work",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-reconn",
       accountId: "acc-1",
@@ -1935,6 +1955,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b18",
     });
@@ -2002,7 +2023,7 @@ await runProbe(
 await runProbe(
   "B19 multi-tab-same-device-id-concurrent-live-push",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2020,6 +2041,7 @@ await runProbe(
     const tab1 = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "web-chrome-shared-id",
       platform: "web",
@@ -2027,6 +2049,7 @@ await runProbe(
     const tab2 = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "web-chrome-shared-id",
       platform: "web",
@@ -2084,7 +2107,7 @@ await runProbe(
 await runProbe(
   "B20 notify-data-arrival-mid-get-difference-rpc-no-cursor-crash",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2102,6 +2125,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b20",
     });
@@ -2172,10 +2196,11 @@ await runProbe(
 await runProbe(
   "B21 offline-drain-timeout-releases-lock-and-cancel-guards-dispatched-unconfirmed",
   async () => {
-    const gw = await startLiveGatewayServer({ onlineLeaseMs: 140 });
+    const gw = await startLiveGatewayServer({ clientAuthenticator, onlineLeaseMs: 140 });
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b21",
     });
@@ -2248,7 +2273,7 @@ await runProbe(
   "B22 acp-v2-idle-error-usage-limit-handoff-and-full-agent-message",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b22-"));
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2261,6 +2286,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b22",
     });
@@ -2359,7 +2385,7 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b23-"));
     const hangOnceFile = path.join(tmp, "hang-once.flag");
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2374,6 +2400,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b23",
     });
@@ -2479,12 +2506,12 @@ await runProbe(
 await runProbe(
   "B24 websocket-max-payload-dos-guard-and-client-malformed-downlink-resilience",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     try {
-      const ticketRes = await fetch(`${gw.httpBaseUrl}/auth/ws-ticket`, {
+      const ticketRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: "acc-1", deviceId: "dev-dos", platform: "ios" }),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
+        body: JSON.stringify({ deviceId: "dev-dos", platform: "ios" }),
       });
       const { ticket } = await ticketRes.json();
 
@@ -2516,6 +2543,7 @@ await runProbe(
       const phone = createAmgMobileWebSdk({
         gatewayHttpBaseUrl: gw.httpBaseUrl,
         gatewayWsBaseUrl: gw.wsBaseUrl,
+        accessToken: () => identity.issue("acc-corrupt"),
         accountId: "acc-corrupt",
         deviceId: "dev-corrupt",
       });
@@ -2560,7 +2588,7 @@ await runProbe(
   "B25 acp-fs-read-write-handlers-and-workspace-path-traversal-sandbox",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b25-"));
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2573,6 +2601,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b25",
     });
@@ -2645,7 +2674,7 @@ await runProbe(
       path.join(tmp, ".amg-effect-acp-sessions.json"),
       JSON.stringify({ ref_stale_sess: "sess_expired_999" }),
     );
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2659,6 +2688,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b26",
     });
@@ -2727,7 +2757,7 @@ await runProbe(
 await runProbe(
   "B27 critical-upgrade-lock-blocks-client-mutations-before-network-rpc",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     let startedTurns = 0;
     const host = await startAgentHostDaemon({
       agentId: "ag-crit",
@@ -2748,6 +2778,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b27",
     });
@@ -2818,7 +2849,7 @@ await runProbe(
 await runProbe(
   "B28 in-flight-epoch-rotation-during-read-rpc-rejects-cross-epoch-result",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     let host1 = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -2836,6 +2867,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b28",
     });
@@ -3001,7 +3033,7 @@ await runProbe(
 await runProbe(
   "B29 chat-list-load-older-contract-and-multi-agent-hole-pagination",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const hostA = await startAgentHostDaemon({
       agentId: "ag-A",
       accountId: "acc-1",
@@ -3033,15 +3065,16 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b29",
     });
     try {
       // 1. Raw WS test: sending `cursor: null` to `chatList.loadOlder` MUST return structured error (`INVALID_CHAT_LIST_CURSOR`), NOT crash Host!
-      const tRes = await fetch(`${gw.httpBaseUrl}/auth/ws-ticket`, {
+      const tRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: "acc-1", deviceId: "dev-raw-b29", platform: "ios" }),
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
+        body: JSON.stringify({ deviceId: "dev-raw-b29", platform: "ios" }),
       });
       const { ticket } = await tRes.json();
       const rawWs = await new Promise((resolve) => {
@@ -3123,7 +3156,7 @@ await runProbe(
 await runProbe(
   "B30 client-live-output-stream-ring-cap-and-settled-run-pruning",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     const host = await startAgentHostDaemon({
       agentId: "ag-1",
       accountId: "acc-1",
@@ -3152,6 +3185,7 @@ await runProbe(
     const phone = createAmgMobileWebSdk({
       gatewayHttpBaseUrl: gw.httpBaseUrl,
       gatewayWsBaseUrl: gw.wsBaseUrl,
+      accessToken: () => identity.issue("acc-1"),
       accountId: "acc-1",
       deviceId: "dev-b30",
       maxLiveStreamBytesPerRun: 65_536,
@@ -3245,29 +3279,26 @@ await runProbe(
 await runProbe(
   "B31 cryptographic-ws-ticket-entropy-gc-and-unknown-rpc-method-rejection",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     try {
       const nowMs = Date.now();
       // Issue 5 tickets at `nowMs - 60_000` (already expired > 10s TTL) without consuming them:
       for (let i = 0; i < 5; i++) {
         gw.kernel.issueWsTicket({
-          accountId: "acc-leak",
+          principal: { accountId: "acc-leak", scopes: new Set(CLIENT_SCOPES), expiresAtMs: Date.now() + 3_600_000 },
           deviceId: `dev-${i}`,
-          scopes: ["*"],
           nowMs: nowMs - 60_000,
         });
       }
       // Issue 2 fresh tickets at the exact same timestamp `nowMs`:
       const t1 = gw.kernel.issueWsTicket({
-        accountId: "acc-1",
+        principal: { accountId: "acc-1", scopes: new Set(CLIENT_SCOPES), expiresAtMs: Date.now() + 3_600_000 },
         deviceId: "dev-1",
-        scopes: ["*"],
         nowMs,
       });
       const t2 = gw.kernel.issueWsTicket({
-        accountId: "acc-1",
+        principal: { accountId: "acc-1", scopes: new Set(CLIENT_SCOPES), expiresAtMs: Date.now() + 3_600_000 },
         deviceId: "dev-1",
-        scopes: ["*"],
         nowMs,
       });
       const has32HexEntropy = /[0-9a-f]{32}$/.test(t1.ticket) && /[0-9a-f]{32}$/.test(t2.ticket);
@@ -3311,7 +3342,7 @@ await runProbe(
 await runProbe(
   "B32 push-outbox-durability-across-southbound-disconnect-and-reconnect",
   async () => {
-    const gw = await startLiveGatewayServer();
+    const gw = await startLiveGatewayServer({ clientAuthenticator });
     gw.kernel.registerMobilePushToken({
       accountId: "acc-1",
       deviceId: "iphone-locked",
