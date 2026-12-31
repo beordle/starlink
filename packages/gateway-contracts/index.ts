@@ -1,0 +1,534 @@
+/**
+ * `@starlink/gateway-contracts` — Pure TypeScript SSOT Domain & Wire Contracts (`v5.3` + Stage-0 Wire Envelopes).
+ *
+ * ARCHITECTURAL RED LINE:
+ * ZERO imports from `effect` or `ws` are permitted anywhere in `packages/gateway-contracts`.
+ */
+export * from "./contracts.ts";
+export * from "./schema.ts";
+
+import type {
+  ChatListSortTuple,
+  ConversationFolder,
+  ConversationSummaryView,
+  ExpectedRecoveryScope,
+  GetDifferenceResponse,
+  MailboxClaim,
+  MailboxCommand,
+  MailboxLedgerStatus,
+  PtsCommitBatch,
+  PushSignal,
+  RenderedApprovalTarget,
+  RunPromptDetailView,
+  TimelineItemView,
+} from "./contracts.ts";
+
+export interface IssueWsTicketRequest {
+  readonly accountId: string;
+  readonly deviceId: string;
+  readonly platform: "ios" | "android" | "web" | "desktop";
+}
+
+export interface IssueWsTicketResponse {
+  readonly ticket: string;
+  readonly expiresAtMs: number;
+}
+
+export interface WireErrorPayload {
+  readonly code: string;
+  readonly message: string;
+  readonly retryable: boolean;
+}
+
+// ---------------- Northbound (Client <-> Gateway) WSS Wire Frames ----------------
+
+export type NorthboundRpcRequest =
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "ping";
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "sync.getDifference";
+      readonly params: {
+        readonly agentId: string;
+        readonly eventLogId: string | null;
+        readonly afterPts: number | null;
+        readonly maxBytes?: number;
+        readonly hotWindowLimit?: number;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "sync.ack";
+      readonly params: {
+        readonly agentId: string;
+        readonly eventLogId: string;
+        readonly toPts: number;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "timeline.getRange";
+      readonly params: {
+        readonly agentId: string;
+        readonly conversationId: string;
+        readonly fromSeq: number;
+        readonly toSeq: number;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "chatList.loadOlder";
+      readonly params: {
+        readonly agentId: string;
+        readonly folder: ConversationFolder;
+        readonly cursor: ChatListSortTuple;
+        readonly limit: number;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "run.getPromptDetail";
+      readonly params: {
+        readonly agentId: string;
+        readonly conversationId: string;
+        readonly runId: string;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "recovery.getScope";
+      readonly params: {
+        readonly agentId: string;
+        readonly conversationId: string;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "recovery.resumeQueue";
+      readonly params: {
+        readonly agentId: string;
+        readonly conversationId: string;
+        readonly commandId: string;
+        readonly expectedRecovery: ExpectedRecoveryScope;
+        readonly nowMs: number;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "command.submit";
+      readonly params: {
+        readonly agentId: string;
+        readonly clientCommandId: string;
+        readonly submittedEventLogId: string | null;
+        readonly clientElapsedMs?: number;
+        readonly command: MailboxCommand;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "mailbox.listPending";
+      readonly params: {
+        readonly agentId: string;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "mailbox.cancel";
+      readonly params: {
+        readonly agentId: string;
+        readonly clientCommandId: string;
+      };
+    }
+  | {
+      readonly type: "RPC_REQ";
+      readonly rpcId: string;
+      readonly method: "mailbox.getOutcome";
+      readonly params: {
+        readonly agentId: string;
+        readonly clientCommandId: string;
+        readonly expectedPayloadSha256?: string;
+      };
+    };
+
+export type NorthboundDownlinkFrame =
+  | {
+      readonly type: "RPC_RES";
+      readonly rpcId: string;
+      readonly ok: true;
+      readonly serverNowMs: number;
+      readonly result: unknown;
+    }
+  | {
+      readonly type: "RPC_RES";
+      readonly rpcId: string;
+      readonly ok: false;
+      readonly serverNowMs: number;
+      readonly error: WireErrorPayload;
+    }
+  | {
+      readonly type: "NOTIFY_DATA";
+      readonly agentId: string;
+      readonly eventLogId: string;
+      readonly prevPts: number;
+      readonly toPts: number;
+      readonly batch: PtsCommitBatch;
+      readonly serverNowMs: number;
+    }
+  | {
+      readonly type: "NOTIFY_HINT";
+      readonly agentId: string;
+      readonly eventLogId: string;
+      readonly latestPts: number;
+      readonly serverNowMs: number;
+    }
+  | {
+      readonly type: "MAILBOX_UPDATED";
+      readonly agentId: string;
+      readonly serverNowMs: number;
+    }
+  | {
+      readonly type: "OUTPUT_STREAM_FRAME";
+      readonly agentId: string;
+      readonly conversationId: string;
+      readonly runId: string;
+      readonly mode: "delta" | "replace" | "reset";
+      readonly chunk: string;
+    };
+
+// ---------------- Multi-Cluster Starlink-Forward Routing & Ticket Contracts ----------------
+
+export type SouthboundPoolKind = "control" | "forward";
+
+export interface GatewayProcessLease {
+  readonly clusterId: string;
+  readonly gatewayId: string;
+  readonly bootId: string;
+  readonly internalEndpoint: string;
+  readonly draining: boolean;
+  readonly expiresAtMs: number;
+}
+
+export interface WorkerFourTupleRoute {
+  readonly clusterId: string;
+  readonly pool: SouthboundPoolKind;
+  readonly accountId: string;
+  readonly agentId: string;
+  readonly gatewayId: string;
+  readonly bootId: string;
+  readonly connId: string;
+  readonly workerBootId: string;
+  readonly workerConnSeq: number;
+  readonly registeredAtMs: number;
+}
+
+export interface SouthboundDialTicketClaims {
+  readonly accountId: string;
+  readonly agentId: string;
+  readonly targetClusterId: string;
+  readonly pool: SouthboundPoolKind;
+  readonly challengeNonce: string;
+  readonly issuedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface BackoffServerHint {
+  readonly retryAfterHeader?: string | number;
+  readonly responseDateHeaderMs?: number;
+  readonly retryAfterMs?: number;
+  readonly spreadMs?: number;
+}
+
+// ---------------- Southbound Control WSS (Gateway <-> Agent Host) ----------------
+
+export type SouthboundControlHostToGatewayFrame =
+  | {
+      readonly type: "SOUTH_HELLO";
+      readonly agentId: string;
+      readonly accountId: string;
+      readonly eventLogId: string;
+      readonly headPts: number;
+      readonly hasPendingApprovals: boolean;
+      readonly dialTicket?: string;
+      readonly workerBootId?: string;
+      readonly workerConnSeq?: number;
+    }
+  | {
+      readonly type: "SOUTH_PONG";
+      readonly nonce: string;
+      readonly headPts: number;
+    }
+  | {
+      readonly type: "SOUTH_COMMITTED_BATCH";
+      readonly agentId: string;
+      readonly accountId: string;
+      readonly eventLogId: string;
+      readonly prevPts: number;
+      readonly batch: PtsCommitBatch;
+      readonly hasPendingApprovals: boolean;
+    }
+  | {
+      readonly type: "SOUTH_PUSH_SIGNALS";
+      readonly agentId: string;
+      readonly accountId: string;
+      readonly signals: readonly PushSignal[];
+    }
+  | {
+      readonly type: "SOUTH_RPC_RES";
+      readonly rpcId: string;
+      readonly ok: true;
+      readonly hostEventLogId: string;
+      readonly result: unknown;
+    }
+  | {
+      readonly type: "SOUTH_RPC_RES";
+      readonly rpcId: string;
+      readonly ok: false;
+      readonly hostEventLogId: string;
+      readonly error: WireErrorPayload;
+    };
+
+export type SouthboundControlGatewayToHostFrame =
+  | {
+      readonly type: "SOUTH_WELCOME";
+      readonly connectionGeneration: number;
+      readonly serverNowMs: number;
+      readonly gatewayId?: string;
+      readonly bootId?: string;
+      readonly connId?: string;
+    }
+  | {
+      readonly type: "SOUTH_PING";
+      readonly nonce: string;
+      readonly serverNowMs: number;
+    }
+  | {
+      readonly type: "SOUTH_PUB_ACK";
+      readonly ackedPts?: number;
+      readonly ackedPushIds?: readonly string[];
+    }
+  | {
+      readonly type: "ENSURE_FORWARD_TUNNEL";
+      readonly pool: "forward";
+      readonly requestId: string;
+      readonly targetClusterId: string;
+      readonly deadlineMs: number;
+      readonly dialTicket?: string;
+    }
+  | {
+      readonly type: "SOUTH_DRAIN";
+      readonly earliestRedialAtMs: number;
+      readonly spreadMs: number;
+      readonly hardCloseAtMs: number;
+      readonly reason: string;
+    }
+  | {
+      readonly type: "SOUTH_RPC_REQ";
+      readonly rpcId: string;
+      readonly method:
+        | "host.getDifference"
+        | "host.getTimelineRange"
+        | "host.loadOlderConversations"
+        | "host.getRunPromptDetail"
+        | "host.getRecoveryScope"
+        | "host.resumeConversationQueue"
+        | "host.consumeMailboxCommand"
+        | "host.reconcileOrCloseEligibility"
+        | "host.hasCommandReceipt";
+      readonly params: Record<string, unknown>;
+    };
+
+// ---------------- Southbound Data / Forward WSS (Agent Host <-> Gateway) ----------------
+
+export type ForwardStreamMode = "interactive" | "batch" | "endpoint_http";
+
+export type ForwardStreamResetCode =
+  | "CANCELLED"
+  | "SLOW_CONSUMER"
+  | "STALE_ROUTE"
+  | "QUOTA_EXCEEDED"
+  | "PROTOCOL_ERROR"
+  | "DRAIN_DEADLINE"
+  | "CREDENTIAL_REVOKED"
+  | "UPSTREAM_ERROR";
+
+export type SouthboundDataFrame =
+  | {
+      readonly type: "DATA_HELLO";
+      readonly agentId: string;
+      readonly accountId: string;
+      readonly dialTicket?: string;
+      readonly workerBootId?: string;
+      readonly workerConnSeq?: number;
+      readonly requestId?: string;
+    }
+  | {
+      readonly type: "DATA_WELCOME";
+      readonly connId: string;
+      readonly gatewayId: string;
+      readonly bootId: string;
+      readonly serverNowMs: number;
+    }
+  | {
+      readonly type: "DATA_OUTPUT_CHUNK";
+      readonly agentId: string;
+      readonly accountId: string;
+      readonly conversationId: string;
+      readonly runId: string;
+      readonly mode: "delta" | "replace" | "reset";
+      readonly chunk: string;
+    }
+  | {
+      readonly type: "FWD_PING";
+      readonly nonce: string;
+    }
+  | {
+      readonly type: "FWD_PONG";
+      readonly nonce: string;
+    }
+  | {
+      readonly type: "FWD_DRAIN";
+      readonly earliestRedialAtMs: number;
+      readonly spreadMs: number;
+      readonly hardCloseAtMs: number;
+    }
+  | {
+      readonly type: "FWD_STREAM_OPEN";
+      readonly streamId: number;
+      readonly requestId: string;
+      readonly accountId: string;
+      readonly agentId: string;
+      readonly mode: ForwardStreamMode;
+      readonly expectedWorkerConnSeq?: number;
+      readonly authorityEpoch?: number;
+      readonly remainingBudgetMs: number;
+      readonly httpMethod?: string;
+      readonly subpath?: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly type: "FWD_STREAM_OPEN_OK";
+      readonly streamId: number;
+      readonly httpStatus?: number;
+      readonly contentType?: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly type: "FWD_STREAM_OPEN_ERR";
+      readonly streamId: number;
+      readonly code:
+        | "STALE_ROUTE"
+        | "AUTH_FORBIDDEN"
+        | "EPOCH_FENCED"
+        | "QUOTA_EXCEEDED"
+        | "ENDPOINT_DENIED"
+        | "UPSTREAM_ERROR";
+      readonly message: string;
+      readonly activeWorkerConnSeq?: number;
+    }
+  | {
+      readonly type: "FWD_STREAM_DATA";
+      readonly streamId: number;
+      readonly chunkSeq: number;
+      readonly payloadBase64: string;
+      readonly byteLength: number;
+    }
+  | {
+      readonly type: "FWD_STREAM_CREDIT";
+      readonly streamId: number;
+      readonly grantBytes: number;
+    }
+  | {
+      readonly type: "FWD_STREAM_EOF";
+      readonly streamId: number;
+    }
+  | {
+      readonly type: "FWD_STREAM_RST";
+      readonly streamId: number;
+      readonly code: ForwardStreamResetCode;
+      readonly message: string;
+    };
+
+// ---------------- Pure UI Facade Contract (Zero Effect Types) ----------------
+
+export interface AmgClientUiSnapshot {
+  readonly connected: boolean;
+  readonly connectionPhase: "disconnected" | "connecting" | "connected" | "racing_replacement";
+  readonly socketGeneration: number;
+  readonly conversations: readonly ConversationSummaryView[];
+  readonly pendingMailboxCountByAgent: Readonly<Record<string, number>>;
+  readonly liveOutputByRunId: Readonly<Record<string, string>>;
+}
+
+export interface AmgMobileWebSdk {
+  getSnapshot(): AmgClientUiSnapshot;
+  subscribe(listener: () => void): () => void;
+  connect(): Promise<void>;
+  resumeForeground(): Promise<{
+    readonly winner: "existing_socket" | "replacement_socket";
+    readonly socketGeneration: number;
+    readonly replacementDialed: boolean;
+  }>;
+  syncAgent(agentId: string): Promise<void>;
+  paginateOlderChatList(
+    folder?: ConversationFolder,
+    limitPerAgent?: number,
+  ): Promise<{
+    readonly loadedNewConversations: number;
+    readonly skippedOfflineAgentHoles: readonly string[];
+  }>;
+  loadTimelineRange(
+    agentId: string,
+    conversationId: string,
+    fromSeq: number,
+    toSeq: number,
+  ): Promise<readonly TimelineItemView[]>;
+  getTimelineItems(agentId: string, conversationId: string): readonly TimelineItemView[];
+  submitMailboxCommand(input: {
+    readonly agentId: string;
+    readonly clientCommandId: string;
+    readonly command: MailboxCommand;
+  }): Promise<{ readonly delivery: string; readonly ledgerStatus?: MailboxLedgerStatus }>;
+  listPendingMailbox(agentId: string): Promise<ReadonlyArray<{ readonly clientCommandId: string; readonly status: string }>>;
+  cancelPendingMailbox(agentId: string, clientCommandId: string): Promise<boolean>;
+  bindApprovalTarget(
+    agentId: string,
+    conversationId: string,
+    convSeq: number,
+  ): RenderedApprovalTarget;
+  approveCard(input: {
+    readonly agentId: string;
+    readonly conversationId: string;
+    readonly convSeq: number;
+    readonly optionId: string;
+    readonly commandId: string;
+    readonly renderedTarget: RenderedApprovalTarget;
+  }): Promise<TimelineItemView>;
+  fetchRecoveryScope(agentId: string, conversationId: string): Promise<ExpectedRecoveryScope>;
+  resumeHeldQueue(input: {
+    readonly agentId: string;
+    readonly conversationId: string;
+    readonly commandId: string;
+    readonly expectedRecovery: ExpectedRecoveryScope;
+  }): Promise<ConversationSummaryView>;
+  inspectFullPrompt(
+    agentId: string,
+    conversationId: string,
+    runId: string,
+  ): Promise<RunPromptDetailView>;
+  close(): Promise<void>;
+}
+
+export type { MailboxClaim };

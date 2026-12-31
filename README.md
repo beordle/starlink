@@ -1,0 +1,27 @@
+# `@starlink/workspace` — AMG `v6.0` (SSOT 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `t3code` 原生 `effect-acp` 真多进程参考实现)
+
+本工作区将 **AMG `v6.0` 领域与同步协议内核**、**`Starlink-Forward` 多集群反向隧道与四级流控织网** 以及 **`t3code` 原生 `packages/effect-acp`（`Effect v4` 双向 ACP v1/v2 引擎）** 完整合体为可直接运行验证的七包参考实现，并附带合并后的终版总规范 `docs/agent-messaging-gateway-unified-spec-v6.0.md`。
+
+## 七包架构
+
+1. **`packages/gateway-contracts`**：纯 TypeScript 领域、线帧与多集群四元组/流复用契约（**零 `effect` / `ws` 依赖红线**，`S0-1` 静态门禁守护）。
+2. **`packages/tunnel-forward`**：`Starlink-Forward` 反向隧道核心库（`Effect v4` 控制面 + **零 Fiber 分配同步 `Uint8Array` 热路径**）：
+   - `OnDemandForwardPool`（100 并发冷请求单飞合并为 1 次拨号、部分/全取消隔离、`60s ± 20%` 空闲自动释放回 `0` 连接）；
+   - `TunnelBackoffController` & `LayeredGatewayAdmissionGate`（`W >= N / R` 机群首波散列、`>= 60s + >= 2 Pongs` 稳定度重置、`Retry-After` 下限、`429` 租户 / `503` 池双层令牌桶）；
+   - `FourTierStreamMux` & `PodMemoryBudget`（`16KiB` 切片、`3:1` 交互优先轮转、`64KiB / 5s SLOW_CONSUMER` 单流独立熔断、`2MiB` 隧道 / `512MiB` Pod `80% -> 65%×30s` 批流削峰、断链**零自动重放** `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）；
+   - `MultiClusterDirectory` & `WorkerActiveConnectionFence`（`(clusterId, gatewayId, bootId, connId)` 四元组路由、心跳 **`0` Redis 写**、CAS 注销、Redis 主从回滚 `A -> B -> A` 免疫与路由自愈）；
+   - `BidirectionalHeartbeatMonitor`（`20s ± 10%` 双向探测，2 次丢 `Pong` 掐断半开连接）、`PodDrainStateMachine`（K8s `105s` 四阶段幂等摘流）、`ByomSecurityGate`（`HMAC-SHA256` 一次性 `challengeNonce` 拨号票据、跨租户与内网 Pod IP SSRF 拦截、零敏感载荷脱敏审计）。
+3. **`packages/effect-acp`**：直接引入 `t3code` 的纯 `Effect v4` ACP v1.21 + v2 alpha.3 双向协议引擎与官方测试桩 `test/fixtures/acp-mock-peer.ts`。
+4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /auth/ws-ticket`、`WS /northbound`、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（前置鉴权/防 SSRF/禁 HTML `406` + `16KiB` 多路复用流）。
+5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data` + 空闲自动回收）、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
+6. **`packages/gateway-client-runtime`**：客户端 `Effect` `150ms` 亮屏竞速重连 Supervisor、静默连接 RPC Watchdog、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
+7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
+
+## 一键运行全量验收
+
+```bash
+npm install
+npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
+npm test              # S0-1..S0-4 真三进程 E2E (4/4) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) -> 14/14 PASS
+npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK
+```
