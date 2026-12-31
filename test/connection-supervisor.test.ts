@@ -2,6 +2,8 @@
  * 连接 supervisor 的确定性测试（规范 §7.3）：真实业务代码 + `TestClock`，不等待真实时间。
  */
 import assert from "node:assert/strict";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 
 import * as Deferred from "effect/Deferred";
@@ -16,6 +18,7 @@ import { makeConnectionSupervisor } from "@starlink/gateway-client-runtime/conne
 import {
   AmgClientService,
   NorthboundTransportDriver,
+  makeLiveWebSocketDriverLayer,
   type ScopedNorthboundTransport,
 } from "@starlink/gateway-client-runtime";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
@@ -144,6 +147,25 @@ test("supervisor: 竞速拨号失败时保留现有连接，且竞速期间普�
     }),
   ));
 
+test("supervisor: 竞速期间旧连接断开、拨号又失败时，如实回到 disconnected", () =>
+  runWithTestClock(
+    Effect.gen(function* () {
+      const dialer = fakeDialer((id) => (id === 1 ? Effect.void : Effect.never), Effect.never);
+      const supervisor = yield* makeConnectionSupervisor({
+        dial: dialer.dial,
+        onStateChange: () => {},
+        onReplaced: () => {},
+      });
+      yield* supervisor.acquire;
+      const race = yield* Effect.forkChild(Effect.flip(supervisor.resumeForeground));
+      yield* TestClock.adjust("150 millis");
+      dialer.sockets[0]!.drop();
+      yield* TestClock.adjust("10 seconds");
+      assert.equal((yield* Fiber.join(race)).code, "NORTHBOUND_DIAL_TIMEOUT");
+      assert.deepEqual(supervisor.state(), { phase: "disconnected", generation: 0, transport: null });
+    }),
+  ));
+
 test("supervisor: 关闭时等待中的请求立即失败，连接被释放", async () => {
   const dialer = fakeDialer((id) => (id === 1 ? Effect.void : Effect.never));
   const pending = await Effect.runPromise(
@@ -242,4 +264,54 @@ test("B11 回归：同步途中连接断开且同时亮屏恢复，两者都能�
       ),
     ),
   );
+});
+
+test("真实驱动：升级握手迟迟没有应答时，拨号按时失败，套接字随之释放", async () => {
+  const upgradeReceived = Deferred.makeUnsafe<void>();
+  const socketClosed = Deferred.makeUnsafe<void>();
+  const server = http.createServer((_req, res) => {
+    res.end(JSON.stringify({ ticket: "t", accountId: "acc-1", authorizationTtlMs: 600_000 }));
+  });
+  server.on("upgrade", (_req, socket) => {
+    socket.on("error", () => {});
+    socket.on("end", () => {
+      socket.destroy();
+      Deferred.doneUnsafe(socketClosed, Effect.void);
+    });
+    socket.resume();
+    Deferred.doneUnsafe(upgradeReceived, Effect.void);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await runWithTestClock(
+      Effect.gen(function* () {
+        const client = yield* AmgClientService;
+        const connecting = yield* Effect.forkChild(Effect.flip(client.connect));
+        yield* Deferred.await(upgradeReceived);
+        yield* TestClock.adjust("10 seconds");
+        assert.equal((yield* Fiber.join(connecting)).code, "NORTHBOUND_DIAL_TIMEOUT");
+        assert.equal(client.getSnapshotSync().connectionPhase, "disconnected");
+        yield* Deferred.await(socketClosed);
+      }).pipe(
+        Effect.provide(
+          AmgClientService.makeLayer({ accountId: "acc-1", deviceId: "dev-1" }).pipe(
+            Layer.provide(
+              makeLiveWebSocketDriverLayer({
+                gatewayHttpBaseUrl: `http://127.0.0.1:${port}`,
+                gatewayWsBaseUrl: `ws://127.0.0.1:${port}`,
+                accessToken: async () => "token",
+                accountId: "acc-1",
+                deviceId: "dev-1",
+                platform: "ios",
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

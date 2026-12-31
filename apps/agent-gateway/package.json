@@ -8,7 +8,8 @@
     "./clientAuth": "./clientAuth.ts",
     "./kernel": "./kernel.ts",
     "./orchestratorAuth": "./orchestratorAuth.ts",
-    "./mailboxDispatcher": "./mailboxDispatcher.ts"
+    "./mailboxDispatcher": "./mailboxDispatcher.ts",
+    "./sourceRateLimiter": "./sourceRateLimiter.ts"
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",

@@ -71,6 +71,20 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (12/12) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) -> 69/69 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (7/7) + 信箱派发与定序 (12/12) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + 属性测试 (9/9) -> 82/82 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 ```
+
+### 属性测试
+
+`test/*.property.test.ts` 用 [fast-check](https://fast-check.dev) 生成输入，并决定异步事件的先后（`test/support/interleaving.ts`），时间由 `TestClock` 推进。
+
+- 合并门禁用固定种子，结果稳定；`property-explore.yml` 每晚用随机种子多跑 50 倍，寻找新的交错。
+- 失败信息会给出收缩后的最短步骤，以及 `seed` 与 `path`。重放：
+
+```bash
+FC_SEED=<seed> FC_PATH=<path> node --test --test-name-pattern="supervisor 属性" test/connection-supervisor.property.test.ts
+FC_SEED=random FC_RUNS_FACTOR=50 npm run test:properties   # 本地探索
+```
+
+找到的问题修复后，应把最短步骤写成固定场景的回归测试。

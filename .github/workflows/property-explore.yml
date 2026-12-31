@@ -1,0 +1,27 @@
+# 每晚用随机种子探索新的交错。合并门禁（ci.yml）使用固定种子，不会因此随机变红。
+# 失败日志里的 seed 与 path 可在本地重放，见 README“属性测试”。
+name: Property explore
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  explore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:properties
+        env:
+          FC_SEED: random
+          FC_RUNS_FACTOR: "50"

@@ -77,35 +77,72 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
       opts.onStateChange();
     };
 
-    const dialCandidate = Effect.gen(function* () {
-      const scope = yield* Scope.make();
-      const transport = yield* opts.dial.pipe(
-        Scope.provide(scope),
-        Effect.timeoutOrElse({
-          duration: `${DIAL_TIMEOUT_MS} millis`,
-          orElse: () =>
-            Effect.fail(
-              new ProtocolInvariantError(
-                "NORTHBOUND_DIAL_TIMEOUT",
-                `Northbound dial did not finish within ${DIAL_TIMEOUT_MS}ms`,
-                true,
-              ),
-            ),
-        }),
-        Effect.onError(() => Scope.close(scope, Exit.void)),
-      );
-      return { transport, scope };
+    /**
+     * 所有连接（含拨号中的）都归这个 scope 所有，因此无论 supervisor 停在哪一步，关闭时都能全部释放。
+     * 它先于 supervisor fiber 登记，所以在 fiber 停下之后才关闭。
+     */
+    const connections = yield* Scope.make();
+    const stopped = yield* Deferred.make<never, ProtocolInvariantError>();
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        yield* Deferred.fail(
+          stopped,
+          new ProtocolInvariantError("CLIENT_CLOSED", "Client runtime is closed", false),
+        );
+        lease = null;
+        phase = "disconnected";
+        yield* Scope.close(connections, Exit.void);
+      }),
+    );
+
+    /** 按连接的真实存活情况发布状态；已断开的租约就地释放，不会冒充 connected。 */
+    const settlePhase = Effect.suspend(() => {
+      const cur = lease;
+      if (cur?.transport.isAlive()) {
+        setPhase("connected");
+        return Effect.void;
+      }
+      lease = null;
+      setPhase("disconnected");
+      return cur ? Scope.close(cur.scope, Exit.void) : Effect.void;
     });
 
-    const install = (candidate: Omit<Lease<T>, "generation">): Effect.Effect<Lease<T>> =>
+    /** 候选连接的 scope 先于拨号存在：要么随 `install` 成为租约，要么在离开时关闭。 */
+    const withCandidate = <A, E>(
+      use: (scope: Scope.Closeable, dial: Effect.Effect<T, ProtocolInvariantError>) => Effect.Effect<A, E>,
+    ): Effect.Effect<A, E> =>
+      Effect.acquireUseRelease(
+        Scope.fork(connections),
+        (scope) =>
+          use(
+            scope,
+            opts.dial.pipe(
+              Scope.provide(scope),
+              Effect.timeoutOrElse({
+                duration: `${DIAL_TIMEOUT_MS} millis`,
+                orElse: () =>
+                  Effect.fail(
+                    new ProtocolInvariantError(
+                      "NORTHBOUND_DIAL_TIMEOUT",
+                      `Northbound dial did not finish within ${DIAL_TIMEOUT_MS}ms`,
+                      true,
+                    ),
+                  ),
+              }),
+            ),
+          ),
+        (scope) => (lease?.scope === scope ? Effect.void : Scope.close(scope, Exit.void)),
+      );
+
+    const install = (scope: Scope.Closeable, transport: T): Effect.Effect<Lease<T>> =>
       Effect.gen(function* () {
         const prev = lease;
-        const next: Lease<T> = { ...candidate, generation: ++lastGeneration };
+        const next: Lease<T> = { transport, scope, generation: ++lastGeneration };
         lease = next;
+        yield* settlePhase;
         if (prev) {
           yield* Scope.close(prev.scope, Exit.void);
         }
-        setPhase("connected");
         if (next.generation > 1) {
           opts.onReplaced();
         }
@@ -120,10 +157,12 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
         yield* Scope.close(dead.scope, Exit.void);
       }
       setPhase("connecting");
-      const candidate = yield* dialCandidate.pipe(
-        Effect.onError(() => Effect.sync(() => setPhase("disconnected"))),
+      return yield* withCandidate((scope, dial) =>
+        dial.pipe(
+          Effect.onError(() => settlePhase),
+          Effect.flatMap((transport) => install(scope, transport)),
+        ),
       );
-      return yield* install(candidate);
     });
 
     const handleAcquire = Effect.suspend(() =>
@@ -168,56 +207,33 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
           }
 
           setPhase("racing_replacement");
-          let dialed: Omit<Lease<T>, "generation"> | null = null;
-          const winner = yield* Effect.raceFirst(
-            Deferred.await(probe).pipe(
-              Effect.flatMap((ok) => (ok ? Effect.succeed("existing" as const) : Effect.never)),
+          return yield* withCandidate((scope, dial) =>
+            Effect.raceFirst(
+              Deferred.await(probe).pipe(
+                Effect.flatMap((ok) => (ok ? Effect.succeed(null) : Effect.never)),
+              ),
+              dial,
+            ).pipe(
+              Effect.onError(() => settlePhase),
+              Effect.flatMap((replacement) =>
+                replacement === null
+                  ? Effect.as(settlePhase, keepExisting(true))
+                  : Effect.map(
+                      install(scope, replacement),
+                      (next): ForegroundResumeVerdict => ({
+                        winner: "replacement_socket",
+                        socketGeneration: next.generation,
+                        replacementDialed: true,
+                      }),
+                    ),
+              ),
             ),
-            dialCandidate.pipe(
-              Effect.map((candidate) => {
-                dialed = candidate;
-                return candidate;
-              }),
-            ),
-          ).pipe(Effect.onError(() => Effect.sync(() => setPhase("connected"))));
-
-          if (winner === "existing") {
-            // 两边同一时刻完成时，落选的新连接也必须关闭。
-            const loser = dialed as Omit<Lease<T>, "generation"> | null;
-            if (loser) {
-              yield* Scope.close(loser.scope, Exit.void);
-            }
-            setPhase("connected");
-            return keepExisting(true);
-          }
-          const next = yield* install(winner);
-          return {
-            winner: "replacement_socket" as const,
-            socketGeneration: next.generation,
-            replacementDialed: true,
-          };
+          );
         }).pipe(Effect.ensuring(Fiber.interrupt(probeFiber)));
       },
     );
 
     const requests = yield* Queue.unbounded<Request<T>>();
-    const stopped = yield* Deferred.make<never, ProtocolInvariantError>();
-
-    yield* Effect.addFinalizer(() =>
-      Effect.gen(function* () {
-        yield* Deferred.fail(
-          stopped,
-          new ProtocolInvariantError("CLIENT_CLOSED", "Client runtime is closed", false),
-        );
-        const cur = lease;
-        lease = null;
-        phase = "disconnected";
-        if (cur) {
-          yield* Scope.close(cur.scope, Exit.void);
-        }
-      }),
-    );
-
     yield* Queue.take(requests).pipe(
       Effect.flatMap((req) =>
         req.kind === "acquire"
