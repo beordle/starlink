@@ -16,9 +16,9 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
-import { startLiveGatewayServer } from "../apps/agent-gateway/index.ts";
-import { startAgentHostDaemon } from "../packages/agent-host-runtime/index.ts";
-import { ProtocolInvariantError } from "../packages/gateway-contracts/index.ts";
+import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { startAgentHostDaemon } from "@starlink/agent-host-runtime";
+import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 import {
   BidirectionalHeartbeatMonitor,
   ByomSecurityGate,
@@ -33,7 +33,7 @@ import {
   computeFleetFirstWaveWindowMs,
   makeSeededUniformRng,
   type ForwardTunnelLease,
-} from "../packages/tunnel-forward/index.ts";
+} from "@starlink/tunnel-forward";
 
 async function waitForCondition<T>(
   label: string,

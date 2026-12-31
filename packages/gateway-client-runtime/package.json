@@ -4,9 +4,11 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./connectionSupervisor": "./connectionSupervisor.ts"
   },
   "dependencies": {
+    "@starlink/gateway-contracts": "*",
     "effect": "^4.2.3",
     "ws": "^8.23.4"
   }

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   CLIENT_REPLICA_SCHEMA_SQL,
   CLIENT_REPLICA_SCHEMA_VERSION,
-} from "../gateway-contracts/schema.ts";
+} from "@starlink/gateway-contracts/schema";
 import {
   COMMAND_POLICIES,
   PROTOCOL_LIMITS,
@@ -12,6 +12,7 @@ import {
   computeCommandPayloadSha256,
   assertRoutingIdentifierBounds,
   validateCompleteExpectedRecoveryScope,
+  type ChatListSortTuple,
   type CommandKind,
   type ConversationFolder,
   type ConversationSummaryView,
@@ -23,8 +24,21 @@ import {
   type RenderedApprovalTarget,
   type RunPromptDetailView,
   type TimelineItemView,
-} from "../gateway-contracts/contracts.ts";
-import type { StatelessAgentGateway } from "../../apps/agent-gateway/kernel.ts";
+} from "@starlink/gateway-contracts/contracts";
+
+/** 发件箱冲刷所需的网关能力，由连接层实现。 */
+export interface OutboxGatewayPort {
+  readonly authoritativeNowMs: () => number | undefined;
+  readonly submit: (input: {
+    readonly accountId: string;
+    readonly agentId: string;
+    readonly clientCommandId: string;
+    readonly submittedEventLogId: string | null;
+    readonly command: MailboxCommand;
+    readonly gatewayReceivedAtMs: number | undefined;
+    readonly clientElapsedMs: number;
+  }) => Promise<unknown>;
+}
 
 export type ApprovalCommandQueryResult =
   | TimelineItemView
@@ -274,13 +288,6 @@ export class GatewayClientRuntime {
     }
   }
 
-  private recordServerClockAnchor(gateway: StatelessAgentGateway): void {
-    const serverMs = gateway.peekAuthoritativeNowMs();
-    if (serverMs !== undefined && this.monotonicClock) {
-      this.lastServerClockAnchor = { serverMs, monotonicMs: this.monotonicClock() };
-    }
-  }
-
   private estimateEnqueuedServerClockMs(): number | null {
     if (!this.lastServerClockAnchor || !this.monotonicClock) {
       return null;
@@ -299,39 +306,6 @@ export class GatewayClientRuntime {
     return row
       ? { eventLogId: row.event_log_id, afterPts: Number(row.last_pts) }
       : { eventLogId: null, afterPts: null };
-  }
-
-  syncWithAgent(
-    gateway: StatelessAgentGateway,
-    agentId: string,
-    opts?: { maxBytes?: number; hotWindowLimit?: number },
-  ): void {
-    while (true) {
-      const cur = this.getCursor(agentId);
-      const diff = gateway.routeToActiveAgent(this.accountId, agentId, (host) =>
-        host.getDifference({
-          eventLogId: cur.eventLogId,
-          afterPts: cur.afterPts,
-          maxBytes: opts?.maxBytes,
-          hotWindowLimit: opts?.hotWindowLimit,
-        }),
-      );
-      this.applyDifference(diff, cur);
-      if (diff.kind === "too_long" || !diff.hasMore) {
-        const updated = this.getCursor(agentId);
-        this.shellLiveAgents.add(agentId);
-        this.setAgentOnlineState(agentId, true);
-        this.hasAuthoritativeSync = true;
-        this.recordServerClockAnchor(gateway);
-        gateway.markSyncReady(
-          this.deviceId,
-          agentId,
-          updated.eventLogId!,
-          updated.afterPts!,
-        );
-        break;
-      }
-    }
   }
 
   setAgentOnlineState(agentId: string, online: boolean): void {
@@ -373,27 +347,6 @@ export class GatewayClientRuntime {
       };
     }
     return "applied";
-  }
-
-  applyNotifyData(
-    gateway: StatelessAgentGateway,
-    frame: {
-      agentId: string;
-      eventLogId: string;
-      prevPts: number;
-      toPts: number;
-      batch: PtsCommitBatch;
-    },
-  ): void {
-    const cur = this.getCursor(frame.agentId);
-    if (cur.eventLogId !== frame.eventLogId || cur.afterPts !== frame.prevPts) {
-      this.syncWithAgent(gateway, frame.agentId);
-      return;
-    }
-    this.assertAgentNotUpgradeLockedForEpoch(frame.agentId, frame.eventLogId);
-    this.applyDeltaBatches(frame.agentId, frame.eventLogId, [frame.batch], frame.toPts, cur);
-    this.recordServerClockAnchor(gateway);
-    gateway.ackSync(this.deviceId, frame.agentId, frame.eventLogId, frame.toPts);
   }
 
   applyDifference(
@@ -1090,41 +1043,40 @@ export class GatewayClientRuntime {
     ) {
       throw new ProtocolInvariantError(
         "STALE_EVENT_LOG_RELOAD_REQUIRED",
-        `Read epoch invalidated between request ('${String(requestedLog)}'), reply ('${replyLog}'), and current cursor ('${String(current)}'); syncWithAgent required`,
+        `Read epoch invalidated between request ('${String(requestedLog)}'), reply ('${replyLog}'), and current cursor ('${String(current)}'); syncAgent required`,
         false,
       );
     }
     this.assertAgentNotUpgradeLockedForEpoch(agentId, current);
   }
 
-  revalidateTimelineRange(
-    gateway: StatelessAgentGateway,
-    agentId: string,
-    conversationId: string,
-    fromSeq: number,
-    toSeq: number,
-  ): void {
+  /** 写入一次区间读取的应答。`requestedEventLogId` 是发起读取时的游标代次。 */
+  applyTimelineRange(input: {
+    readonly agentId: string;
+    readonly conversationId: string;
+    readonly fromSeq: number;
+    readonly toSeq: number;
+    readonly requestedEventLogId: string | null;
+    readonly hostEventLogId: string;
+    readonly res: {
+      readonly timelineRevision: number;
+      readonly items: readonly TimelineItemView[];
+    };
+  }): void {
+    const { agentId, conversationId, fromSeq, toSeq, hostEventLogId, res } = input;
     this.assertAgentNotUpgradeLockedForEpoch(agentId);
-    const knownEventLogId = this.getCursor(agentId).eventLogId;
+    const knownEventLogId = input.requestedEventLogId;
     if (knownEventLogId === null) {
       throw new ProtocolInvariantError(
         "STALE_EVENT_LOG_RELOAD_REQUIRED",
-        `Cannot revalidate timeline range for '${agentId}' before establishing an authoritative cursor via syncWithAgent`,
+        `Cannot revalidate timeline range for '${agentId}' before establishing an authoritative cursor via syncAgent`,
         false,
       );
     }
-    const { hostEventLogId, res } = gateway.routeToActiveAgent(
-      this.accountId,
-      agentId,
-      (host) => ({
-        hostEventLogId: host.syncMeta.eventLogId,
-        res: host.getTimelineRange({ conversationId, fromSeq, toSeq }),
-      }),
-    );
     if (hostEventLogId !== knownEventLogId) {
       throw new ProtocolInvariantError(
         "STALE_EVENT_LOG_RELOAD_REQUIRED",
-        `Local cursor eventLogId '${knownEventLogId}' differs from Host '${hostEventLogId}'; syncWithAgent required before revalidating timeline range`,
+        `Local cursor eventLogId '${knownEventLogId}' differs from Host '${hostEventLogId}'; syncAgent required before revalidating timeline range`,
         false,
       );
     }
@@ -1304,627 +1256,6 @@ export class GatewayClientRuntime {
     };
   }
 
-  /**
-   * Pure read-only approval outcome query by `commandId` (`v4.6` Probes A & E + `v4.7` Probe E):
-   * - NEVER deletes or overwrites `local_approval_commands`: Gateway `found: false` is NOT proof of a fresh command!
-   * - Once Gateway confirms `ledger.status === "committed"` with verified ownership and canonical digest, optional card-detail
-   *   failures (`AGENT_OFFLINE`, `DETAIL_TIMEOUT`, deleted conversation) NEVER mask the known `committed` settlement!
-   */
-  queryApprovalCommandResult(
-    gateway: StatelessAgentGateway,
-    input: { agentId: string; commandId: string },
-  ): ApprovalCommandQueryResult | null {
-    const prior = this.db
-      .prepare(
-        `SELECT conversation_id, conv_seq, item_id, interaction_id, expected_revision, option_id, origin_device_id, origin_event_log_id, payload_sha256, local_status, reject_code
-         FROM local_approval_commands
-         WHERE account_id = ? AND agent_id = ? AND client_command_id = ?`,
-      )
-      .get(this.accountId, input.agentId, input.commandId) as
-      | {
-          conversation_id: string;
-          conv_seq: number;
-          item_id: string;
-          interaction_id: string;
-          expected_revision: number;
-          option_id: string;
-          origin_device_id: string;
-          origin_event_log_id: string;
-          payload_sha256: string;
-          local_status: "submitting" | "committed" | "rejected_pre_commit";
-          reject_code: string | null;
-        }
-      | undefined;
-    if (!prior) {
-      return null;
-    }
-    const ledger = gateway.getMailboxCommandOutcome({
-      accountId: this.accountId,
-      agentId: input.agentId,
-      clientCommandId: input.commandId,
-      expectedPayloadSha256: prior.payload_sha256,
-    });
-    if (!ledger.found) {
-      if (ledger.reason === "retention_expired" || prior.local_status === "committed") {
-        throw new ProtocolInvariantError(
-          "APPROVAL_EVIDENCE_RETENTION_EXPIRED",
-          `Approval command '${input.commandId}' settlement tombstone exceeded 30-day retention window; frozen commandId cannot be reused`,
-          false,
-        );
-      }
-      if (prior.local_status === "rejected_pre_commit") {
-        throw new ProtocolInvariantError(
-          prior.reject_code ?? "APPROVAL_REJECTED",
-          `Approval command '${input.commandId}' was rejected pre-commit (${prior.reject_code ?? "APPROVAL_REJECTED"}) and remains bound to '${prior.item_id}'`,
-          false,
-        );
-      }
-      throw new ProtocolInvariantError(
-        "APPROVAL_DELIVERY_UNCONFIRMED",
-        `Approval command '${input.commandId}' has no Gateway record; delivery was interrupted before Gateway admission`,
-        true,
-      );
-    }
-    if (
-      ledger.status === "pending" ||
-      ledger.status === "claimed" ||
-      ledger.status === "dispatched_unconfirmed"
-    ) {
-      throw new ProtocolInvariantError(
-        "APPROVAL_RECONCILIATION_PENDING",
-        `Approval command '${input.commandId}' (${ledger.status}) is awaiting receipt reconciliation; do not issue a duplicate approval`,
-        true,
-      );
-    }
-    if (ledger.status === "indeterminate") {
-      throw new ProtocolInvariantError(
-        "APPROVAL_OUTCOME_INDETERMINATE",
-        `Approval command '${input.commandId}' outcome is indeterminate across history gap; verify workspace state before acting`,
-        false,
-      );
-    }
-    if (ledger.status === "expired") {
-      throw new ProtocolInvariantError(
-        "APPROVAL_EXPIRED_UNEXECUTED",
-        `Approval command '${input.commandId}' expired and was proven unexecuted`,
-        false,
-      );
-    }
-    if (ledger.status === "committed") {
-      const authoritativeOriginLogId = ledger.submittedEventLogId ?? prior.origin_event_log_id;
-      let refreshed:
-        | {
-            hostEventLogId: string;
-            range: { timelineRevision: number; items: TimelineItemView[] } | null;
-          }
-        | null = null;
-      try {
-        refreshed = gateway.routeToActiveAgent(this.accountId, input.agentId, (host) => {
-          const hostEventLogId = host.syncMeta.eventLogId;
-          if (hostEventLogId !== authoritativeOriginLogId) {
-            return { hostEventLogId, range: null };
-          }
-          return {
-            hostEventLogId,
-            range: host.getTimelineRange({
-              conversationId: prior.conversation_id,
-              fromSeq: Number(prior.conv_seq),
-              toSeq: Number(prior.conv_seq),
-            }),
-          };
-        });
-      } catch (detailErr) {
-        if (
-          detailErr instanceof ProtocolInvariantError &&
-          (detailErr.code === "AUTH_FORBIDDEN" || detailErr.code === "CREDENTIAL_REVOKED")
-        ) {
-          throw detailErr;
-        }
-        return {
-          status: "committed",
-          commandId: input.commandId,
-          originEventLogId: authoritativeOriginLogId,
-          itemId: prior.item_id,
-          interactionId: prior.interaction_id,
-          card: null,
-          detailStatus:
-            detailErr instanceof ProtocolInvariantError && detailErr.code === "AGENT_OFFLINE"
-              ? "agent_offline"
-              : "detail_unavailable",
-        };
-      }
-      if (refreshed.hostEventLogId !== authoritativeOriginLogId) {
-        throw new ProtocolInvariantError(
-          "APPROVAL_COMMITTED_TARGET_ROTATED",
-          `Approval command '${input.commandId}' already committed on prior timeline view '${authoritativeOriginLogId}'; resync conversation before acting`,
-          false,
-        );
-      }
-      const candidate = refreshed.range?.items[0];
-      if (
-        candidate &&
-        candidate.itemId === prior.item_id &&
-        candidate.payload.kind === "interaction_card" &&
-        candidate.payload.interactionId === prior.interaction_id
-      ) {
-        return candidate;
-      }
-      throw new ProtocolInvariantError(
-        "APPROVAL_COMMITTED_TARGET_ROTATED",
-        `Approval command '${input.commandId}' already committed on prior timeline view '${authoritativeOriginLogId}'; resync conversation before acting`,
-        false,
-      );
-    }
-    throw new ProtocolInvariantError(
-      "APPROVAL_REJECTED",
-      `Approval command '${input.commandId}' settled as '${ledger.status}'`,
-      false,
-    );
-  }
-
-  private markLocalApprovalCommitted(agentId: string, commandId: string): void {
-    this.db
-      .prepare(
-        `UPDATE local_approval_commands
-         SET local_status = 'committed'
-         WHERE account_id = ? AND agent_id = ? AND client_command_id = ?`,
-      )
-      .run(this.accountId, agentId, commandId);
-  }
-
-  private submitFrozenApprovalIntent(
-    gateway: StatelessAgentGateway,
-    intent: {
-      agentId: string;
-      commandId: string;
-      conversationId: string;
-      convSeq: number;
-      itemId: string;
-      interactionId: string;
-      expectedItemRevision: number;
-      optionId: string;
-      originDeviceId: string;
-      originEventLogId: string;
-      payloadSha256: string;
-      nowMs: number;
-    },
-  ): TimelineItemView {
-    if (this.deviceId !== intent.originDeviceId) {
-      throw new ProtocolInvariantError(
-        "APPROVAL_DEVICE_IDENTITY_CHANGED",
-        `Approval command '${intent.commandId}' was frozen under deviceId '${intent.originDeviceId}', current runtime is '${this.deviceId}'; re-confirm with a new commandId`,
-        false,
-      );
-    }
-    const approvalCommand: MailboxCommand = {
-      kind: "interaction.resolve",
-      conversationId: intent.conversationId,
-      itemId: intent.itemId,
-      interactionId: intent.interactionId,
-      optionId: intent.optionId,
-      deviceId: this.deviceId,
-      expectedItemRevision: intent.expectedItemRevision,
-      nowMs: intent.nowMs,
-    };
-    const recomputedSha256 = computeCommandPayloadSha256(approvalCommand);
-    if (recomputedSha256 !== intent.payloadSha256) {
-      throw new ProtocolInvariantError(
-        "COMMAND_ID_PAYLOAD_MISMATCH",
-        `Approval command '${intent.commandId}' canonical digest mismatch before dispatch`,
-        false,
-      );
-    }
-    let submitRes: ReturnType<StatelessAgentGateway["submitMailboxCommand"]>;
-    try {
-      submitRes = gateway.submitMailboxCommand({
-        accountId: this.accountId,
-        agentId: intent.agentId,
-        clientCommandId: intent.commandId,
-        submittedEventLogId: intent.originEventLogId,
-        command: approvalCommand,
-      });
-    } catch (err) {
-      if (err instanceof ProtocolInvariantError) {
-        let persistedOnGateway = true;
-        try {
-          persistedOnGateway = gateway.getMailboxCommandOutcome({
-            accountId: this.accountId,
-            agentId: intent.agentId,
-            clientCommandId: intent.commandId,
-          }).found;
-        } catch {
-          persistedOnGateway = true;
-        }
-        if (!persistedOnGateway) {
-          // NEVER delete frozen target row! Record `rejected_pre_commit` so this `commandId` can NEVER be rebound to another card (`v4.6` Probe A)!
-          this.db
-            .prepare(
-              `UPDATE local_approval_commands
-               SET local_status = 'rejected_pre_commit', reject_code = ?
-               WHERE account_id = ? AND agent_id = ? AND client_command_id = ?`,
-            )
-            .run(err.code, this.accountId, intent.agentId, intent.commandId);
-        }
-      }
-      throw err;
-    }
-
-    this.recordServerClockAnchor(gateway);
-    if (submitRes.delivery === "committed" && submitRes.resolvedItem) {
-      this.markLocalApprovalCommitted(intent.agentId, intent.commandId);
-      return submitRes.resolvedItem;
-    }
-    if (submitRes.delivery === "accepted_by_mailbox") {
-      throw new ProtocolInvariantError(
-        "APPROVAL_RECONCILIATION_PENDING",
-        `Approval command '${intent.commandId}' (${submitRes.ledgerStatus ?? "in_flight"}) is awaiting receipt reconciliation; do not issue a duplicate approval`,
-        true,
-      );
-    }
-    if (submitRes.delivery === "already_settled_tombstone") {
-      const ledgerOutcome = gateway.getMailboxCommandOutcome({
-        accountId: this.accountId,
-        agentId: intent.agentId,
-        clientCommandId: intent.commandId,
-        expectedPayloadSha256: intent.payloadSha256,
-      });
-      const authoritativeOriginLogId =
-        (ledgerOutcome.found ? ledgerOutcome.submittedEventLogId : null) ??
-        intent.originEventLogId;
-      if (submitRes.outcome === "committed") {
-        this.markLocalApprovalCommitted(intent.agentId, intent.commandId);
-        const refreshed = gateway.routeToActiveAgent(this.accountId, intent.agentId, (host) => ({
-          hostEventLogId: host.syncMeta.eventLogId,
-          range: host.getTimelineRange({
-            conversationId: intent.conversationId,
-            fromSeq: intent.convSeq,
-            toSeq: intent.convSeq,
-          }),
-        }));
-        const candidate = refreshed.range.items[0];
-        if (
-          refreshed.hostEventLogId === authoritativeOriginLogId &&
-          candidate &&
-          candidate.itemId === intent.itemId &&
-          candidate.payload.kind === "interaction_card" &&
-          candidate.payload.interactionId === intent.interactionId
-        ) {
-          return candidate;
-        }
-        throw new ProtocolInvariantError(
-          "APPROVAL_COMMITTED_TARGET_ROTATED",
-          `Approval command '${intent.commandId}' already committed on prior timeline view '${authoritativeOriginLogId}'; resync conversation before acting`,
-          false,
-        );
-      }
-      if (submitRes.outcome === "indeterminate") {
-        throw new ProtocolInvariantError(
-          "APPROVAL_OUTCOME_INDETERMINATE",
-          `Approval command '${intent.commandId}' outcome is indeterminate across history gap; verify workspace state before acting`,
-          false,
-        );
-      }
-      if (submitRes.outcome === "expired") {
-        throw new ProtocolInvariantError(
-          "APPROVAL_EXPIRED_UNEXECUTED",
-          `Approval command '${intent.commandId}' expired and was proven unexecuted`,
-          false,
-        );
-      }
-    }
-    throw new ProtocolInvariantError(
-      "APPROVAL_REJECTED",
-      `Approval command '${intent.commandId}' did not commit (${JSON.stringify(submitRes)})`,
-      false,
-    );
-  }
-
-  clickApprovalOnClient(
-    gateway: StatelessAgentGateway,
-    input: {
-      agentId: string;
-      conversationId: string;
-      convSeq: number;
-      optionId: string;
-      commandId: string;
-      nowMs: number;
-      renderedTarget?: RenderedApprovalTarget;
-    },
-  ): TimelineItemView {
-    // 1. Immutable Command-ID Intent Check FIRST (`v4.5` Probes A & F + `v4.6` Probes A & E + `v4.7` Probe B):
-    // Once a `commandId` is frozen in `local_approval_commands`, it can NEVER be erased or rebound to a different card!
-    const priorIntent = this.db
-      .prepare(
-        `SELECT conversation_id, conv_seq, item_id, interaction_id, expected_revision, option_id, origin_device_id, origin_event_log_id, payload_sha256, local_status, reject_code
-         FROM local_approval_commands
-         WHERE account_id = ? AND agent_id = ? AND client_command_id = ?`,
-      )
-      .get(this.accountId, input.agentId, input.commandId) as
-      | {
-          conversation_id: string;
-          conv_seq: number;
-          item_id: string;
-          interaction_id: string;
-          expected_revision: number;
-          option_id: string;
-          origin_device_id: string;
-          origin_event_log_id: string;
-          payload_sha256: string;
-          local_status: "submitting" | "committed" | "rejected_pre_commit";
-          reject_code: string | null;
-        }
-      | undefined;
-    if (priorIntent) {
-      if (
-        priorIntent.conversation_id !== input.conversationId ||
-        Number(priorIntent.conv_seq) !== input.convSeq ||
-        priorIntent.option_id !== input.optionId
-      ) {
-        throw new ProtocolInvariantError(
-          "COMMAND_ID_PAYLOAD_MISMATCH",
-          `Approval command '${input.commandId}' reused with mutated target or option`,
-          false,
-        );
-      }
-      try {
-        const existingOutcome = this.queryApprovalCommandResult(gateway, {
-          agentId: input.agentId,
-          commandId: input.commandId,
-        });
-        if (existingOutcome !== null) {
-          if ("convSeq" in existingOutcome) {
-            this.markLocalApprovalCommitted(input.agentId, input.commandId);
-            return existingOutcome;
-          }
-          // Gateway confirmed `committed`, while live card detail is currently unavailable (`card: null`):
-          throw new ProtocolInvariantError(
-            "APPROVAL_COMMITTED_TARGET_UNAVAILABLE",
-            `Approval command '${input.commandId}' already committed; live card detail is temporarily unavailable`,
-            true,
-          );
-        }
-      } catch (err) {
-        if (
-          err instanceof ProtocolInvariantError &&
-          err.code === "APPROVAL_DELIVERY_UNCONFIRMED" &&
-          priorIntent.local_status === "submitting"
-        ) {
-          if (this.deviceId !== priorIntent.origin_device_id) {
-            throw new ProtocolInvariantError(
-              "APPROVAL_DEVICE_IDENTITY_CHANGED",
-              `Approval command '${input.commandId}' was frozen under deviceId '${priorIntent.origin_device_id}', current runtime is '${this.deviceId}'; re-confirm with a new commandId`,
-              false,
-            );
-          }
-          // Gateway confirmed `found: false, reason: "absent"` for an interrupted in-flight submission (`LINK_DOWN`).
-          // ONLY allow re-sending against the EXACT frozen target if local cursor & cached card still match that exact target!
-          const curEpoch = this.getCursor(input.agentId).eventLogId;
-          const cachedRow = this.db
-            .prepare(
-              "SELECT item_id, item_revision, stale, synced_revision, synced_event_log_id, row_json FROM local_timeline_items WHERE agent_id = ? AND conversation_id = ? AND conv_seq = ?",
-            )
-            .get(input.agentId, input.conversationId, input.convSeq) as
-            | {
-                item_id: string;
-                item_revision: number;
-                stale: number;
-                synced_revision: number;
-                synced_event_log_id: string;
-                row_json: string;
-              }
-            | undefined;
-          const cachedItem = cachedRow
-            ? (JSON.parse(cachedRow.row_json) as TimelineItemView)
-            : null;
-          const stillSameFrozenTarget =
-            this.shellLiveAgents.has(input.agentId) &&
-            curEpoch === priorIntent.origin_event_log_id &&
-            cachedRow !== undefined &&
-            this.isRowProvenCurrentForApproval(
-              input.agentId,
-              input.conversationId,
-              priorIntent.origin_event_log_id,
-              cachedRow,
-            ) &&
-            Number(cachedRow.item_revision) === Number(priorIntent.expected_revision) &&
-            cachedItem !== null &&
-            cachedItem.itemId === priorIntent.item_id &&
-            cachedItem.payload.kind === "interaction_card" &&
-            cachedItem.payload.interactionId === priorIntent.interaction_id &&
-            cachedItem.payload.state === "pending";
-          if (!stillSameFrozenTarget) {
-            throw new ProtocolInvariantError(
-              "APPROVAL_TARGET_SUPERSEDED",
-              `Approval command '${input.commandId}' remained unconfirmed on Gateway and its frozen target '${priorIntent.item_id}' on '${priorIntent.origin_event_log_id}' is no longer current; inspect current card and issue a new commandId`,
-              false,
-            );
-          }
-          return this.submitFrozenApprovalIntent(gateway, {
-            agentId: input.agentId,
-            commandId: input.commandId,
-            conversationId: priorIntent.conversation_id,
-            convSeq: Number(priorIntent.conv_seq),
-            itemId: priorIntent.item_id,
-            interactionId: priorIntent.interaction_id,
-            expectedItemRevision: Number(priorIntent.expected_revision),
-            optionId: priorIntent.option_id,
-            originDeviceId: priorIntent.origin_device_id,
-            originEventLogId: priorIntent.origin_event_log_id,
-            payloadSha256: priorIntent.payload_sha256,
-            nowMs: input.nowMs,
-          });
-        }
-        throw err;
-      }
-    }
-
-    this.assertAgentNotUpgradeLockedForEpoch(input.agentId);
-    if (!this.shellLiveAgents.has(input.agentId)) {
-      throw new ProtocolInvariantError(
-        "CACHE_UNVERIFIED_OFFLINE",
-        "Cannot approve on unverified painted cache before sync",
-      );
-    }
-    const row = this.db
-      .prepare(
-        "SELECT item_id, item_revision, stale, synced_revision, synced_event_log_id, row_json FROM local_timeline_items WHERE agent_id = ? AND conversation_id = ? AND conv_seq = ?",
-      )
-      .get(input.agentId, input.conversationId, input.convSeq) as
-      | {
-          item_id: string;
-          item_revision: number;
-          stale: number;
-          synced_revision: number;
-          synced_event_log_id: string;
-          row_json: string;
-        }
-      | undefined;
-    if (!row) throw new ProtocolInvariantError("ITEM_NOT_CACHED", "Item not loaded");
-    const cursorMeta = this.db
-      .prepare(
-        "SELECT event_log_id, epoch_rotation_seen, epoch_observed_at_ms FROM local_agent_cursors WHERE agent_id = ?",
-      )
-      .get(input.agentId) as
-      | { event_log_id: string; epoch_rotation_seen: number; epoch_observed_at_ms: number }
-      | undefined;
-    const knownEventLogId = cursorMeta?.event_log_id || null;
-    if (!knownEventLogId) {
-      throw new ProtocolInvariantError(
-        "CACHE_UNVERIFIED_OFFLINE",
-        "Cannot approve without an authoritative synced eventLogId",
-      );
-    }
-    if (
-      !this.isRowProvenCurrentForApproval(
-        input.agentId,
-        input.conversationId,
-        knownEventLogId,
-        row,
-      )
-    ) {
-      throw new ProtocolInvariantError(
-        "STALE_CACHE_REVALIDATION_REQUIRED",
-        "Cached item revision or source epoch is stale; revalidate timeline before approving",
-      );
-    }
-    const item = JSON.parse(row.row_json) as TimelineItemView;
-    if (item.payload.kind !== "interaction_card" || item.payload.state !== "pending") {
-      throw new ProtocolInvariantError(
-        "INTERACTION_NOT_PENDING",
-        "Interaction card is no longer pending",
-      );
-    }
-    const targetInteractionId = item.payload.interactionId;
-    const expectedItemRevision = Number(row.item_revision);
-
-    // v4.8 Probe A Fix: Verify rendered target identity BEFORE creating any local authorization binding!
-    // Once a timeline has rotated (`epoch_rotation_seen === 1`), multiple cards can occupy the same `convSeq` across generations,
-    // so timestamps alone CANNOT prove which card a first-time click saw — `renderedTarget` from `bindRenderedApprovalTarget` is mandatory!
-    if (input.renderedTarget !== undefined) {
-      if (
-        input.renderedTarget.eventLogId !== knownEventLogId ||
-        input.renderedTarget.itemId !== item.itemId ||
-        input.renderedTarget.interactionId !== targetInteractionId ||
-        input.renderedTarget.expectedItemRevision !== expectedItemRevision
-      ) {
-        throw new ProtocolInvariantError(
-          "APPROVAL_RENDERED_TARGET_MISMATCH",
-          `Rendered approval target '${input.renderedTarget.itemId}@${input.renderedTarget.eventLogId}' no longer matches current card '${item.itemId}@${knownEventLogId}'; re-confirm required`,
-          false,
-        );
-      }
-    } else if (Number(cursorMeta?.epoch_rotation_seen ?? 0) === 1) {
-      throw new ProtocolInvariantError(
-        "APPROVAL_RENDERED_TARGET_REQUIRED",
-        `Timeline for agent '${input.agentId}' rotated across generations; first-time approval requires explicit renderedTarget from bindRenderedApprovalTarget`,
-        false,
-      );
-    }
-
-    const approvalCommand: MailboxCommand = {
-      kind: "interaction.resolve",
-      conversationId: input.conversationId,
-      itemId: item.itemId,
-      interactionId: targetInteractionId,
-      optionId: input.optionId,
-      deviceId: this.deviceId,
-      expectedItemRevision,
-      nowMs: input.nowMs,
-    };
-    const payloadSha256 = computeCommandPayloadSha256(approvalCommand);
-    // Strict `INSERT` (NEVER `INSERT OR REPLACE`!) guarantees a minted `commandId` can NEVER be overwritten!
-    this.db
-      .prepare(
-        `INSERT INTO local_approval_commands
-         (account_id, agent_id, client_command_id, conversation_id, conv_seq, item_id, interaction_id, expected_revision, option_id, origin_device_id, origin_event_log_id, payload_sha256, local_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitting')`,
-      )
-      .run(
-        this.accountId,
-        input.agentId,
-        input.commandId,
-        input.conversationId,
-        input.convSeq,
-        item.itemId,
-        targetInteractionId,
-        expectedItemRevision,
-        input.optionId,
-        this.deviceId,
-        knownEventLogId,
-        payloadSha256,
-      );
-
-    return this.submitFrozenApprovalIntent(gateway, {
-      agentId: input.agentId,
-      commandId: input.commandId,
-      conversationId: input.conversationId,
-      convSeq: input.convSeq,
-      itemId: item.itemId,
-      interactionId: targetInteractionId,
-      expectedItemRevision,
-      optionId: input.optionId,
-      originDeviceId: this.deviceId,
-      originEventLogId: knownEventLogId,
-      payloadSha256,
-      nowMs: input.nowMs,
-    });
-  }
-
-  submitTurnViaGateway(
-    gateway: StatelessAgentGateway,
-    input: {
-      agentId: string;
-      clientCommandId: string;
-      conversationId: string;
-      runId: string;
-      userItemId: string;
-      assistantItemId: string;
-      promptText: string;
-      nowMs: number;
-      gatewayReceivedAtMs?: number;
-    },
-  ) {
-    const knownEventLogId = this.getCursor(input.agentId).eventLogId;
-    const res = gateway.submitTurnCommand({
-      accountId: this.accountId,
-      agentId: input.agentId,
-      clientCommandId: input.clientCommandId,
-      submittedEventLogId: knownEventLogId,
-      gatewayReceivedAtMs: input.gatewayReceivedAtMs,
-      command: {
-        kind: "turn.submit",
-        conversationId: input.conversationId,
-        runId: input.runId,
-        userItemId: input.userItemId,
-        assistantItemId: input.assistantItemId,
-        promptText: input.promptText,
-        nowMs: input.nowMs,
-      },
-    });
-    this.recordServerClockAnchor(gateway);
-    return res;
-  }
-
   enqueueOfflineCommand(input: {
     agentId: string;
     clientCommandId: string;
@@ -1961,7 +1292,7 @@ export class GatewayClientRuntime {
       throw new ProtocolInvariantError("MAILBOX_COMMAND_TOO_LARGE", "Exceeds 16KiB", false);
     }
     // v4.4 Probe A + v4.5 Probe D Fix:
-    // 1. Freeze the user's observed `origin_event_log_id` at intent-creation time (never overwritten by subsequent `syncWithAgent`).
+    // 1. Freeze the user's observed `origin_event_log_id` at intent-creation time (never overwritten by subsequent `syncAgent`).
     // 2. Sample `this.monotonicClock()` when `enqueuedMonotonicMs` is omitted (preserving explicit `0` as a valid timestamp, and storing `NULL` if no monotonic clock exists).
     const frozenOriginEventLogId =
       input.originEventLogId !== undefined
@@ -2022,11 +1353,11 @@ export class GatewayClientRuntime {
     });
   }
 
-  flushPendingCommands(
-    gateway: StatelessAgentGateway,
+  async flushPendingCommands(
+    gateway: OutboxGatewayPort,
     currentMonotonicMs?: number,
     gatewayReceivedAtMs?: number,
-  ): { sent: number; failedPermanent: number; expiredLocally: number } {
+  ): Promise<{ sent: number; failedPermanent: number; expiredLocally: number }> {
     const rows = this.db
       .prepare(
         "SELECT * FROM local_pending_commands WHERE status = 'queued' ORDER BY seq ASC",
@@ -2088,7 +1419,7 @@ export class GatewayClientRuntime {
         const effectiveServerNowMs =
           gatewayReceivedAtMs !== undefined
             ? gatewayReceivedAtMs + localWallWaitedMs
-            : gateway.peekAuthoritativeNowMs();
+            : gateway.authoritativeNowMs();
         const candidateAges: number[] = [];
         // v4.8 Probe C Fix: Explicit `gatewayReceivedAtMs` ONLY substitutes the server-clock sample (`effectiveServerNowMs`);
         // both explicit and implicit calls MUST evaluate the exact same candidate evidence set!
@@ -2187,7 +1518,7 @@ export class GatewayClientRuntime {
           : String(r.origin_event_log_id);
       const command = JSON.parse(String(r.payload_json)) as MailboxCommand;
       try {
-        gateway.submitMailboxCommand({
+        await gateway.submit({
           accountId: this.accountId,
           agentId,
           clientCommandId: String(r.client_command_id),
@@ -2225,12 +1556,11 @@ export class GatewayClientRuntime {
     return rows.map((r) => JSON.parse(r.row_json) as ConversationSummaryView);
   }
 
-  paginateOlderUnifiedChatList(
-    gateway: StatelessAgentGateway,
-    folder: "primary" | "automation" | "archived" = "primary",
-    limitPerAgent = 50,
-  ): { loadedNewConversations: number; skippedOfflineAgentHoles: string[] } {
-    const holes = this.db
+  /** 某个文件夹中仍有更早会话未加载的 Agent，以及各自的续拉游标。 */
+  listChatListHoles(
+    folder: ConversationFolder,
+  ): { readonly upper: ChatListSortTuple; readonly agentOnline: boolean }[] {
+    const rows = this.db
       .prepare(
         `SELECT h.agent_id, h.upper_pin_order, h.upper_activity_at_ms, h.upper_conversation_id,
                 COALESCE(c.agent_online, 0) AS agent_online
@@ -2245,185 +1575,175 @@ export class GatewayClientRuntime {
       upper_conversation_id: string;
       agent_online: number;
     }[];
+    return rows.map((r) => ({
+      upper: {
+        pinOrder: Number(r.upper_pin_order),
+        lastActivityAtMs: Number(r.upper_activity_at_ms),
+        agentId: r.agent_id,
+        conversationId: r.upper_conversation_id,
+      },
+      agentOnline: Number(r.agent_online) !== 0,
+    }));
+  }
 
+  /** 写入一页更早的会话。`requestedUpper` 与 `requestedEventLogId` 是发起读取时的游标。 */
+  applyOlderChatListPage(input: {
+    readonly folder: ConversationFolder;
+    readonly requestedUpper: ChatListSortTuple;
+    readonly requestedEventLogId: string | null;
+    readonly hostEventLogId: string;
+    readonly page: {
+      readonly conversations: readonly ConversationSummaryView[];
+      readonly nextHole: ChatListSortTuple | null;
+    };
+  }): { readonly loadedNewConversations: number } {
+    const { folder, requestedUpper, hostEventLogId, page } = input;
+    const { agentId } = requestedUpper;
+    const knownCursorLogId = input.requestedEventLogId;
     let loadedNewConversations = 0;
-    const skippedOfflineAgentHoles: string[] = [];
-
-    for (const h of holes) {
-      if (Number(h.agent_online) === 0) {
-        skippedOfflineAgentHoles.push(h.agent_id);
-        continue;
-      }
-      const knownCursorLogId = this.getCursor(h.agent_id).eventLogId;
-      this.assertAgentNotUpgradeLockedForEpoch(h.agent_id);
-      if (knownCursorLogId === null) {
+    this.assertAgentNotUpgradeLockedForEpoch(agentId);
+    if (knownCursorLogId === null || hostEventLogId !== knownCursorLogId) {
+      throw new ProtocolInvariantError(
+        "STALE_EVENT_LOG_RELOAD_REQUIRED",
+        `Chat list page epoch '${hostEventLogId}' does not match local cursor '${String(knownCursorLogId)}' for '${agentId}'; syncAgent required`,
+        false,
+      );
+    }
+    for (const conv of page.conversations) {
+      if (conv.agentId !== agentId || conv.folder !== folder) {
         throw new ProtocolInvariantError(
-          "STALE_EVENT_LOG_RELOAD_REQUIRED",
-          `Cannot page older conversations for '${h.agent_id}' without an initialized local cursor`,
+          "CHAT_PAGE_TARGET_MISMATCH",
+          `Conversation '${conv.conversationId}' (${conv.agentId}/${conv.folder}) mismatches requested (${agentId}/${folder})`,
           false,
         );
       }
-      const { hostEventLogId, page } = gateway.routeToActiveAgent(
-        this.accountId,
-        h.agent_id,
-        (host) => ({
-          hostEventLogId: host.syncMeta.eventLogId,
-          page: host.loadOlderConversations({
-            folder,
-            beforeTuple: {
-              pinOrder: Number(h.upper_pin_order),
-              lastActivityAtMs: Number(h.upper_activity_at_ms),
-              agentId: h.agent_id,
-              conversationId: h.upper_conversation_id,
-            },
-            limit: limitPerAgent,
-          }),
-        }),
-      );
-      if (hostEventLogId !== knownCursorLogId) {
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.checkReadEpochAtWrite(agentId, knownCursorLogId, hostEventLogId);
+      const currentHole = this.db
+        .prepare(
+          `SELECT upper_pin_order, upper_activity_at_ms, upper_conversation_id
+           FROM local_chat_list_holes
+           WHERE agent_id = ? AND folder = ?`,
+        )
+        .get(agentId, folder) as
+        | {
+            upper_pin_order: number;
+            upper_activity_at_ms: number;
+            upper_conversation_id: string;
+          }
+        | undefined;
+      if (
+        !currentHole ||
+        Number(currentHole.upper_pin_order) !== requestedUpper.pinOrder ||
+        Number(currentHole.upper_activity_at_ms) !== requestedUpper.lastActivityAtMs ||
+        currentHole.upper_conversation_id !== requestedUpper.conversationId
+      ) {
         throw new ProtocolInvariantError(
           "STALE_EVENT_LOG_RELOAD_REQUIRED",
-          `Local cursor eventLogId '${knownCursorLogId}' differs from Host '${hostEventLogId}'; syncWithAgent required before paging chat list`,
+          `Chat list pagination cursor for '${agentId}/${folder}' changed while read was in flight; retry pagination`,
           false,
         );
       }
       for (const conv of page.conversations) {
-        if (conv.agentId !== h.agent_id || conv.folder !== folder) {
-          throw new ProtocolInvariantError(
-            "CHAT_PAGE_TARGET_MISMATCH",
-            `Conversation '${conv.conversationId}' (${conv.agentId}/${conv.folder}) mismatches requested (${h.agent_id}/${folder})`,
-            false,
-          );
-        }
-      }
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        this.checkReadEpochAtWrite(h.agent_id, knownCursorLogId, hostEventLogId);
-        const currentHole = this.db
+        const prev = this.db
           .prepare(
-            `SELECT upper_pin_order, upper_activity_at_ms, upper_conversation_id
-             FROM local_chat_list_holes
-             WHERE agent_id = ? AND folder = ?`,
+            "SELECT cached_timeline_revision, timeline_stale, synced_event_log_id FROM local_conversations WHERE agent_id = ? AND conversation_id = ?",
           )
-          .get(h.agent_id, folder) as
+          .get(agentId, conv.conversationId) as
           | {
-              upper_pin_order: number;
-              upper_activity_at_ms: number;
-              upper_conversation_id: string;
+              cached_timeline_revision: number;
+              timeline_stale: number;
+              synced_event_log_id: string;
             }
           | undefined;
-        if (
-          !currentHole ||
-          Number(currentHole.upper_pin_order) !== Number(h.upper_pin_order) ||
-          Number(currentHole.upper_activity_at_ms) !== Number(h.upper_activity_at_ms) ||
-          currentHole.upper_conversation_id !== h.upper_conversation_id
-        ) {
-          throw new ProtocolInvariantError(
-            "STALE_EVENT_LOG_RELOAD_REQUIRED",
-            `Chat list pagination cursor for '${h.agent_id}/${folder}' changed while read was in flight; retry pagination`,
-            false,
-          );
-        }
-        for (const conv of page.conversations) {
-          const prev = this.db
-            .prepare(
-              "SELECT cached_timeline_revision, timeline_stale, synced_event_log_id FROM local_conversations WHERE agent_id = ? AND conversation_id = ?",
-            )
-            .get(h.agent_id, conv.conversationId) as
-            | {
-                cached_timeline_revision: number;
-                timeline_stale: number;
-                synced_event_log_id: string;
-              }
-            | undefined;
-          const sameEpoch = prev !== undefined && prev.synced_event_log_id === hostEventLogId;
-          const prevRev = sameEpoch ? Number(prev.cached_timeline_revision) : 0;
-          this.db
-            .prepare(
-              `UPDATE local_timeline_items
-               SET stale = 1
-               WHERE agent_id = ? AND conversation_id = ?
-                 AND (synced_event_log_id != ? OR synced_revision < ?)`,
-            )
-            .run(h.agent_id, conv.conversationId, hostEventLogId, conv.timelineRevision);
-          this.reconcileTailHoleInternal(h.agent_id, conv.conversationId, conv.maxConvSeq);
-          const staleRowCnt = Number(
-            (
-              this.db
-                .prepare(
-                  "SELECT COUNT(*) AS cnt FROM local_timeline_items WHERE agent_id = ? AND conversation_id = ? AND stale = 1",
-                )
-                .get(h.agent_id, conv.conversationId) as { cnt: number }
-            ).cnt,
-          );
-          const holeCnt = Number(
-            (
-              this.db
-                .prepare(
-                  "SELECT COUNT(*) AS cnt FROM local_timeline_holes WHERE agent_id = ? AND conversation_id = ?",
-                )
-                .get(h.agent_id, conv.conversationId) as { cnt: number }
-            ).cnt,
-          );
-          const verifiedItemCnt = Number(
-            (
-              this.db
-                .prepare(
-                  "SELECT COUNT(*) AS cnt FROM local_timeline_items WHERE agent_id = ? AND conversation_id = ? AND stale = 0 AND synced_event_log_id = ? AND synced_revision >= ?",
-                )
-                .get(
-                  h.agent_id,
-                  conv.conversationId,
-                  hostEventLogId,
-                  conv.timelineRevision,
-                ) as { cnt: number }
-            ).cnt,
-          );
-          const fullyVerified =
-            holeCnt === 0 &&
-            staleRowCnt === 0 &&
-            (conv.maxConvSeq > 0
-              ? verifiedItemCnt === conv.maxConvSeq
-              : prevRev === conv.timelineRevision && prevRev > 0);
-          const nextCachedRev = fullyVerified
-            ? conv.timelineRevision
-            : Math.min(prevRev, conv.timelineRevision);
-          const stale =
-            staleRowCnt > 0 ||
-            (sameEpoch && Number(prev.timeline_stale) === 1) ||
-            (prevRev > 0 && conv.timelineRevision > prevRev)
-              ? 1
-              : 0;
-          this.upsertConversationRowInternal(conv, nextCachedRev, stale, hostEventLogId);
-          loadedNewConversations += 1;
-        }
-        if (page.nextHole) {
-          this.db
-            .prepare(
-              `UPDATE local_chat_list_holes
-               SET upper_pin_order = ?, upper_activity_at_ms = ?, upper_conversation_id = ?
-               WHERE agent_id = ? AND folder = ?`,
-            )
-            .run(
-              page.nextHole.pinOrder,
-              page.nextHole.lastActivityAtMs,
-              page.nextHole.conversationId,
-              h.agent_id,
-              folder,
-            );
-        } else {
-          this.db
-            .prepare("DELETE FROM local_chat_list_holes WHERE agent_id = ? AND folder = ?")
-            .run(h.agent_id, folder);
-        }
-        this.db.exec("COMMIT");
-      } catch (err) {
-        this.db.exec("ROLLBACK");
-        throw err;
+        const sameEpoch = prev !== undefined && prev.synced_event_log_id === hostEventLogId;
+        const prevRev = sameEpoch ? Number(prev.cached_timeline_revision) : 0;
+        this.db
+          .prepare(
+            `UPDATE local_timeline_items
+             SET stale = 1
+             WHERE agent_id = ? AND conversation_id = ?
+               AND (synced_event_log_id != ? OR synced_revision < ?)`,
+          )
+          .run(agentId, conv.conversationId, hostEventLogId, conv.timelineRevision);
+        this.reconcileTailHoleInternal(agentId, conv.conversationId, conv.maxConvSeq);
+        const staleRowCnt = Number(
+          (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM local_timeline_items WHERE agent_id = ? AND conversation_id = ? AND stale = 1",
+              )
+              .get(agentId, conv.conversationId) as { cnt: number }
+          ).cnt,
+        );
+        const holeCnt = Number(
+          (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM local_timeline_holes WHERE agent_id = ? AND conversation_id = ?",
+              )
+              .get(agentId, conv.conversationId) as { cnt: number }
+          ).cnt,
+        );
+        const verifiedItemCnt = Number(
+          (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM local_timeline_items WHERE agent_id = ? AND conversation_id = ? AND stale = 0 AND synced_event_log_id = ? AND synced_revision >= ?",
+              )
+              .get(
+                agentId,
+                conv.conversationId,
+                hostEventLogId,
+                conv.timelineRevision,
+              ) as { cnt: number }
+          ).cnt,
+        );
+        const fullyVerified =
+          holeCnt === 0 &&
+          staleRowCnt === 0 &&
+          (conv.maxConvSeq > 0
+            ? verifiedItemCnt === conv.maxConvSeq
+            : prevRev === conv.timelineRevision && prevRev > 0);
+        const nextCachedRev = fullyVerified
+          ? conv.timelineRevision
+          : Math.min(prevRev, conv.timelineRevision);
+        const stale =
+          staleRowCnt > 0 ||
+          (sameEpoch && Number(prev.timeline_stale) === 1) ||
+          (prevRev > 0 && conv.timelineRevision > prevRev)
+            ? 1
+            : 0;
+        this.upsertConversationRowInternal(conv, nextCachedRev, stale, hostEventLogId);
+        loadedNewConversations += 1;
       }
+      if (page.nextHole) {
+        this.db
+          .prepare(
+            `UPDATE local_chat_list_holes
+             SET upper_pin_order = ?, upper_activity_at_ms = ?, upper_conversation_id = ?
+             WHERE agent_id = ? AND folder = ?`,
+          )
+          .run(
+            page.nextHole.pinOrder,
+            page.nextHole.lastActivityAtMs,
+            page.nextHole.conversationId,
+            agentId,
+            folder,
+          );
+      } else {
+        this.db
+          .prepare("DELETE FROM local_chat_list_holes WHERE agent_id = ? AND folder = ?")
+          .run(agentId, folder);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
     }
-
-    return { loadedNewConversations, skippedOfflineAgentHoles };
+    return { loadedNewConversations };
   }
 
   getCachedItems(agentId: string, conversationId: string): {
@@ -2445,31 +1765,26 @@ export class GatewayClientRuntime {
 
   /**
    * v4.9 Probe A Full-Prompt Verification Before DR Confirmation:
-   * Fetches the verbatim `runs.prompt_text` from the authoritative Agent Host when a timeline `user_message`
+   * Verifies the verbatim `runs.prompt_text` returned by the authoritative Agent Host when a timeline `user_message`
    * was truncated to `<= 4KiB` inline preview (`payload.fullTextBlob` present), verifying SHA-256 integrity
    * against any locally cached `fullTextBlob` reference so users can distinguish long prompts differing only near the tail.
    */
-  inspectRunFullPrompt(
-    gateway: StatelessAgentGateway,
+  verifyRunPromptDetail(
+    detail: RunPromptDetailView,
     input: {
-      agentId: string;
-      conversationId: string;
-      runId: string;
+      readonly agentId: string;
+      readonly conversationId: string;
+      readonly runId: string;
+      /** 发起读取时的游标代次。 */
+      readonly requestedEventLogId: string | null;
     },
   ): RunPromptDetailView {
     this.assertAgentNotUpgradeLockedForEpoch(input.agentId);
-    const knownLogBefore = this.getCursor(input.agentId).eventLogId;
-    const detail = gateway.getRunPromptDetailViaGateway({
-      accountId: this.accountId,
-      agentId: input.agentId,
-      conversationId: input.conversationId,
-      runId: input.runId,
-    });
     const knownLogAfter = this.getCursor(input.agentId).eventLogId;
-    if (knownLogBefore !== knownLogAfter) {
+    if (input.requestedEventLogId !== knownLogAfter) {
       throw new ProtocolInvariantError(
         "STALE_EVENT_LOG_RELOAD_REQUIRED",
-        `Local cursor eventLogId changed from '${String(knownLogBefore)}' to '${String(knownLogAfter)}' while reading full prompt; retry against current timeline`,
+        `Local cursor eventLogId changed from '${String(input.requestedEventLogId)}' to '${String(knownLogAfter)}' while reading full prompt; retry against current timeline`,
         false,
       );
     }
@@ -2553,19 +1868,15 @@ export class GatewayClientRuntime {
    * and verifies digest integrity locally before handing the immutable scope token to UI.
    */
   bindRenderedRecoveryScope(
-    gateway: StatelessAgentGateway,
+    rawScope: ExpectedRecoveryScope,
     input: {
-      agentId: string;
-      conversationId: string;
+      readonly agentId: string;
+      /** 发起读取时的游标代次。 */
+      readonly requestedEventLogId: string | null;
     },
   ): ExpectedRecoveryScope {
     this.assertAgentNotUpgradeLockedForEpoch(input.agentId);
-    const knownLogBefore = this.getCursor(input.agentId).eventLogId;
-    const rawScope = gateway.getConversationRecoveryScopeViaGateway({
-      accountId: this.accountId,
-      agentId: input.agentId,
-      conversationId: input.conversationId,
-    });
+    const knownLogBefore = input.requestedEventLogId;
     const scope = validateCompleteExpectedRecoveryScope(rawScope);
     const cur = this.getCursor(input.agentId);
     if (
@@ -2574,76 +1885,12 @@ export class GatewayClientRuntime {
     ) {
       throw new ProtocolInvariantError(
         "STALE_EVENT_LOG_RELOAD_REQUIRED",
-        `Local cursor eventLogId ('${String(knownLogBefore)}' -> '${String(cur.eventLogId)}') differs from Host recovery scope '${scope.log}'; syncWithAgent required before confirming recovery`,
+        `Local cursor eventLogId ('${String(knownLogBefore)}' -> '${String(cur.eventLogId)}') differs from Host recovery scope '${scope.log}'; syncAgent required before confirming recovery`,
         false,
       );
     }
     return scope;
   }
 
-  resumeConversationQueueOnClient(
-    gateway: StatelessAgentGateway,
-    input: {
-      agentId: string;
-      conversationId: string;
-      commandId: string;
-      expectedRecovery: ExpectedRecoveryScope;
-      nowMs: number;
-    },
-  ): ConversationSummaryView {
-    this.assertAgentNotUpgradeLockedForEpoch(input.agentId);
-    const validatedScope = validateCompleteExpectedRecoveryScope(input.expectedRecovery);
-    return gateway.resumeConversationQueueViaGateway({
-      accountId: this.accountId,
-      agentId: input.agentId,
-      commandId: input.commandId,
-      conversationId: input.conversationId,
-      expectedRecovery: validatedScope,
-      nowMs: input.nowMs,
-    });
-  }
 }
 
-export function simulateResumeRaceReplacement(input: {
-  oldSocketPongDelayMs: number | null;
-  replacementHandshakeDelayMs: number;
-  replacementThresholdMs?: number;
-}): {
-  winner: "existing_socket" | "replacement_socket";
-  replacementDialed: boolean;
-  abortedReplacement: boolean;
-  forceClosedOldZombie: boolean;
-  settledAtMs: number;
-} {
-  const thresholdMs = input.replacementThresholdMs ?? PROTOCOL_LIMITS.RESUME_REPLACEMENT_AFTER_MS;
-  if (input.oldSocketPongDelayMs !== null && input.oldSocketPongDelayMs <= thresholdMs) {
-    return {
-      winner: "existing_socket",
-      replacementDialed: false,
-      abortedReplacement: false,
-      forceClosedOldZombie: false,
-      settledAtMs: input.oldSocketPongDelayMs,
-    };
-  }
-
-  const replacementReadyAtMs = thresholdMs + input.replacementHandshakeDelayMs;
-  const oldPongAtMs = input.oldSocketPongDelayMs ?? Number.POSITIVE_INFINITY;
-
-  if (oldPongAtMs <= replacementReadyAtMs) {
-    return {
-      winner: "existing_socket",
-      replacementDialed: true,
-      abortedReplacement: true,
-      forceClosedOldZombie: false,
-      settledAtMs: oldPongAtMs,
-    };
-  }
-
-  return {
-    winner: "replacement_socket",
-    replacementDialed: true,
-    abortedReplacement: false,
-    forceClosedOldZombie: true,
-    settledAtMs: replacementReadyAtMs,
-  };
-}

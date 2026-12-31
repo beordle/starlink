@@ -10,7 +10,7 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 
 import * as AcpClient from "effect-acp/client";
-import { makeInMemoryStdio } from "../effect-acp/src/_internal/stdio.ts";
+import { makeInMemoryStdio } from "effect-acp/testing";
 
 interface T3ReplayRecord {
   readonly type: "transcript_start" | "expect_outbound" | "emit_inbound" | "runtime_exit";

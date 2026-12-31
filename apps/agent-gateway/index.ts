@@ -21,29 +21,23 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
-import * as Semaphore from "effect/Semaphore";
 
 import {
-  COMMAND_POLICIES,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   assertRoutingIdentifierBounds,
-  isTerminalMailboxStatus,
   type AgentAuthorityLease,
   type CommandReceiptStatus,
   type IssueWsTicketRequest,
   type IssueWsTicketResponse,
-  type MailboxCommand,
-  type MailboxLedgerStatus,
+  type MailboxConsumeOutcome,
   type NorthboundDownlinkFrame,
   type NorthboundRpcRequest,
-  type RunStatus,
   type SouthboundControlGatewayToHostFrame,
   type SouthboundControlHostToGatewayFrame,
   type SouthboundDataFrame,
-  type TimelineItemView,
   type WireErrorPayload,
-} from "../../packages/gateway-contracts/index.ts";
+} from "@starlink/gateway-contracts";
 import {
   BidirectionalHeartbeatMonitor,
   ByomSecurityGate,
@@ -53,9 +47,9 @@ import {
   PodDrainStateMachine,
   PodMemoryBudget,
   TunnelBackoffController,
-} from "../../packages/tunnel-forward/index.ts";
-import type { AgentHostRuntime } from "../../packages/agent-host-runtime/kernel.ts";
+} from "@starlink/tunnel-forward";
 import { StatelessAgentGateway, type AgentConnectionHandle } from "./kernel.ts";
+import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
 
 interface RemoteAgentControlSession {
   readonly agentId: string;
@@ -182,18 +176,7 @@ export async function startLiveGatewayServer(opts?: {
     ttlMs: 3_600_000,
   });
 
-  // Per-agent `Effect` Semaphore(1) guarantees strict FIFO serialization of Mailbox drain & online command pre-registration
-  // without blocking read-only RPCs or Data-channel output streaming!
   const runtime = ManagedRuntime.make(Layer.empty);
-  const agentLocks = new Map<string, Semaphore.Semaphore>();
-  const getAgentLock = (agentId: string): Semaphore.Semaphore => {
-    let lock = agentLocks.get(agentId);
-    if (!lock) {
-      lock = Semaphore.makeUnsafe(1);
-      agentLocks.set(agentId, lock);
-    }
-    return lock;
-  };
 
   const controlSessions = new Map<string, RemoteAgentControlSession>();
   const dataSocketsByAgent = new Map<string, Set<WebSocket>>();
@@ -381,502 +364,32 @@ export async function startLiveGatewayServer(opts?: {
       return { hostEventLogId: res.hostEventLogId, result: res.result as T };
     });
 
-  // Async Two-Phase Mailbox Drain & Unconfirmed Receipt Reconciliation (`Effect` generator):
-  const drainRemoteAgentMailboxEffect = (agentId: string): Effect.Effect<void> =>
-    getAgentLock(agentId).withPermits(1)(
-      Effect.gen(function* () {
+  const dispatcher = makeMailboxDispatcher({
+    ledger: kernel,
+    leaseMs: onlineLeaseMs,
+    hosts: {
+      activeConnection: (agentId) => {
         const session = controlSessions.get(agentId);
-        if (!session || !session.handle.active) return;
-        if (kernel.getPendingMailboxCount(agentId) === 0) return;
-
-        const claimNowMs = Date.now();
-        const { claim, entries, reconcileReceiptOnlyEntries } = kernel.claimMailboxBatch(
-          session.handle,
-          claimNowMs,
-        );
-
-        // 1. Reconcile prior `dispatched_unconfirmed` / expired receipt-only entries first:
-        for (const rec of reconcileReceiptOnlyEntries) {
-          const recNowMs = Date.now();
-          const rpcExit = yield* Effect.exit(
-            callRemoteHostRpc<{ status: CommandReceiptStatus }>(
-              agentId,
-              session.accountId,
-              "host.reconcileOrCloseEligibility",
-              {
-                principalId: rec.accountId,
-                commandId: rec.clientCommandId,
-                submittedEventLogId: rec.submittedEventLogId,
-                dispatchedEventLogId: rec.dispatchedEventLogId,
-                commandCreatedAtMs: rec.createdAtMs,
-                payloadSha256: rec.payloadSha256,
-                nowMs: recNowMs,
-              },
-            ).pipe(Effect.timeoutOption(`${onlineLeaseMs} millis`)),
-          );
-          if (rpcExit._tag === "Failure" || rpcExit.value._tag === "None") {
-            kernel.settleMailboxByClaim({
-              agentId,
-              mailboxSeq: rec.mailboxSeq,
-              expectedClaim: {
-                claimId: claim.claimId,
-                connectionGeneration: session.handle.connectionGeneration,
-              },
-              transition: { kind: "mark_dispatched_unconfirmed", keepCommandJson: false },
-              nowMs: Date.now(),
-              strictClaimMatch: false,
-            });
-            kernel.broadcastMailboxUpdated(session.accountId, agentId);
-            return;
-          }
-          const fence = rpcExit.value.value.result;
-          kernel.settleClaimedMailboxEntry(session.handle, {
-            claimId: claim.claimId,
-            mailboxSeq: rec.mailboxSeq,
-            clientCommandId: rec.clientCommandId,
-            outcome:
-              fence.status === "committed"
-                ? { outcome: "committed" }
-                : fence.status === "indeterminate_closed"
-                  ? { outcome: "history_indeterminate" }
-                  : { outcome: "expired_in_flight" },
-            nowMs: Date.now(),
-          });
-        }
-
-        // 2. Dispatch each claimed command entry in strict `mailbox_seq` order:
-        for (const entry of entries) {
-          const preSend = kernel.beginClaimedMailboxEntryDispatch(session.handle, {
-            claimId: claim.claimId,
-            authorityEpoch: claim.authorityEpoch,
-            mailboxSeq: entry.mailboxSeq,
-          });
-          const dispatchNowMs = Date.now();
-          const ttlExpiredAtDispatch =
-            entry.ttlExpiredAtGateway || entry.commandExpiresAtMs < dispatchNowMs;
-          const remainingBudgetAtDispatch = ttlExpiredAtDispatch
-            ? 0
-            : Math.max(0, entry.commandExpiresAtMs - dispatchNowMs);
-
-          const rpcExit = yield* Effect.exit(
-            callRemoteHostRpc<ReturnType<AgentHostRuntime["consumeMailboxCommand"]>>(
-              agentId,
-              session.accountId,
-              "host.consumeMailboxCommand",
-              {
-                clientCommandId: entry.clientCommandId,
-                submittedEventLogId: entry.submittedEventLogId,
-                dispatchedEventLogId: preSend.dispatchedEventLogId,
-                expectedHostEventLogId: preSend.liveHostEventLogId,
-                commandCreatedAtMs: entry.createdAtMs,
-                ttlExpiredAtGateway: ttlExpiredAtDispatch,
-                claimNowMs: dispatchNowMs,
-                remainingBudgetMs: remainingBudgetAtDispatch,
-                monotonicElapsedSinceClaimMs: 0,
-                command: entry.command,
-              },
-            ).pipe(Effect.timeoutOption(`${onlineLeaseMs} millis`)),
-          );
-
-          if (rpcExit._tag === "Failure" || rpcExit.value._tag === "None") {
-            kernel.settleMailboxByClaim({
-              agentId,
-              mailboxSeq: entry.mailboxSeq,
-              expectedClaim: {
-                claimId: claim.claimId,
-                connectionGeneration: session.handle.connectionGeneration,
-              },
-              transition: {
-                kind: "mark_dispatched_unconfirmed",
-                keepCommandJson: COMMAND_POLICIES[entry.command.kind].offlineAllowed,
-              },
-              nowMs: Date.now(),
-              strictClaimMatch: false,
-            });
-            kernel.broadcastMailboxUpdated(session.accountId, agentId);
-            return;
-          }
-
-          kernel.settleClaimedMailboxEntry(session.handle, {
-            claimId: claim.claimId,
-            mailboxSeq: entry.mailboxSeq,
-            clientCommandId: entry.clientCommandId,
-            outcome: rpcExit.value.value.result,
-            nowMs: Date.now(),
-          });
-        }
-      }),
-    );
-
-  // Unified Northbound Command Submission (Online fast-path + Offline Durable Mailbox):
-  const submitNorthboundCommandEffect = (input: {
-    readonly accountId: string;
-    readonly agentId: string;
-    readonly clientCommandId: string;
-    readonly submittedEventLogId: string | null;
-    readonly clientElapsedMs?: number;
-    readonly command: MailboxCommand;
-  }): Effect.Effect<
-    | {
-        delivery: "committed";
-        status?: RunStatus;
-        rejectedInTimelineCode?: string;
-        resolvedItem?: TimelineItemView;
-      }
-    | {
-        delivery: "accepted_by_mailbox";
-        mailboxSeq: number;
-        expiresAtMs: number;
-        ledgerStatus?: MailboxLedgerStatus;
-      }
-    | {
-        delivery: "already_settled_tombstone";
-        outcome: MailboxLedgerStatus;
+        return session && session.handle.active && session.ws.readyState === session.ws.OPEN
+          ? session.handle
+          : null;
       },
-    ProtocolInvariantError
-  > =>
-    Effect.gen(function* () {
-      const session = controlSessions.get(input.agentId);
-      const isOnline =
-        session !== undefined &&
-        session.handle.active &&
-        session.ws.readyState === session.ws.OPEN;
-
-      if (!isOnline) {
-        return yield* Effect.try({
-          try: () =>
-            kernel.submitMailboxCommand({
-              accountId: input.accountId,
-              agentId: input.agentId,
-              clientCommandId: input.clientCommandId,
-              submittedEventLogId: input.submittedEventLogId,
-              clientElapsedMs: input.clientElapsedMs,
-              gatewayReceivedAtMs: Date.now(),
-              command: input.command,
-            }),
-          catch: (err) =>
-            err instanceof ProtocolInvariantError
-              ? err
-              : new ProtocolInvariantError("INTERNAL_ERROR", String(err), true),
-        });
-      }
-
-      // Agent IS online: drain any queued backlog first under per-agent Semaphore(1), then dispatch online!
-      yield* drainRemoteAgentMailboxEffect(input.agentId);
-
-      return yield* getAgentLock(input.agentId).withPermits(1)(
-        Effect.gen(function* () {
-          const liveSession = controlSessions.get(input.agentId);
-          if (
-            !liveSession ||
-            !liveSession.handle.active ||
-            liveSession.ws.readyState !== liveSession.ws.OPEN
-          ) {
-            // Agent disconnected while draining backlog -> fall back to offline mailbox rules!
-            return yield* Effect.try({
-              try: () =>
-                kernel.submitMailboxCommand({
-                  accountId: input.accountId,
-                  agentId: input.agentId,
-                  clientCommandId: input.clientCommandId,
-                  submittedEventLogId: input.submittedEventLogId,
-                  clientElapsedMs: input.clientElapsedMs,
-                  gatewayReceivedAtMs: Date.now(),
-                  command: input.command,
-                }),
-              catch: (err) =>
-                err instanceof ProtocolInvariantError
-                  ? err
-                  : new ProtocolInvariantError("INTERNAL_ERROR", String(err), true),
-            });
-          }
-
-          const rxNowMs = Date.now();
-          const pre = yield* Effect.try({
-            try: () =>
-              kernel.preregisterRemoteOnlineCommand(liveSession.handle, {
-                accountId: input.accountId,
-                agentId: input.agentId,
-                clientCommandId: input.clientCommandId,
-                submittedEventLogId: input.submittedEventLogId,
-                clientElapsedMs: input.clientElapsedMs,
-                onlineLeaseMs,
-                command: input.command,
-                nowMs: rxNowMs,
-              }),
-            catch: (err) =>
-              err instanceof ProtocolInvariantError
-                ? err
-                : new ProtocolInvariantError("INTERNAL_ERROR", String(err), false),
-          });
-
-          if (pre.mode === "already_settled") {
-            return { delivery: "already_settled_tombstone" as const, outcome: pre.outcome };
-          }
-          if (pre.mode === "already_in_flight") {
-            return {
-              delivery: "accepted_by_mailbox" as const,
-              mailboxSeq: pre.mailboxSeq,
-              expiresAtMs: pre.expiresAtMs,
-              ledgerStatus: pre.ledgerStatus,
-            };
-          }
-
-          const expectedClaim = {
-            claimId: pre.claimId,
-            connectionGeneration: pre.connectionGeneration,
-            authorityEpoch: pre.authorityEpoch,
-          };
-          const dispatchNowMs = Date.now();
-          const ttlExpiredAtDispatch =
-            pre.hasFiniteTtl && pre.commandExpiresAtMs < dispatchNowMs;
-          const remainingBudgetAtDispatch = pre.hasFiniteTtl
-            ? ttlExpiredAtDispatch
-              ? 0
-              : Math.max(0, pre.commandExpiresAtMs - dispatchNowMs)
-            : undefined;
-
-          const policy = COMMAND_POLICIES[input.command.kind];
-          const fenceAndSettleClosedOnlineClaim = (
-            fallbackNowMs: number,
-          ): Effect.Effect<
-            {
-              readonly applied: boolean;
-              readonly currentStatus: MailboxLedgerStatus | "(deleted)";
-              readonly transportFailed: boolean;
-            },
-            never
-          > =>
-            Effect.gen(function* () {
-              const curRow = kernel.controlDb
-                .prepare(
-                  "SELECT status FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?",
-                )
-                .get(input.agentId, pre.mailboxSeq) as { status: MailboxLedgerStatus } | undefined;
-              if (curRow && isTerminalMailboxStatus(curRow.status)) {
-                return {
-                  applied: false,
-                  currentStatus: curRow.status,
-                  transportFailed: false,
-                };
-              }
-              const fenceTimeoutMs = Math.max(500, Math.min(2_000, onlineLeaseMs * 4));
-              const fenceExit = yield* Effect.exit(
-                callRemoteHostRpc<{ status: CommandReceiptStatus }>(
-                  input.agentId,
-                  input.accountId,
-                  "host.reconcileOrCloseEligibility",
-                  {
-                    principalId: input.accountId,
-                    commandId: input.clientCommandId,
-                    submittedEventLogId: input.submittedEventLogId,
-                    dispatchedEventLogId: pre.dispatchedEventLogId,
-                    commandCreatedAtMs: pre.commandCreatedAtMs,
-                    payloadSha256: pre.payloadSha256,
-                    nowMs: Date.now(),
-                  },
-                ).pipe(Effect.timeoutOption(`${fenceTimeoutMs} millis`)),
-              );
-              if (fenceExit._tag === "Failure" || fenceExit.value._tag === "None") {
-                const unsettled = kernel.settleMailboxByClaim({
-                  agentId: input.agentId,
-                  mailboxSeq: pre.mailboxSeq,
-                  expectedClaim,
-                  transition: {
-                    kind: "mark_dispatched_unconfirmed",
-                    keepCommandJson: policy.offlineAllowed,
-                  },
-                  nowMs: fallbackNowMs,
-                  strictClaimMatch: false,
-                });
-                return { ...unsettled, transportFailed: true };
-              }
-              const fence = fenceExit.value.value.result;
-              const closedOutcome =
-                fence.status === "committed"
-                  ? ({ outcome: "committed" } as const)
-                  : fence.status === "indeterminate_closed"
-                    ? ({ outcome: "history_indeterminate" } as const)
-                    : ({ outcome: "expired_in_flight" } as const);
-              const settledClosed = kernel.settleMailboxByClaim({
-                agentId: input.agentId,
-                mailboxSeq: pre.mailboxSeq,
-                expectedClaim,
-                transition: { kind: "outcome", outcome: closedOutcome },
-                nowMs: Date.now(),
-                strictClaimMatch: false,
-              });
-              return { ...settledClosed, transportFailed: false };
-            });
-
-          // B9 Fix: Enforce `onlineLeaseMs` bound on online `host.consumeMailboxCommand` RPC and fence
-          // Host commit eligibility (`reconcileOrCloseEligibility`) BEFORE settling `expired`, AND never
-          // delete `COMMAND_COMMIT_ELIGIBILITY_CLOSED` rows via `abort_pre_registered_online_rejection`!
-          const rpcTimedExit = yield* Effect.exit(
-            callRemoteHostRpc<ReturnType<AgentHostRuntime["consumeMailboxCommand"]>>(
-              input.agentId,
-              input.accountId,
-              "host.consumeMailboxCommand",
-              {
-                clientCommandId: input.clientCommandId,
-                submittedEventLogId: input.submittedEventLogId,
-                dispatchedEventLogId: pre.dispatchedEventLogId,
-                expectedHostEventLogId: pre.dispatchedEventLogId,
-                commandCreatedAtMs: pre.commandCreatedAtMs,
-                ttlExpiredAtGateway: ttlExpiredAtDispatch,
-                claimNowMs: dispatchNowMs,
-                remainingBudgetMs: remainingBudgetAtDispatch,
-                monotonicElapsedSinceClaimMs: 0,
-                command: input.command,
-              },
-            ).pipe(Effect.timeoutOption(`${onlineLeaseMs} millis`)),
-          );
-
-          if (rpcTimedExit._tag === "Failure") {
-            const squashed = Cause.squash(rpcTimedExit.cause);
-            const protoErr =
-              squashed instanceof ProtocolInvariantError
-                ? squashed
-                : new ProtocolInvariantError(
-                    "AGENT_TRANSPORT_INTERRUPTED",
-                    squashed instanceof Error ? squashed.message : String(squashed),
-                    true,
-                  );
-
-            if (protoErr.code === "COMMAND_COMMIT_ELIGIBILITY_CLOSED") {
-              const fenced = yield* fenceAndSettleClosedOnlineClaim(Date.now());
-              if (
-                fenced.currentStatus !== "(deleted)" &&
-                isTerminalMailboxStatus(fenced.currentStatus)
-              ) {
-                if (fenced.currentStatus === "committed") {
-                  return {
-                    delivery: "already_settled_tombstone" as const,
-                    outcome: fenced.currentStatus,
-                  };
-                }
-              }
-              return yield* Effect.fail(protoErr);
-            }
-
-            if (
-              protoErr.code === "AGENT_OFFLINE" ||
-              protoErr.code === "AGENT_TRANSPORT_INTERRUPTED" ||
-              protoErr.code === "CREDENTIAL_REVOKED"
-            ) {
-              kernel.settleMailboxByClaim({
-                agentId: input.agentId,
-                mailboxSeq: pre.mailboxSeq,
-                expectedClaim,
-                transition: {
-                  kind: "mark_dispatched_unconfirmed",
-                  keepCommandJson: policy.offlineAllowed,
-                },
-                nowMs: Date.now(),
-                strictClaimMatch: false,
-              });
-            } else {
-              kernel.settleMailboxByClaim({
-                agentId: input.agentId,
-                mailboxSeq: pre.mailboxSeq,
-                expectedClaim,
-                transition: { kind: "abort_pre_registered_online_rejection" },
-                nowMs: Date.now(),
-                strictClaimMatch: false,
-              });
-            }
-            return yield* Effect.fail(protoErr);
-          }
-
-          if (rpcTimedExit.value._tag === "None") {
-            const fenced = yield* fenceAndSettleClosedOnlineClaim(Date.now());
-            if (fenced.currentStatus === "committed") {
-              return {
-                delivery: "already_settled_tombstone" as const,
-                outcome: "committed" as const,
-              };
-            }
-            if (fenced.transportFailed) {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "AGENT_TRANSPORT_INTERRUPTED",
-                  "Online command lease timed out and Host eligibility fence was unreachable",
-                  true,
-                ),
-              );
-            }
-            if (fenced.currentStatus === "indeterminate") {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "APPROVAL_OUTCOME_INDETERMINATE",
-                  "Online command lease expired across indeterminate history gap",
-                  false,
-                ),
-              );
-            }
-            return yield* Effect.fail(
-              new ProtocolInvariantError(
-                "MAILBOX_CLAIM_LEASE_EXPIRED",
-                `Online command exceeded ${onlineLeaseMs}ms claim lease and eligibility was closed on Host`,
-                false,
-              ),
-            );
-          }
-
-          const res = rpcTimedExit.value.value.result;
-          if (res.outcome === "rejected_orphan") {
-            const settled = kernel.settleMailboxByClaim({
-              agentId: input.agentId,
-              mailboxSeq: pre.mailboxSeq,
-              expectedClaim,
-              transition: policy.offlineAllowed
-                ? { kind: "outcome", outcome: res }
-                : { kind: "abort_pre_registered_online_rejection" },
-              nowMs: Date.now(),
-              strictClaimMatch: false,
-            });
-            if (policy.offlineAllowed && settled.applied) {
-              kernel.broadcastMailboxUpdated(input.accountId, input.agentId);
-            }
-            if (!settled.applied && isTerminalMailboxStatus(settled.currentStatus)) {
-              return {
-                delivery: "already_settled_tombstone" as const,
-                outcome: settled.currentStatus,
-              };
-            }
-            return yield* Effect.fail(
-              new ProtocolInvariantError(res.rejectCode, res.rejectMessage, false),
-            );
-          }
-
-          const settled = kernel.settleMailboxByClaim({
-            agentId: input.agentId,
-            mailboxSeq: pre.mailboxSeq,
-            expectedClaim,
-            transition: { kind: "outcome", outcome: res },
-            nowMs: Date.now(),
-            strictClaimMatch: false,
-          });
-          if (settled.currentStatus !== "committed") {
-            return {
-              delivery: "already_settled_tombstone" as const,
-              outcome: settled.currentStatus,
-            };
-          }
-
-          return {
-            delivery: "committed" as const,
-            status: res.outcome === "committed" ? res.status : undefined,
-            ...(res.outcome === "committed" && res.resolvedItem !== undefined
-              ? { resolvedItem: res.resolvedItem }
-              : {}),
-            ...(res.outcome === "recorded_in_timeline"
-              ? { rejectedInTimelineCode: res.rejectCode }
-              : {}),
-          };
-        }),
-      );
-    });
+      consume: (connection, request) =>
+        callRemoteHostRpc<MailboxConsumeOutcome>(
+          connection.agentId,
+          connection.accountId,
+          "host.consumeMailboxCommand",
+          { ...request },
+        ).pipe(Effect.map(({ result }) => result)),
+      reconcile: (connection, request) =>
+        callRemoteHostRpc<{ readonly status: CommandReceiptStatus }>(
+          connection.agentId,
+          connection.accountId,
+          "host.reconcileOrCloseEligibility",
+          { ...request },
+        ).pipe(Effect.map(({ result }) => result.status)),
+    },
+  });
 
   // HTTP Server + WebSocket Upgrade Router (`B24` `maxPayload` DoS bounds enforced at WS framing layer):
   const wssNorthbound = new WebSocketServer({
@@ -1487,7 +1000,7 @@ export async function startLiveGatewayServer(opts?: {
               }
 
               case "command.submit": {
-                return yield* submitNorthboundCommandEffect({
+                return yield* dispatcher.submit({
                   accountId: sessionAccountId,
                   agentId: msg.params.agentId,
                   clientCommandId: msg.params.clientCommandId,
@@ -1611,13 +1124,12 @@ export async function startLiveGatewayServer(opts?: {
 
             let handle: AgentConnectionHandle;
             try {
-              handle = kernel.registerRemoteWebSocketAgent({
+              handle = kernel.connectAgent({
                 agentId: frame.agentId,
                 accountId: frame.accountId,
                 eventLogId: frame.eventLogId,
                 headPts: frame.headPts,
                 hasPendingApprovals: frame.hasPendingApprovals,
-                nowMs: Date.now(),
               });
             } catch (err) {
               const code = err instanceof ProtocolInvariantError ? err.code : "SOUTH_AUTH_FAILED";
@@ -1720,7 +1232,7 @@ export async function startLiveGatewayServer(opts?: {
 
             // Immediately drain any offline queued Durable Mailbox commands (`.catch` prevents unhandled rejection on shutdown)!
             void runtime
-              .runPromise(Effect.exit(drainRemoteAgentMailboxEffect(frame.agentId)))
+              .runPromise(Effect.exit(dispatcher.drain(frame.agentId)))
               .catch(() => {});
             return;
           }
@@ -1748,7 +1260,7 @@ export async function startLiveGatewayServer(opts?: {
               ws.close(1008, "AUTH_FORBIDDEN");
               return;
             }
-            kernel.onRemoteCommittedBatch({
+            kernel.onCommittedBatch({
               agentId: boundSouthSession.agentId,
               accountId: boundSouthSession.accountId,
               connectionGeneration: boundSouthSession.handle.connectionGeneration,
@@ -1779,7 +1291,7 @@ export async function startLiveGatewayServer(opts?: {
               ws.close(1008, "AUTH_FORBIDDEN");
               return;
             }
-            kernel.onRemotePushSignals(frame.signals);
+            kernel.onPushSignals(frame.signals);
             sendJson(ws, {
               type: "SOUTH_PUB_ACK",
               ackedPushIds: frame.signals.map((s) => s.pushId),
@@ -1850,7 +1362,7 @@ export async function startLiveGatewayServer(opts?: {
           if (controlSessions.get(closedSession.agentId) === closedSession) {
             controlSessions.delete(closedSession.agentId);
           }
-          kernel.unregisterRemoteWebSocketAgent(
+          kernel.disconnectAgent(
             closedSession.agentId,
             closedSession.handle.connectionGeneration,
           );

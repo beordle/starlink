@@ -3,7 +3,7 @@ import {
   type InteractionOption,
   jsonEscapedStringBytes,
   normalizeAcpPermissionKind,
-} from "../gateway-contracts/contracts.ts";
+} from "@starlink/gateway-contracts/contracts";
 
 export type AcpSessionLifecycleState = "idle" | "running" | "requires_action" | "unknown";
 

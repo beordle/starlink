@@ -29,7 +29,7 @@ import {
   type SouthboundDialTicketClaims,
   type SouthboundPoolKind,
   type WorkerFourTupleRoute,
-} from "../gateway-contracts/index.ts";
+} from "@starlink/gateway-contracts";
 
 // ============================================================================
 // 0. Deterministic Per-Worker Seeded PRNG (Avoids Cloned-VM Seed Collisions)

@@ -33,7 +33,7 @@ import * as AcpError from "effect-acp/errors";
 import {
   normalizeAcpPermissionKind,
   type InteractionOption,
-} from "../gateway-contracts/index.ts";
+} from "@starlink/gateway-contracts";
 import type {
   AbortStartingTurnResult,
   NativeProviderTurnInspection,

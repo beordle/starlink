@@ -8,10 +8,10 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 
-import { startLiveGatewayServer } from "../apps/agent-gateway/index.ts";
-import { startAgentHostDaemon } from "../packages/agent-host-runtime/index.ts";
-import { createAmgMobileWebSdk } from "../packages/gateway-client-runtime/index.ts";
-import { waitForCondition } from "../packages/gateway-testkit/index.ts";
+import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { startAgentHostDaemon } from "@starlink/agent-host-runtime";
+import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
+import { waitForCondition } from "@starlink/gateway-testkit";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -243,7 +243,7 @@ await runProbe(
     const gw = await startLiveGatewayServer();
     try {
       // Legitimate owner registers ag-victim under acc-owner:
-      gw.kernel.submitMailboxCommand({
+      gw.kernel.enqueueMailboxCommand({
         accountId: "acc-owner",
         agentId: "ag-victim",
         clientCommandId: "c1",

@@ -1,10 +1,10 @@
 /**
- * Stage-0 Full End-to-End Automated Verification Suite (`S0-1` .. `S0-4`) powered directly by
+ * Stage-0 Full End-to-End Automated Verification Suite (`S0-2` .. `S0-4`) powered directly by
  * `t3code`'s `packages/effect-acp` (`AcpClient`, `AcpAgent.layerStdio`, `acp-mock-peer.ts`, and
  * `makeInMemoryStdio` NDJSON transcript replay) — ZERO hand-rolled Fake OpenAI HTTP server!
  *
  * Covers:
- * - S0-1: `@starlink/gateway-contracts` zero-Effect / zero-WS boundary check.
+ * - S0-1（包边界）已移至 `architecture.test.ts`。
  * - S0-2: 3-Process E2E against `t3code`'s VERBATIM unmodified `packages/effect-acp/test/fixtures/acp-mock-peer.ts`
  *         (`Phone SDK -> WebSocket -> Gateway -> Dual Southbound WSS -> Host (effect-acp AcpClient) -> t3code acp-mock-peer.ts`).
  * - S0-3: 3-Process Full Steel Thread + `kill -9` (`SIGKILL`) Crash Recovery & `session/resume` (`SessionLoadGate`)
@@ -28,19 +28,19 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
-import { ProtocolInvariantError, type IssueWsTicketResponse } from "../packages/gateway-contracts/index.ts";
+import { ProtocolInvariantError, type IssueWsTicketResponse } from "@starlink/gateway-contracts";
 import {
   AmgClientService,
   NorthboundTransportDriver,
   createAmgMobileWebSdk,
-} from "../packages/gateway-client-runtime/index.ts";
+} from "@starlink/gateway-client-runtime";
 import {
   isPidAlive,
   spawnAgentHostOsProcess,
   spawnGatewayOsProcess,
   waitForCondition,
-} from "../packages/gateway-testkit/index.ts";
-import { replayT3AcpTranscriptInMemory } from "../packages/gateway-testkit/t3TranscriptReplay.ts";
+} from "@starlink/gateway-testkit";
+import { replayT3AcpTranscriptInMemory } from "@starlink/gateway-testkit/t3TranscriptReplay";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -58,24 +58,6 @@ const T3_ELICITATION_TRANSCRIPT = path.resolve(
   ROOT_DIR,
   "fixtures/t3code/acp_elicitation.ndjson",
 );
-
-test("S0-1: Architectural boundary gate — @starlink/gateway-contracts has zero Effect or WebSocket runtime imports", () => {
-  const contractsDir = path.resolve(ROOT_DIR, "packages/gateway-contracts");
-  for (const name of fs.readdirSync(contractsDir)) {
-    if (!name.endsWith(".ts")) continue;
-    const src = fs.readFileSync(path.join(contractsDir, name), "utf8");
-    assert.equal(
-      /from\s+["']effect/.test(src),
-      false,
-      `packages/gateway-contracts/${name} must not import 'effect'`,
-    );
-    assert.equal(
-      /from\s+["']ws["']/.test(src),
-      false,
-      `packages/gateway-contracts/${name} must not import 'ws'`,
-    );
-  }
-});
 
 test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts` (ACP v2 AcpAgent.layerStdio)", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "amg-t3-mock-peer-"));

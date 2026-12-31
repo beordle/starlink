@@ -32,14 +32,14 @@ import {
   type GetDifferenceResponse,
   type IssueWsTicketResponse,
   type MailboxCommand,
+  type MailboxCommandOutcomeView,
   type MailboxLedgerStatus,
   type NorthboundDownlinkFrame,
   type NorthboundRpcRequest,
   type RenderedApprovalTarget,
   type RunPromptDetailView,
   type TimelineItemView,
-} from "../gateway-contracts/index.ts";
-import type { StatelessAgentGateway } from "../../apps/agent-gateway/kernel.ts";
+} from "@starlink/gateway-contracts";
 import { makeConnectionSupervisor, type ConnectionState } from "./connectionSupervisor.ts";
 import { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
 
@@ -505,6 +505,19 @@ export class AmgClientService extends Context.Service<
                 : new ProtocolInvariantError("UPGRADE_LOCK_CHECK_FAILED", String(err), false),
           });
 
+        /** 把应答写入本地副本；非协议错误归入 `fallbackCode`。 */
+        const applyLocally = <A>(
+          fallbackCode: string,
+          run: () => A,
+        ): Effect.Effect<A, ProtocolInvariantError> =>
+          Effect.try({
+            try: run,
+            catch: (err) =>
+              err instanceof ProtocolInvariantError
+                ? err
+                : new ProtocolInvariantError(fallbackCode, String(err), false),
+          });
+
         const handlePushFrame = (
           frame: Exclude<NorthboundDownlinkFrame, { type: "RPC_RES" }>,
         ): void => {
@@ -669,50 +682,27 @@ export class AmgClientService extends Context.Service<
           limitPerAgent = 50,
         ) =>
           Effect.gen(function* () {
-            const holes = kernel.db
-              .prepare(
-                `SELECT h.agent_id, h.upper_pin_order, h.upper_activity_at_ms, h.upper_conversation_id,
-                        COALESCE(c.agent_online, 0) AS agent_online
-                 FROM local_chat_list_holes h
-                 LEFT JOIN local_agent_cursors c ON c.agent_id = h.agent_id
-                 WHERE h.folder = ?`,
-              )
-              .all(folder) as Array<{
-              agent_id: string;
-              upper_pin_order: number;
-              upper_activity_at_ms: number;
-              upper_conversation_id: string;
-              agent_online: number;
-            }>;
+            const pages: Parameters<GatewayClientRuntime["applyOlderChatListPage"]>[0][] = [];
+            const skippedOfflineAgentHoles: string[] = [];
 
-            const preFetchedPages = new Map<
-              string,
-              {
-                readonly hostEventLogId: string;
-                readonly page: {
-                  readonly conversations: readonly ConversationSummaryView[];
-                  readonly nextHole: ChatListSortTuple | null;
-                };
-              }
-            >();
-            let maxServerNowMs = Date.now();
-
-            for (const h of holes) {
-              if (Number(h.agent_online) === 0) {
+            // 先取齐所有页再写库：某页网络失败时，本地列表保持原样。
+            for (const { upper, agentOnline } of kernel.listChatListHoles(folder)) {
+              const { agentId } = upper;
+              if (!agentOnline) {
+                skippedOfflineAgentHoles.push(agentId);
                 continue;
               }
-              yield* assertNotUpgradeLockedEffect(h.agent_id);
-              const logBefore = kernel.getCursor(h.agent_id).eventLogId;
-              if (logBefore === null) {
+              yield* assertNotUpgradeLockedEffect(agentId);
+              const requestedEventLogId = kernel.getCursor(agentId).eventLogId;
+              if (requestedEventLogId === null) {
                 return yield* Effect.fail(
                   new ProtocolInvariantError(
                     "STALE_EVENT_LOG_RELOAD_REQUIRED",
-                    `Cannot page older conversations for '${h.agent_id}' without an initialized local cursor`,
+                    `Cannot page older conversations for '${agentId}' without an initialized local cursor`,
                     false,
                   ),
                 );
               }
-
               const pageExit = yield* Effect.exit(
                 callReadRpc<{
                   readonly hostEventLogId: string;
@@ -722,24 +712,14 @@ export class AmgClientService extends Context.Service<
                   };
                 }>({
                   method: "chatList.loadOlder",
-                  params: {
-                    agentId: h.agent_id,
-                    folder,
-                    cursor: {
-                      pinOrder: Number(h.upper_pin_order),
-                      lastActivityAtMs: Number(h.upper_activity_at_ms),
-                      agentId: h.agent_id,
-                      conversationId: h.upper_conversation_id,
-                    },
-                    limit: limitPerAgent,
-                  },
+                  params: { agentId, folder, cursor: upper, limit: limitPerAgent },
                 }),
               );
-
               if (pageExit._tag === "Failure") {
                 const err = Cause.squash(pageExit.cause);
                 if (err instanceof ProtocolInvariantError && err.code === "AGENT_OFFLINE") {
-                  kernel.setAgentOnlineState(h.agent_id, false);
+                  kernel.setAgentOnlineState(agentId, false);
+                  skippedOfflineAgentHoles.push(agentId);
                   continue;
                 }
                 return yield* Effect.fail(
@@ -748,43 +728,22 @@ export class AmgClientService extends Context.Service<
                     : new ProtocolInvariantError("CHAT_LIST_PAGINATION_FAILED", String(err), true),
                 );
               }
-
-              const logAfter = kernel.getCursor(h.agent_id).eventLogId;
-              if (logAfter !== logBefore) {
-                return yield* Effect.fail(
-                  new ProtocolInvariantError(
-                    "STALE_EVENT_LOG_RELOAD_REQUIRED",
-                    `Local sync cursor rotated for '${h.agent_id}' while paging chat list`,
-                    false,
-                  ),
-                );
-              }
-              if (pageExit.value.serverNowMs > maxServerNowMs) {
-                maxServerNowMs = pageExit.value.serverNowMs;
-              }
-              preFetchedPages.set(h.agent_id, pageExit.value.result);
+              pages.push({
+                folder,
+                requestedUpper: upper,
+                requestedEventLogId,
+                ...pageExit.value.result,
+              });
             }
 
-            const oneShotGw = {
-              routeToActiveAgent: (_acc: string, agId: string) => {
-                const found = preFetchedPages.get(agId);
-                if (!found) {
-                  throw new ProtocolInvariantError("AGENT_OFFLINE", `Agent ${agId} is offline`, true);
-                }
-                return found;
-              },
-              peekAuthoritativeNowMs: () => maxServerNowMs,
-            } as unknown as StatelessAgentGateway;
-
-            const out = yield* Effect.try({
-              try: () => kernel.paginateOlderUnifiedChatList(oneShotGw, folder, limitPerAgent),
-              catch: (err) =>
-                err instanceof ProtocolInvariantError
-                  ? err
-                  : new ProtocolInvariantError("CHAT_LIST_PAGINATION_FAILED", String(err), false),
-            });
+            const loadedNewConversations = yield* applyLocally("CHAT_LIST_PAGINATION_FAILED", () =>
+              pages.reduce(
+                (sum, page) => sum + kernel.applyOlderChatListPage(page).loadedNewConversations,
+                0,
+              ),
+            );
             emitSnapshot();
-            return out;
+            return { loadedNewConversations, skippedOfflineAgentHoles };
           });
 
         const loadTimelineRange = (
@@ -805,7 +764,7 @@ export class AmgClientService extends Context.Service<
                 ),
               );
             }
-            const { result, serverNowMs } = yield* callReadRpc<{
+            const { result } = yield* callReadRpc<{
               readonly hostEventLogId: string;
               readonly res: {
                 readonly timelineRevision: number;
@@ -815,28 +774,16 @@ export class AmgClientService extends Context.Service<
               method: "timeline.getRange",
               params: { agentId, conversationId, fromSeq, toSeq },
             });
-            const logAfter = kernel.getCursor(agentId).eventLogId;
-            if (logAfter !== logBefore || result.hostEventLogId !== logBefore) {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "STALE_EVENT_LOG_RELOAD_REQUIRED",
-                  `Read epoch rotated between request ('${logBefore}'), current cursor ('${String(logAfter)}'), and reply ('${result.hostEventLogId}')`,
-                  false,
-                ),
-              );
-            }
-            const oneShotGw = {
-              routeToActiveAgent: () => result,
-              peekAuthoritativeNowMs: () => serverNowMs,
-            } as unknown as StatelessAgentGateway;
-            yield* Effect.try({
-              try: () =>
-                kernel.revalidateTimelineRange(oneShotGw, agentId, conversationId, fromSeq, toSeq),
-              catch: (err) =>
-                err instanceof ProtocolInvariantError
-                  ? err
-                  : new ProtocolInvariantError("TIMELINE_RANGE_ERROR", String(err), false),
-            });
+            yield* applyLocally("TIMELINE_RANGE_ERROR", () =>
+              kernel.applyTimelineRange({
+                agentId,
+                conversationId,
+                fromSeq,
+                toSeq,
+                requestedEventLogId: logBefore,
+                ...result,
+              }),
+            );
             emitSnapshot();
             return kernel.getCachedItems(agentId, conversationId).map((x) => x.item);
           });
@@ -974,7 +921,7 @@ export class AmgClientService extends Context.Service<
 
               // B11 Fix: Query Gateway's authoritative `mailbox.getOutcome` BEFORE ever re-sending a frozen `priorIntent`!
               const { result: ledger } = yield* callReadRpc<
-                ReturnType<StatelessAgentGateway["getMailboxCommandOutcome"]>
+                MailboxCommandOutcomeView
               >({
                 method: "mailbox.getOutcome",
                 params: {
@@ -1214,7 +1161,7 @@ export class AmgClientService extends Context.Service<
                 protoErr.code === "SOCKET_SCOPE_CLOSED";
               if (!isLocalSocketDrop) {
                 const outcomeCheck = yield* Effect.exit(
-                  callReadRpc<ReturnType<StatelessAgentGateway["getMailboxCommandOutcome"]>>({
+                  callReadRpc<MailboxCommandOutcomeView>({
                     method: "mailbox.getOutcome",
                     params: {
                       agentId: input.agentId,
@@ -1300,38 +1247,16 @@ export class AmgClientService extends Context.Service<
           Effect.gen(function* () {
             yield* assertNotUpgradeLockedEffect(agentId);
             const logBefore = kernel.getCursor(agentId).eventLogId;
-            const { result, serverNowMs } = yield* callReadRpc<ExpectedRecoveryScope>({
+            const { result } = yield* callReadRpc<ExpectedRecoveryScope>({
               method: "recovery.getScope",
               params: { agentId, conversationId },
             });
-            const logAfter = kernel.getCursor(agentId).eventLogId;
-            if (
-              logBefore !== logAfter ||
-              (logAfter !== null && result.log !== logAfter)
-            ) {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "STALE_EVENT_LOG_RELOAD_REQUIRED",
-                  `Local cursor rotated ('${String(logBefore)}' -> '${String(logAfter)}') while fetching recovery scope '${result.log}'`,
-                  false,
-                ),
-              );
-            }
-            const oneShotGw = {
-              peekAuthoritativeNowMs: () => serverNowMs,
-              getConversationRecoveryScopeViaGateway: () => result,
-            } as unknown as StatelessAgentGateway;
-            return yield* Effect.try({
-              try: () =>
-                kernel.bindRenderedRecoveryScope(oneShotGw, {
-                  agentId,
-                  conversationId,
-                }),
-              catch: (err) =>
-                err instanceof ProtocolInvariantError
-                  ? err
-                  : new ProtocolInvariantError("RECOVERY_SCOPE_ERROR", String(err), false),
-            });
+            return yield* applyLocally("RECOVERY_SCOPE_ERROR", () =>
+              kernel.bindRenderedRecoveryScope(result, {
+                agentId,
+                requestedEventLogId: logBefore,
+              }),
+            );
           });
 
         const resumeHeldQueue = (input: {
@@ -1362,18 +1287,8 @@ export class AmgClientService extends Context.Service<
                 nowMs,
               },
             });
-            const oneShotGw = {
-              resumeConversationQueueViaGateway: () => result,
-            } as unknown as StatelessAgentGateway;
-            const summary = kernel.resumeConversationQueueOnClient(oneShotGw, {
-              agentId: input.agentId,
-              conversationId: input.conversationId,
-              commandId: input.commandId,
-              expectedRecovery: validatedScope,
-              nowMs,
-            });
             emitSnapshot();
-            return summary;
+            return result;
           });
 
         const inspectFullPrompt = (agentId: string, conversationId: string, runId: string) =>
@@ -1386,34 +1301,14 @@ export class AmgClientService extends Context.Service<
               method: "run.getPromptDetail",
               params: { agentId, conversationId, runId },
             });
-            const logAfter = kernel.getCursor(agentId).eventLogId;
-            if (
-              logBefore !== logAfter ||
-              (logBefore !== null && result.eventLogId !== logBefore)
-            ) {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "STALE_EVENT_LOG_RELOAD_REQUIRED",
-                  `Local cursor eventLogId changed ('${String(logBefore)}' -> '${String(logAfter)}', reply '${result.eventLogId}') while reading full prompt`,
-                  false,
-                ),
-              );
-            }
-            const oneShotGw = {
-              getRunPromptDetailViaGateway: () => result,
-            } as unknown as StatelessAgentGateway;
-            return yield* Effect.try({
-              try: () =>
-                kernel.inspectRunFullPrompt(oneShotGw, {
-                  agentId,
-                  conversationId,
-                  runId,
-                }),
-              catch: (err) =>
-                err instanceof ProtocolInvariantError
-                  ? err
-                  : new ProtocolInvariantError("PROMPT_DETAIL_ERROR", String(err), false),
-            });
+            return yield* applyLocally("PROMPT_DETAIL_ERROR", () =>
+              kernel.verifyRunPromptDetail(result, {
+                agentId,
+                conversationId,
+                runId,
+                requestedEventLogId: logBefore,
+              }),
+            );
           });
 
         return AmgClientService.of({
