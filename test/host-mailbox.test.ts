@@ -116,9 +116,9 @@ test("T169：灾备恢复后，从未同步过的客户端也能停掉自己刚�
 test("T175：无人接力的预约到期后，运行中的宿主机自行放弃，并启动后面排队的任务", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-handoff-"));
   const dbPath = path.join(dir, "host.sqlite");
-  const started: string[] = [];
+  const started: { readonly runId: string; readonly atMs: number }[] = [];
   const provider = {
-    startTurn: ({ runId }: { runId: string }) => void started.push(runId),
+    startTurn: ({ runId }: { runId: string }) => void started.push({ runId, atMs: Date.now() }),
     interruptTurn: () => {},
     applyDecision: () => {},
     abortStartingTurn: () => ({ outcome: "terminated" as const }),
@@ -132,8 +132,9 @@ test("T175：无人接力的预约到期后，运行中的宿主机自行放弃�
     provider,
     defaultProviderInstanceId: "inst_acp_local",
   });
-  // 再过 300 毫秒就满 30 分钟。
-  const nowMs = Date.now() - PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS + 300;
+  // 再过 1 秒就满 30 分钟，留给宿主机启动。启动更慢时下面的断言仍然成立。
+  const expiresAtMs = Date.now() + 1_000;
+  const nowMs = expiresAtMs - PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS;
   const by = (commandId: string) => ({ principalId: ACCOUNT, commandId, conversationId: "cv", nowMs });
   before.createConversation({ ...by("create"), title: "cv" });
   for (const runId of ["r1", "r2"]) {
@@ -161,10 +162,10 @@ test("T175：无人接力的预约到期后，运行中的宿主机自行放弃�
     customProvider: provider,
   });
   try {
-    assert.deepEqual(started, ["r1"]);
     const deadline = Date.now() + 5_000;
     while (started.length < 2 && Date.now() < deadline) await sleep(20);
-    assert.deepEqual(started, ["r1", "r2"]);
+    assert.deepEqual(started.map(({ runId }) => runId), ["r1", "r2"]);
+    assert.ok(started[1]!.atMs >= expiresAtMs, "预约到期之前不得启动后面的任务");
   } finally {
     await host.close();
     await gateway.close();
