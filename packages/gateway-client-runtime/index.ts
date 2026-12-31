@@ -20,6 +20,7 @@ import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  PROTOCOL_LIMITS,
   ProtocolInvariantError,
   computeCommandPayloadSha256,
   validateCompleteExpectedRecoveryScope,
@@ -43,7 +44,11 @@ import {
   type RunPromptDetailView,
   type TimelineItemView,
 } from "@starlink/gateway-contracts";
-import { makeConnectionSupervisor, type ConnectionState } from "./connectionSupervisor.ts";
+import {
+  makeConnectionSupervisor,
+  type ConnectionState,
+  type ReportTransport,
+} from "./connectionSupervisor.ts";
 import { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
 
 export { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
@@ -69,6 +74,7 @@ export class NorthboundTransportDriver extends Context.Service<
   {
     readonly connect: (
       onPushFrame: (frame: Exclude<NorthboundDownlinkFrame, { type: "RPC_RES" }>) => void,
+      report: ReportTransport,
     ) => Effect.Effect<ScopedNorthboundTransport, ProtocolInvariantError, Scope.Scope>;
   }
 >()("@starlink/gateway-client-runtime/NorthboundTransportDriver") {}
@@ -133,16 +139,18 @@ export function makeLiveWebSocketDriverLayer(opts: {
   readonly accountId: string;
   readonly deviceId: string;
   readonly platform: "ios" | "android" | "web" | "desktop";
+  /** 有请求在等待而整条连接持续无下行帧，达到此时长即判定连接已死。此前会先报告 `unanswered`。 */
   readonly silentRpcTimeoutMs?: number;
 }): Layer.Layer<NorthboundTransportDriver> {
   const silentRpcTimeoutMs = opts.silentRpcTimeoutMs ?? 5_000;
+  const silenceCheckMs = Math.min(PROTOCOL_LIMITS.UNANSWERED_REQUEST_PROBE_MS, silentRpcTimeoutMs);
   let socketSeq = 1;
   let rpcSeq = 1;
 
   return Layer.succeed(
     NorthboundTransportDriver,
     NorthboundTransportDriver.of({
-      connect: (onPushFrame) =>
+      connect: (onPushFrame, report) =>
         Effect.gen(function* () {
           // 1. Issue short-lived one-time `wsTicket` over HTTP POST:
           const ticketResp = yield* Effect.tryPromise({
@@ -229,6 +237,7 @@ export function makeLiveWebSocketDriverLayer(opts: {
                     );
                   }
                   pendingRpcs.clear();
+                  report("closed");
                 });
                 return client;
               },
@@ -291,14 +300,20 @@ export function makeLiveWebSocketDriverLayer(opts: {
               let baselineFrameAtMs = yield* Ref.get(lastFrameAtMs);
               ws.send(JSON.stringify({ type: "RPC_REQ", rpcId, ...req }));
 
-              // B15b Fix: Silent-Socket Watchdog! If ZERO downlink frames of any kind arrive on `ws`
-              // within `silentRpcTimeoutMs`, treat `ws` as a half-open TCP blackhole, terminate it,
-              // and fail with retryable `NORTHBOUND_SILENT_SOCKET_TIMEOUT` so caller can auto-replace!
+              // 静默看门狗（B15b）：每满 `silenceCheckMs` 无下行帧就报告一次，由 supervisor 探活并准备替换。
+              // 探活的 PONG 也是下行帧，所以只是处理得慢的请求不会累计到 `silentRpcTimeoutMs` 而误杀连接。
               const watchdogEffect = Effect.gen(function* () {
+                let silentMs = 0;
                 while (true) {
-                  yield* Effect.sleep(`${silentRpcTimeoutMs} millis`);
+                  yield* Effect.sleep(`${silenceCheckMs} millis`);
                   const latestFrameAtMs = yield* Ref.get(lastFrameAtMs);
-                  if (latestFrameAtMs <= baselineFrameAtMs) {
+                  if (latestFrameAtMs > baselineFrameAtMs) {
+                    baselineFrameAtMs = latestFrameAtMs;
+                    silentMs = 0;
+                    continue;
+                  }
+                  silentMs += silenceCheckMs;
+                  if (silentMs >= silentRpcTimeoutMs) {
                     ws.terminate();
                     return yield* Effect.fail(
                       new ProtocolInvariantError(
@@ -308,7 +323,7 @@ export function makeLiveWebSocketDriverLayer(opts: {
                       ),
                     );
                   }
-                  baselineFrameAtMs = latestFrameAtMs;
+                  report("unanswered");
                 }
               });
 
@@ -386,6 +401,8 @@ export class AmgClientService extends Context.Service<
       },
       ProtocolInvariantError
     >;
+    readonly enterForeground: () => void;
+    readonly enterBackground: () => void;
     readonly syncAgent: (agentId: string) => Effect.Effect<void, ProtocolInvariantError>;
     readonly paginateOlderChatList: (
       folder?: ConversationFolder,
@@ -520,7 +537,7 @@ export class AmgClientService extends Context.Service<
         };
 
         const connection = yield* makeConnectionSupervisor<ScopedNorthboundTransport>({
-          dial: Effect.suspend(() => driver.connect(handlePushFrame)),
+          dial: (report) => driver.connect(handlePushFrame, report),
           onStateChange: () => emitSnapshot(),
           onReplaced: () => resyncLiveAgents(),
         });
@@ -894,8 +911,7 @@ export class AmgClientService extends Context.Service<
 
         const listPendingMailbox = (agentId: string) =>
           Effect.gen(function* () {
-            const transport = yield* connection.acquire;
-            const { result } = yield* transport.rpc<
+            const { result } = yield* callReadRpc<
               ReadonlyArray<{ readonly clientCommandId: string; readonly status: string }>
             >({
               method: "mailbox.listPending",
@@ -1394,6 +1410,8 @@ export class AmgClientService extends Context.Service<
           kernel,
           connect: Effect.asVoid(connection.acquire),
           resumeForeground: connection.resumeForeground,
+          enterForeground: connection.enterForeground,
+          enterBackground: connection.enterBackground,
           syncAgent,
           paginateOlderChatList,
           loadTimelineRange,
@@ -1465,8 +1483,13 @@ export function createAmgMobileWebSdkFromLayer(
         AmgClientService.use((svc) => Effect.sync(() => svc.subscribeSnapshot(listener))),
       ),
     connect: () => runtime.runPromise(AmgClientService.use((svc) => svc.connect)),
-    resumeForeground: () =>
-      runtime.runPromise(AmgClientService.use((svc) => svc.resumeForeground)),
+    resumeForeground: async () => {
+      // 先同步记下已回到前台，之后的竞速才是异步的；否则随即切回后台时，两次切换的先后会颠倒。
+      runtime.runSync(AmgClientService.use((svc) => Effect.sync(() => svc.enterForeground())));
+      return runtime.runPromise(AmgClientService.use((svc) => svc.resumeForeground));
+    },
+    enterBackground: () =>
+      runtime.runSync(AmgClientService.use((svc) => Effect.sync(() => svc.enterBackground()))),
     syncAgent: (agentId) =>
       runtime.runPromise(AmgClientService.use((svc) => svc.syncAgent(agentId))),
     paginateOlderChatList: (folder, limitPerAgent) =>

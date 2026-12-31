@@ -676,10 +676,14 @@ await runProbe(
 
       // Abruptly terminate Phone's Northbound WebSocket on the server (simulating NAT / Wi-Fi drop):
       gw.terminateNorthboundSocketsForAccountForTest("acc-1");
-      await new Promise((r) => setTimeout(r, 40));
 
-      // Foreground resume detects dead socket, dials `gen 2` replacement socket, AND automatically re-arms `syncWait`:
-      const raceRes = await phone.resumeForeground();
+      // Without any request from the app, the supervisor dials `gen 2` AND automatically re-arms `syncWait`:
+      const reconnectedGeneration = await waitForCondition(
+        "auto reconnect",
+        () => phone.getSnapshot().socketGeneration,
+        (generation) => generation === 2,
+        3000,
+      );
       host.kernel.createConversation({
         conversationId: "cv-auto-push",
         principalId: "acc-1",
@@ -696,7 +700,7 @@ await runProbe(
         (v) => v === true,
         1500,
       );
-      return { raceRes, foundWithoutManualSync };
+      return { reconnectedGeneration, foundWithoutManualSync };
     } finally {
       await phone.close();
       await host.close();
@@ -704,8 +708,7 @@ await runProbe(
     }
   },
   (r) =>
-    r.raceRes.winner === "replacement_socket" &&
-    r.raceRes.socketGeneration === 2 &&
+    r.reconnectedGeneration === 2 &&
     r.foundWithoutManualSync === true,
 );
 
