@@ -307,7 +307,10 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
       return yield* markUnconfirmed(error);
     });
 
-  /** 派发一条已认领的指令，并负责它结束之后的接续：结清则唤醒后序，未知则到租约期满再对账。 */
+  /**
+   * 派发一条已认领的指令，并负责它结束之后的接续。它让出了名额，也可能解开了后序，因此立即重新计算；
+   * 结果未知时，它自己仍受租约保护，到期满再对账。
+   */
   const run = (
     connection: AgentConnectionHandle,
     claim: MailboxClaim,
@@ -326,7 +329,10 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
             background,
             settled
               ? next
-              : Effect.sleep(`${Math.max(0, leaseExpiresAtMs - now() + 1)} millis`).pipe(
+              : next.pipe(
+                  Effect.andThen(
+                    Effect.sleep(`${Math.max(0, leaseExpiresAtMs - now() + 1)} millis`),
+                  ),
                   Effect.andThen(next),
                 ),
           );

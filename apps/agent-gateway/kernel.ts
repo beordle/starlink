@@ -122,8 +122,17 @@ function isLeaseHeld(
   );
 }
 
-/** 各车道剩余的在途名额。`control` 有专用名额，`ordered` 全部卡住时停止与审批仍能发出。 */
+/** 每台 Agent 各车道同时在途的指令上限。`control` 是停止与审批的专用名额，`ordered` 不得占用。 */
+export type MailboxLaneSlots = Readonly<Record<MailboxLane, number>>;
+
+const DEFAULT_LANE_SLOTS: MailboxLaneSlots = {
+  ordered: PROTOCOL_LIMITS.MAILBOX_ORDERED_INFLIGHT_MAX,
+  control: PROTOCOL_LIMITS.MAILBOX_CONTROL_INFLIGHT_RESERVED,
+};
+
+/** 各车道剩余的在途名额。`ordered` 全部卡住时，停止与审批仍能发出。 */
 function freeSlots(
+  limits: MailboxLaneSlots,
   open: readonly OpenMailboxRow[],
   current: Pick<MailboxClaim, "connectionGeneration" | "authorityEpoch">,
   nowMs: number,
@@ -136,8 +145,8 @@ function freeSlots(
         isLeaseHeld(row, current, nowMs),
     ).length;
   return {
-    ordered: Math.max(0, PROTOCOL_LIMITS.MAILBOX_ORDERED_INFLIGHT_MAX - inFlight("ordered")),
-    control: Math.max(0, PROTOCOL_LIMITS.MAILBOX_CONTROL_INFLIGHT_RESERVED - inFlight("control")),
+    ordered: Math.max(0, limits.ordered - inFlight("ordered")),
+    control: Math.max(0, limits.control - inFlight("control")),
   };
 }
 
@@ -217,13 +226,19 @@ export class StatelessAgentGateway {
   public readonly publishShedder = new PublishShedder();
   private readonly activeApprovalAgentsByAccount = new Map<string, Set<string>>();
   private readonly now: () => number;
+  private readonly laneSlots: MailboxLaneSlots;
 
   constructor(
     controlDb?: DatabaseSync,
-    opts?: { readonly now?: () => number; readonly previousLeaseMs?: number },
+    opts?: {
+      readonly now?: () => number;
+      readonly previousLeaseMs?: number;
+      readonly laneSlots?: MailboxLaneSlots;
+    },
   ) {
     this.controlDb = controlDb ?? new DatabaseSync(":memory:");
     this.now = opts?.now ?? Date.now;
+    this.laneSlots = opts?.laneSlots ?? DEFAULT_LANE_SLOTS;
     this.initControlSchema();
     this.registry = new AgentRegistry(this.controlDb, { previousLeaseMs: opts?.previousLeaseMs });
   }
@@ -649,7 +664,7 @@ export class StatelessAgentGateway {
       const open = this.openMailboxRows(handle.agentId);
       const blocked = mailboxPredecessors(self, open).length > 0;
       const { offlineAllowed, lane } = COMMAND_POLICIES[command.kind];
-      if (blocked || freeSlots(open, claim, admitted.rxNowMs)[lane] === 0) {
+      if (blocked || freeSlots(this.laneSlots, open, claim, admitted.rxNowMs)[lane] === 0) {
         if (!offlineAllowed || this.hasUnstagedAttachment(input)) {
           throw blocked
             ? new ProtocolInvariantError(
@@ -1052,7 +1067,7 @@ export class StatelessAgentGateway {
     const { claim, claimedRows } = this.writeTx(() => {
       const claim = this.newClaim(handle, nowMs, leaseMs);
       const open = this.openMailboxRows(handle.agentId);
-      const slots = freeSlots(open, claim, nowMs);
+      const slots = freeSlots(this.laneSlots, open, claim, nowMs);
       const claimedRows: Record<string, unknown>[] = [];
       for (const row of open) {
         const { lane, offlineAllowed } = COMMAND_POLICIES[row.commandKind];

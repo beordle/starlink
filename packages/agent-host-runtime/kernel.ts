@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { AGENT_HOST_SCHEMA_VERSION } from "@starlink/gateway-contracts/schema";
+import type { MailboxConsumeOutcome } from "@starlink/gateway-contracts";
 import { prepareHostDatabase } from "./hostIdentity.ts";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
@@ -2664,12 +2665,7 @@ export class AgentHostRuntime {
     monotonicElapsedSinceClaimMs?: number;
     claimDispatchedAtMonotonicMs?: number;
     command: MailboxCommand;
-  }):
-    | { outcome: "committed"; status?: RunStatus; resolvedItem?: TimelineItemView }
-    | { outcome: "recorded_in_timeline"; rejectCode: string }
-    | { outcome: "expired_in_flight" }
-    | { outcome: "history_indeterminate" }
-    | { outcome: "rejected_orphan"; rejectCode: string; rejectMessage: string } {
+  }): MailboxConsumeOutcome {
     const payloadSha = computeCommandPayloadSha256(input.command);
     const localMonotonicElapsedMs =
       input.claimDispatchedAtMonotonicMs !== undefined && this.monotonicClock
@@ -2713,23 +2709,32 @@ export class AgentHostRuntime {
       input.ttlExpiredAtGateway === true ||
       isRemainingExecutionBudgetExpired(input.remainingBudgetMs, effectiveElapsedSinceClaimMs);
 
-    if (isExpired) {
-      const fence = this.reconcileOrCloseCommandEligibility({
+    /** 封口：没有提交过的指令从此不能再提交，迟到的同一请求也不例外。 */
+    const closeEligibility = (): CommandReceiptStatus =>
+      this.reconcileOrCloseCommandEligibility({
         principalId: this.accountId,
         commandId: input.clientCommandId,
         submittedEventLogId: input.submittedEventLogId,
         dispatchedEventLogId:
-          input.dispatchedEventLogId !== undefined
-            ? input.dispatchedEventLogId
-            : currentLogId,
+          input.dispatchedEventLogId !== undefined ? input.dispatchedEventLogId : currentLogId,
         commandCreatedAtMs: input.commandCreatedAtMs,
         payloadSha256: payloadSha,
         nowMs: effectiveNowMs,
-      });
-      if (fence.status === "committed") {
+      }).status;
+    /** 答复“拒绝”之前先封口，否则会话随后建立时，旧连接上迟到的请求会让它重新执行。 */
+    const rejectAsOrphan = (rejectCode: string, rejectMessage: string): MailboxConsumeOutcome => {
+      const receipt = closeEligibility();
+      if (receipt === "committed") return { outcome: "committed" };
+      if (receipt === "indeterminate_closed") return { outcome: "history_indeterminate" };
+      return { outcome: "rejected_orphan", rejectCode, rejectMessage };
+    };
+
+    if (isExpired) {
+      const receipt = closeEligibility();
+      if (receipt === "committed") {
         return { outcome: "committed" };
       }
-      if (fence.status === "indeterminate_closed") {
+      if (receipt === "indeterminate_closed") {
         return { outcome: "history_indeterminate" };
       }
       if (input.command.kind === "conversation.create") {
@@ -2762,16 +2767,7 @@ export class AgentHostRuntime {
         input.command.kind === "conversation.markRead" ||
         input.command.kind === "conversation.updateMeta")
     ) {
-      const fence = this.reconcileOrCloseCommandEligibility({
-        principalId: this.accountId,
-        commandId: input.clientCommandId,
-        submittedEventLogId: input.submittedEventLogId,
-        dispatchedEventLogId: input.dispatchedEventLogId,
-        commandCreatedAtMs: input.commandCreatedAtMs,
-        payloadSha256: payloadSha,
-        nowMs: effectiveNowMs,
-      });
-      return fence.status === "committed"
+      return closeEligibility() === "committed"
         ? { outcome: "committed" }
         : { outcome: "history_indeterminate" };
     }
@@ -2801,11 +2797,7 @@ export class AgentHostRuntime {
             "MISSING_CANONICAL_PAYLOAD_DIGEST",
           ].includes(err.code)
         ) {
-          return {
-            outcome: "rejected_orphan",
-            rejectCode: err.code,
-            rejectMessage: err.message,
-          };
+          return rejectAsOrphan(err.code, err.message);
         }
         throw err;
       }
@@ -2816,24 +2808,14 @@ export class AgentHostRuntime {
       .get(input.command.conversationId);
     if (!convExists) {
       if (priorDispatchRotated) {
-        const fence = this.reconcileOrCloseCommandEligibility({
-          principalId: this.accountId,
-          commandId: input.clientCommandId,
-          submittedEventLogId: input.submittedEventLogId,
-          dispatchedEventLogId: input.dispatchedEventLogId,
-          commandCreatedAtMs: input.commandCreatedAtMs,
-          payloadSha256: payloadSha,
-          nowMs: effectiveNowMs,
-        });
-        return fence.status === "committed"
+        return closeEligibility() === "committed"
           ? { outcome: "committed" }
           : { outcome: "history_indeterminate" };
       }
-      return {
-        outcome: "rejected_orphan",
-        rejectCode: "CONVERSATION_NOT_FOUND",
-        rejectMessage: `Conversation ${input.command.conversationId} was deleted while Agent was offline`,
-      };
+      return rejectAsOrphan(
+        "CONVERSATION_NOT_FOUND",
+        `Conversation ${input.command.conversationId} was deleted while Agent was offline`,
+      );
     }
 
     if (input.command.kind === "conversation.markRead") {
@@ -2871,35 +2853,7 @@ export class AgentHostRuntime {
             "STALE_AUTHORITY_LEASE",
           ].includes(err.code)
         ) {
-          this.withEventSinkTx(
-            this.accountId,
-            input.clientCommandId,
-            effectiveNowMs,
-            (allocPts) => {
-              const pts = allocPts();
-              const up = this.upsertTimelineItemInternal({
-                conversationId: input.command.conversationId,
-                itemId: `reject_notice_${input.clientCommandId}`,
-                runId: null,
-                countsAsUnread: true,
-                payload: {
-                  kind: "command_rejected_notice",
-                  sourceCommandId: input.clientCommandId,
-                  commandKind: input.command.kind,
-                  rejectCode: err.code,
-                  reasonText: err.message,
-                },
-                nowMs: effectiveNowMs,
-                pts,
-              });
-              return {
-                result: { rejected: true, code: err.code },
-                events: this.eventsForUpsert(up.convSummary, up.item),
-              };
-            },
-            payloadSha,
-          );
-          return { outcome: "recorded_in_timeline", rejectCode: err.code };
+          return this.recordRejection(input.clientCommandId, input.command, err, effectiveNowMs);
         }
         throw err;
       }
@@ -2923,39 +2877,11 @@ export class AgentHostRuntime {
       } catch (err) {
         if (
           err instanceof ProtocolInvariantError &&
-          (err.code === "INTERRUPT_TARGET_ALREADY_SETTLED" ||
-            err.code === "INTERRUPT_VIEW_EPOCH_REQUIRED")
+          ["RUN_NOT_FOUND", "INTERRUPT_TARGET_ALREADY_SETTLED", "INTERRUPT_VIEW_EPOCH_REQUIRED"].includes(
+            err.code,
+          )
         ) {
-          const rejectCode = err.code;
-          this.withEventSinkTx(
-            this.accountId,
-            input.clientCommandId,
-            effectiveNowMs,
-            (allocPts) => {
-              const pts = allocPts();
-              const up = this.upsertTimelineItemInternal({
-                conversationId: cmd.conversationId,
-                itemId: `reject_notice_${input.clientCommandId}`,
-                runId: null,
-                countsAsUnread: true,
-                payload: {
-                  kind: "command_rejected_notice",
-                  sourceCommandId: input.clientCommandId,
-                  commandKind: cmd.kind,
-                  rejectCode,
-                  reasonText: err.message,
-                },
-                nowMs: effectiveNowMs,
-                pts,
-              });
-              return {
-                result: { rejected: true },
-                events: this.eventsForUpsert(up.convSummary, up.item),
-              };
-            },
-            payloadSha,
-          );
-          return { outcome: "recorded_in_timeline", rejectCode };
+          return this.recordRejection(input.clientCommandId, cmd, err, effectiveNowMs);
         }
         throw err;
       }
@@ -3148,6 +3074,60 @@ export class AgentHostRuntime {
     }
   }
 
+  /**
+   * 业务拒绝不静默吞单（规范 §6.2 第 5 条）：在同一事务里写入时间线提示和已提交回执，
+   * 指令因此就此结清，不会反复重发，也不会挡住同会话的后序。
+   */
+  private recordRejection(
+    clientCommandId: string,
+    command: MailboxCommand,
+    rejection: ProtocolInvariantError,
+    nowMs: number,
+  ): { readonly outcome: "recorded_in_timeline"; readonly rejectCode: string } {
+    const { conversationId } = command;
+    const rejectCode = rejection.code;
+    this.withEventSinkTx(
+      this.accountId,
+      clientCommandId,
+      nowMs,
+      (allocPts) => {
+        const pts = allocPts();
+        const noticeId = `reject_notice_${clientCommandId}`;
+        const existing = this.db
+          .prepare(
+            "SELECT payload_json FROM timeline_items WHERE conversation_id = ? AND item_id = ?",
+          )
+          .get(conversationId, noticeId) as { payload_json: string } | undefined;
+        // 客户端自选的 itemId 可能恰好占用了提示的位置，不能覆盖用户的内容。
+        const isTaken =
+          existing !== undefined &&
+          (JSON.parse(existing.payload_json) as TimelineItemPayload).kind !==
+            "command_rejected_notice";
+        const up = this.upsertTimelineItemInternal({
+          conversationId,
+          itemId: isTaken ? `${noticeId}:sys:${pts}` : noticeId,
+          runId: null,
+          countsAsUnread: true,
+          payload: {
+            kind: "command_rejected_notice",
+            sourceCommandId: clientCommandId,
+            commandKind: command.kind,
+            rejectCode,
+            reasonText: rejection.message,
+          },
+          nowMs,
+          pts,
+        });
+        return {
+          result: { rejected: true, code: rejectCode },
+          events: this.eventsForUpsert(up.convSummary, up.item),
+        };
+      },
+      computeCommandPayloadSha256(command),
+    );
+    return { outcome: "recorded_in_timeline", rejectCode };
+  }
+
   consumeMailboxTurnCommand(input: {
     clientCommandId: string;
     submittedEventLogId: string | null;
@@ -3273,49 +3253,7 @@ export class AgentHostRuntime {
         err instanceof ProtocolInvariantError &&
         (err.code === "DUPLICATE_RUN_ID" || err.code === "DUPLICATE_TIMELINE_ITEM_ID")
       ) {
-        const rejectCode = err.code;
-        this.withEventSinkTx(
-          this.accountId,
-          input.clientCommandId,
-          nowMs,
-          (allocPts) => {
-            const pts = allocPts();
-            const baseNoticeId = `reject_notice_${input.clientCommandId}`;
-            const existingItem = this.db
-              .prepare(
-                "SELECT payload_json FROM timeline_items WHERE conversation_id = ? AND item_id = ?",
-              )
-              .get(input.command.conversationId, baseNoticeId) as
-              | { payload_json: string }
-              | undefined;
-            const noticeItemId =
-              existingItem &&
-              (JSON.parse(existingItem.payload_json) as { kind: string }).kind !==
-                "command_rejected_notice"
-                ? `${baseNoticeId}:sys:${pts}`
-                : baseNoticeId;
-            const up = this.upsertTimelineItemInternal({
-              conversationId: input.command.conversationId,
-              itemId: noticeItemId,
-              runId: null,
-              countsAsUnread: true,
-              payload: {
-                kind: "command_rejected_notice",
-                sourceCommandId: input.clientCommandId,
-                commandKind: input.command.kind,
-                rejectCode,
-                reasonText: err.message,
-              },
-              nowMs,
-              pts,
-            });
-            return {
-              result: { rejected: true, code: rejectCode },
-              events: this.eventsForUpsert(up.convSummary, up.item),
-            };
-          },
-          payloadSha,
-        );
+        const { rejectCode } = this.recordRejection(input.clientCommandId, input.command, err, nowMs);
         return { rejectCode };
       }
       throw err;

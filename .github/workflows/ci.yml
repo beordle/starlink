@@ -16,7 +16,7 @@ jobs:
   verify:
     name: ${{ matrix.script }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +26,8 @@ jobs:
           - test:probes -- --shard=1/3
           - test:probes -- --shard=2/3
           - test:probes -- --shard=3/3
+          - test:model
+          - verify:model
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -33,4 +35,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Quint 首次使用时下载的模拟器与模型检查器
+      - if: contains(matrix.script, 'model')
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-${{ startsWith(matrix.script, 'verify') && 'verify' || 'run' }}-${{ hashFiles('package-lock.json') }}
       - run: npm run ${{ matrix.script }}
