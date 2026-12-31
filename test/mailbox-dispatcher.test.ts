@@ -67,6 +67,10 @@ const setupWith = (opts: { readonly laneSlots?: MailboxLaneSlots } = {}) => Effe
   });
   /** 让已就绪的后台派发全部跑完。 */
   const settle = TestClock.adjust(0);
+  const connect = (eventLogId: string) => {
+    connection = connectTestAgent(ledger, { agentId: AGENT, eventLogId });
+    return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
+  };
   return {
     ledger,
     host,
@@ -79,21 +83,23 @@ const setupWith = (opts: { readonly laneSlots?: MailboxLaneSlots } = {}) => Effe
         nowMs += ms;
         yield* TestClock.adjust(`${ms} millis`);
       }),
-    goOnline: Effect.suspend(() => {
-      connection = connectTestAgent(ledger, { agentId: AGENT, eventLogId: "log-1" });
-      return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
-    }),
+    goOnline: Effect.suspend(() => connect("log-1")),
+    goOnlineOn: (eventLogId: string) => connect(eventLogId),
     cancel: (clientCommandId: string) =>
       Effect.suspend(() => {
         ledger.cancelMailboxCommand(ACCOUNT, AGENT, clientCommandId);
         return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
       }),
-    submit: (clientCommandId: string, command: MailboxCommand) =>
+    submit: (
+      clientCommandId: string,
+      command: MailboxCommand,
+      submittedEventLogId: string | null = "log-1",
+    ) =>
       dispatcher.submit({
         accountId: ACCOUNT,
         agentId: AGENT,
         clientCommandId,
-        submittedEventLogId: "log-1",
+        submittedEventLogId,
         command,
       }),
     statusOf: (clientCommandId: string) => {
@@ -288,6 +294,22 @@ test("T135：停止等到目标提交结清才派发，在线、同批离线、�
       assert.deepEqual(offline.consumedIds(), ["run", "stop"]);
     }),
   ));
+
+test("T159：灾备恢复后才送达的提交与停止，停止以提交送达的时间线为准，不看用户的旧视图", () =>
+  run(
+  Effect.gen(function* () {
+    for (const view of [null, "log-1"]) {
+      const s = yield* setup;
+      yield* s.submit("submit", submitTurn("cv", "r"), view);
+      yield* s.submit("stop", stop("cv", "r"), view);
+      yield* s.submit("stopOther", stop("cv", "older"), view);
+      yield* s.goOnlineOn("log-2");
+      const targets = Object.fromEntries(
+        s.consumed.map((r) => [r.clientCommandId, r.targetEventLogId]),
+      );
+      assert.deepEqual(targets, { submit: null, stop: "log-2", stopOther: view });
+    }
+  })));
 
 test("T136：批准不得越过更早的停止；停止可以越过更早的批准", () =>
   run(
