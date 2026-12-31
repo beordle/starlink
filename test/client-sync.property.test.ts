@@ -9,6 +9,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as fc from "fast-check";
@@ -19,6 +20,7 @@ import {
   type NorthboundRpcCallPayload,
   type ScopedNorthboundTransport,
 } from "@starlink/gateway-client-runtime";
+import type { ReportTransport } from "@starlink/gateway-client-runtime/connectionSupervisor";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   ProtocolInvariantError,
@@ -78,6 +80,7 @@ interface ServerSocket {
   readonly downlink: (label: string, deliver: () => void) => void;
   readonly push: (frame: PushFrame) => void;
   readonly died: Deferred.Deferred<void>;
+  readonly report: ReportTransport;
 }
 
 /** 按网关 `markSynced` 与 `fanoutBatchToNorthbound` 的规则推送；每条连接的上行与下行各自保序。 */
@@ -148,6 +151,7 @@ const makeServer = (interleaving: Interleaving) => {
 
   const connect = (
     onPushFrame: (frame: PushFrame) => void,
+    report: ReportTransport,
   ): Effect.Effect<ScopedNorthboundTransport, ProtocolInvariantError, Scope.Scope> =>
     Effect.gen(function* () {
       const id = ++dials;
@@ -159,6 +163,7 @@ const makeServer = (interleaving: Interleaving) => {
         alive: true,
         synced: null,
         died: Deferred.makeUnsafe<void>(),
+        report,
         downlink,
         push: (frame) =>
           downlink(frame.type, () => {
@@ -199,6 +204,7 @@ const makeServer = (interleaving: Interleaving) => {
     if (!socket.alive) return;
     socket.alive = false;
     Deferred.doneUnsafe(socket.died, Effect.void);
+    socket.report("closed");
   };
 
   const hint = (socket: ServerSocket): void =>
@@ -269,10 +275,11 @@ const withClient = (
     ),
   ).pipe(
     Scope.provide(scope),
+    Random.withSeed(0),
     Effect.flatMap((context) => Effect.provide(AmgClientService, context)),
   );
 
-test("客户端属性：任意交错之后，重新连上即自动追平服务端，不需要再次请求同步", () =>
+test("客户端属性：任意交错之后，断线后自动重连并追平服务端，不需要任何新请求", () =>
   checkProperty(
     fc.asyncProperty(
       fc.scheduler(),
@@ -339,8 +346,11 @@ test("客户端属性：任意交错之后，重新连上即自动追平服务�
               await interleaving.advanceClock(10_000);
               await interleaving.drain();
               const { eventLogId } = client.kernel.getCursor(AGENT);
-              request("最后重连", client.connect);
-              await interleaving.drain();
+              // 从未发出过请求的客户端不会自己连接。
+              if (!steps.some(({ kind }) => kind === "sync" || kind === "resume")) {
+                request("首次连接", client.connect);
+                await interleaving.drain();
+              }
               return eventLogId !== null;
             });
 

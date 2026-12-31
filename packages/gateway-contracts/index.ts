@@ -543,7 +543,11 @@ export interface AmgClientUiSnapshot {
 export interface AmgMobileWebSdk {
   getSnapshot(): AmgClientUiSnapshot;
   subscribe(listener: () => void): () => void;
+  /** 建立连接。此后意外断开会自动重连，状态见快照的 `connectionPhase`。 */
   connect(): Promise<void>;
+  /** 在 `AppState` 进入后台的回调里直接调用；后台无请求等待连接满 30 秒后停止自动重连。 */
+  enterBackground(): void;
+  /** 在 `AppState` 回到前台的回调里直接调用：恢复自动重连，并立即检查现有连接。 */
   resumeForeground(): Promise<{
     readonly winner: "existing_socket" | "replacement_socket";
     readonly socketGeneration: number;
