@@ -12,16 +12,14 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Ref from "effect/Ref";
-import * as Scope from "effect/Scope";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import {
-  PROTOCOL_LIMITS,
   ProtocolInvariantError,
   computeCommandPayloadSha256,
   validateCompleteExpectedRecoveryScope,
@@ -42,6 +40,7 @@ import {
   type TimelineItemView,
 } from "../gateway-contracts/index.ts";
 import type { StatelessAgentGateway } from "../../apps/agent-gateway/kernel.ts";
+import { makeConnectionSupervisor, type ConnectionState } from "./connectionSupervisor.ts";
 import { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
 
 export { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
@@ -295,12 +294,6 @@ function capUtf8Tail(text: string, maxBytes: number): string {
   return buf.subarray(start).toString("utf8");
 }
 
-interface ActiveSocketLease {
-  readonly transport: ScopedNorthboundTransport;
-  readonly scope: Scope.Closeable;
-  readonly generation: number;
-}
-
 export class AmgClientService extends Context.Service<
   AmgClientService,
   {
@@ -404,7 +397,8 @@ export class AmgClientService extends Context.Service<
           wallClock: () => Date.now(),
         });
 
-        const connLock = yield* Semaphore.make(1);
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.closeAll()));
+
         const syncLocksByAgent = new Map<string, Semaphore.Semaphore>();
         const getAgentSyncLock = (agentId: string): Semaphore.Semaphore => {
           let lock = syncLocksByAgent.get(agentId);
@@ -414,8 +408,6 @@ export class AmgClientService extends Context.Service<
           }
           return lock;
         };
-        const leaseRef = yield* Ref.make<ActiveSocketLease | null>(null);
-        const genRef = yield* Ref.make(0);
 
         const pendingMailboxCountByAgent: Record<string, number> = {};
         const liveOutputByRunId: Record<string, string> = {};
@@ -427,40 +419,53 @@ export class AmgClientService extends Context.Service<
           }
           liveOutputOrder.push(runId);
         };
-        let phase: AmgClientUiSnapshot["connectionPhase"] = "disconnected";
         const listeners = new Set<() => void>();
 
-        const buildSnapshot = (gen: number, connected: boolean): AmgClientUiSnapshot => ({
-          connected,
-          connectionPhase: phase,
-          socketGeneration: gen,
+        const buildSnapshot = (
+          connection: Pick<ConnectionState<unknown>, "phase" | "generation">,
+        ): AmgClientUiSnapshot => ({
+          connected: connection.generation > 0,
+          connectionPhase: connection.phase,
+          socketGeneration: connection.generation,
           conversations: kernel.listUnifiedConversations("primary"),
           pendingMailboxCountByAgent: { ...pendingMailboxCountByAgent },
           liveOutputByRunId: { ...liveOutputByRunId },
         });
 
-        let cachedSnapshot: AmgClientUiSnapshot = buildSnapshot(0, false);
+        let cachedSnapshot = buildSnapshot({ phase: "disconnected", generation: 0 });
         let disposed = false;
         const emitSnapshot = () => {
           if (disposed) return;
-          const lease = Effect.runSync(Ref.get(leaseRef));
-          cachedSnapshot = buildSnapshot(lease?.generation ?? 0, lease !== null);
+          cachedSnapshot = buildSnapshot(connection.state());
           for (const fn of listeners) fn();
         };
 
+        const connection = yield* makeConnectionSupervisor<ScopedNorthboundTransport>({
+          dial: Effect.suspend(() => driver.connect(handlePushFrame)),
+          onStateChange: () => emitSnapshot(),
+          onReplaced: () => resyncLiveAgents(),
+        });
+
+        // 推送触发的同步由本服务持有：服务关闭时先中断它们，再关连接，最后关数据库。
+        const runBackground = yield* FiberSet.makeRuntime<never, void, never>();
         yield* Effect.addFinalizer(() =>
-          Effect.gen(function* () {
+          Effect.sync(() => {
             disposed = true;
-            const lease = yield* Ref.getAndSet(leaseRef, null);
-            if (lease) {
-              yield* Scope.close(lease.scope, Exit.void);
-            }
-            registry.closeAll();
           }),
         );
+        const syncInBackground = (agentId: string): void => {
+          if (disposed) return;
+          runBackground(Effect.ignore(syncAgent(agentId)));
+        };
 
-        let syncAgentRef: ((agentId: string) => Effect.Effect<void, ProtocolInvariantError>) | null =
-          null;
+        // B7：换到新连接后重新同步在线 Agent，使网关重新登记 `syncWait` 并补齐断线期间的增量。
+        const resyncLiveAgents = (): void => {
+          if (disposed) return;
+          const liveAgents = kernel.db
+            .prepare("SELECT agent_id FROM local_agent_cursors WHERE agent_online = 1")
+            .all() as Array<{ agent_id: string }>;
+          for (const row of liveAgents) syncInBackground(row.agent_id);
+        };
 
         // B30 Fix: Bounded LRU pruning of settled runs (`maxRetainedSettledStreamRuns`), keeping
         // the most recently settled run(s) flicker-free across dual-WSS delivery while evicting
@@ -532,241 +537,59 @@ export class AmgClientService extends Context.Service<
           if (frame.type === "NOTIFY_DATA") {
             // B20 Fix: Serialize `NOTIFY_DATA` cursor application under `getAgentSyncLock(frame.agentId)`
             // so a push arriving mid-`sync.getDifference` never mutates SQLite concurrently!
-            void Effect.runPromise(
-              Effect.exit(
-                getAgentSyncLock(frame.agentId).withPermits(1)(
+            runBackground(
+              getAgentSyncLock(frame.agentId)
+                .withPermits(1)(
                   Effect.gen(function* () {
-                    if (disposed) return "skipped" as const;
                     const verdict = kernel.applyRemoteNotifyBatch(frame);
-                    if (verdict === "applied") {
-                      const cur = yield* Ref.get(leaseRef);
-                      if (cur) {
-                        yield* Effect.ignore(
-                          cur.transport.rpc({
-                            method: "sync.ack",
-                            params: {
-                              agentId: frame.agentId,
-                              eventLogId: frame.eventLogId,
-                              toPts: frame.toPts,
-                            },
-                          }),
-                        );
-                      }
-                      pruneSettledLiveOutputs();
-                      emitSnapshot();
-                      return "applied" as const;
+                    if (verdict !== "applied") return false;
+                    const transport = connection.state().transport;
+                    if (transport) {
+                      yield* Effect.ignore(
+                        transport.rpc({
+                          method: "sync.ack",
+                          params: {
+                            agentId: frame.agentId,
+                            eventLogId: frame.eventLogId,
+                            toPts: frame.toPts,
+                          },
+                        }),
+                      );
                     }
-                    return "gap" as const;
+                    pruneSettledLiveOutputs();
+                    emitSnapshot();
+                    return true;
                   }),
+                )
+                .pipe(
+                  Effect.flatMap((applied) =>
+                    applied ? Effect.void : Effect.ignore(syncAgent(frame.agentId)),
+                  ),
+                  // 单个坏帧不得影响后续推送；缺口由下一次同步补齐。
+                  Effect.catchCause(() => Effect.void),
                 ),
-              ),
-            )
-              .then((exit) => {
-                if (exit._tag === "Success" && exit.value === "gap" && syncAgentRef && !disposed) {
-                  void Effect.runPromise(Effect.exit(syncAgentRef(frame.agentId))).catch(() => {});
-                }
-              })
-              .catch(() => {});
+            );
             return;
           }
 
           if (frame.type === "NOTIFY_HINT") {
-            if (syncAgentRef) {
-              void Effect.runPromise(Effect.exit(syncAgentRef(frame.agentId))).catch(() => {});
-            }
+            syncInBackground(frame.agentId);
             return;
           }
 
           if (frame.type === "MAILBOX_UPDATED") {
-            const cur = Effect.runSync(Ref.get(leaseRef));
-            if (cur) {
-              void Effect.runPromise(
-                cur.transport.rpc<ReadonlyArray<{ status: string }>>({
-                  method: "mailbox.listPending",
-                  params: { agentId: frame.agentId },
-                }),
-              )
-                .then(({ result }) => {
-                  pendingMailboxCountByAgent[frame.agentId] = result.filter((r) =>
-                    ["pending", "claimed", "dispatched_unconfirmed"].includes(r.status),
-                  ).length;
-                  emitSnapshot();
-                })
-                .catch(() => {});
+            if (connection.state().transport) {
+              runBackground(Effect.ignore(listPendingMailbox(frame.agentId)));
             }
           }
         };
-
-        const dialCandidate = Effect.gen(function* () {
-          const scope = yield* Scope.make();
-          const transport = yield* driver.connect(handlePushFrame).pipe(
-            Scope.provide(scope),
-            Effect.onError(() => Scope.close(scope, Exit.void)),
-          );
-          return { transport, scope };
-        });
-
-        const swapActiveLease = (candidate: {
-          readonly transport: ScopedNorthboundTransport;
-          readonly scope: Scope.Closeable;
-        }) =>
-          Effect.gen(function* () {
-            const prev = yield* Ref.get(leaseRef);
-            const gen = yield* Ref.updateAndGet(genRef, (n) => n + 1);
-            const next: ActiveSocketLease = {
-              transport: candidate.transport,
-              scope: candidate.scope,
-              generation: gen,
-            };
-            yield* Ref.set(leaseRef, next);
-            if (prev && prev.scope !== candidate.scope) {
-              yield* Scope.close(prev.scope, Exit.void);
-            }
-            phase = "connected";
-            emitSnapshot();
-
-            // B7 Fix: When swapping to a replacement WebSocket (`gen > 1`), automatically re-sync all
-            // previously live agents on the new socket so Gateway re-arms `markSyncReady` (`syncWait`)
-            // and delivers any delta missed across the disconnect gap!
-            if (gen > 1 && syncAgentRef) {
-              const liveAgents = kernel.db
-                .prepare("SELECT agent_id FROM local_agent_cursors WHERE agent_online = 1")
-                .all() as Array<{ agent_id: string }>;
-              for (const row of liveAgents) {
-                yield* Effect.ignore(syncAgentRef(row.agent_id));
-              }
-            }
-            return next;
-          });
-
-        const connect = connLock.withPermits(1)(
-          Effect.gen(function* () {
-            const cur = yield* Ref.get(leaseRef);
-            if (cur) return;
-            phase = "connecting";
-            emitSnapshot();
-            const candidate = yield* dialCandidate;
-            yield* swapActiveLease(candidate);
-          }),
-        );
-
-        // 150ms Foreground Race Replacement (`TestClock` & live WSS compatible!):
-        const resumeForeground = connLock.withPermits(1)(
-          Effect.gen(function* () {
-            const cur = yield* Ref.get(leaseRef);
-            if (!cur || !cur.transport.isAlive()) {
-              const candidate = yield* dialCandidate;
-              const next = yield* swapActiveLease(candidate);
-              return {
-                winner: "replacement_socket" as const,
-                socketGeneration: next.generation,
-                replacementDialed: true,
-              };
-            }
-
-            // `probeOutcome` resolves to `true` on PONG, or `false` if the old socket errors/closes during PING:
-            const probeOutcome = yield* Deferred.make<boolean>();
-            const probeFiber = yield* cur.transport.ping.pipe(
-              Effect.matchEffect({
-                onSuccess: () => Deferred.succeed(probeOutcome, true),
-                onFailure: () => Deferred.succeed(probeOutcome, false),
-              }),
-              Effect.forkChild,
-            );
-
-            const fast = yield* Deferred.await(probeOutcome).pipe(
-              Effect.timeoutOption(`${PROTOCOL_LIMITS.RESUME_REPLACEMENT_AFTER_MS} millis`),
-            );
-            if (fast._tag === "Some" && fast.value === true) {
-              return {
-                winner: "existing_socket" as const,
-                socketGeneration: cur.generation,
-                replacementDialed: false,
-              };
-            }
-
-            // Either 150ms elapsed without PONG (`None`), OR old socket errored fast (`Some(false)`):
-            // dial replacement socket immediately (and if probe is still alive, keep racing it!).
-            phase = "racing_replacement";
-            emitSnapshot();
-            let dialedHolder: {
-              readonly transport: ScopedNorthboundTransport;
-              readonly scope: Scope.Closeable;
-            } | null = null;
-
-            const existingStillAliveBranch =
-              fast._tag === "Some" && fast.value === false
-                ? Effect.never
-                : Deferred.await(probeOutcome).pipe(
-                    Effect.flatMap((ok) =>
-                      ok ? Effect.succeed({ tag: "existing" as const }) : Effect.never,
-                    ),
-                  );
-
-            const winner = yield* Effect.raceFirst(
-              existingStillAliveBranch,
-              dialCandidate.pipe(
-                Effect.tap((c) =>
-                  Effect.sync(() => {
-                    dialedHolder = c;
-                  }),
-                ),
-                Effect.map((c) => ({ tag: "replacement" as const, candidate: c })),
-              ),
-            ).pipe(Effect.ensuring(Fiber.interrupt(probeFiber)));
-
-            if (winner.tag === "existing") {
-              if (dialedHolder !== null) {
-                yield* Scope.close(
-                  (dialedHolder as { readonly scope: Scope.Closeable }).scope,
-                  Exit.void,
-                );
-              }
-              phase = "connected";
-              emitSnapshot();
-              return {
-                winner: "existing_socket" as const,
-                socketGeneration: cur.generation,
-                replacementDialed: true,
-              };
-            }
-
-            const next = yield* swapActiveLease(winner.candidate);
-            return {
-              winner: "replacement_socket" as const,
-              socketGeneration: next.generation,
-              replacementDialed: true,
-            };
-          }),
-        );
-
-        const ensureActiveTransport = Effect.gen(function* () {
-          let cur = yield* Ref.get(leaseRef);
-          if (!cur || !cur.transport.isAlive()) {
-            if (cur && !cur.transport.isAlive()) {
-              yield* connLock.withPermits(1)(
-                Effect.gen(function* () {
-                  const latest = yield* Ref.get(leaseRef);
-                  if (latest && !latest.transport.isAlive()) {
-                    const candidate = yield* dialCandidate;
-                    yield* swapActiveLease(candidate);
-                  }
-                }),
-              );
-            } else {
-              yield* connect;
-            }
-            cur = (yield* Ref.get(leaseRef))!;
-          }
-          return cur.transport;
-        });
 
         // Auto-recovering read/idempotent RPC helper for silent half-open socket drops (`B15b`):
         const callReadRpc = <T>(
           req: NorthboundRpcCallPayload,
         ): Effect.Effect<{ readonly result: T; readonly serverNowMs: number }, ProtocolInvariantError> =>
           Effect.gen(function* () {
-            const transport = yield* ensureActiveTransport;
+            const transport = yield* connection.acquire;
             const firstExit = yield* Effect.exit(transport.rpc<T>(req));
             if (firstExit._tag === "Success") {
               return firstExit.value;
@@ -778,8 +601,8 @@ export class AmgClientService extends Context.Service<
                 err.code === "NORTHBOUND_WS_CLOSED" ||
                 err.code === "SOCKET_SCOPE_CLOSED")
             ) {
-              yield* resumeForeground;
-              const nextTransport = yield* ensureActiveTransport;
+              // 这些错误都意味着原连接已死，重新获取即会换到新连接。
+              const nextTransport = yield* connection.acquire;
               return yield* nextTransport.rpc<T>(req);
             }
             return yield* Effect.fail(
@@ -840,7 +663,6 @@ export class AmgClientService extends Context.Service<
               }
             }),
           );
-        syncAgentRef = syncAgent;
 
         const paginateOlderChatList = (
           folder: ConversationFolder = "primary",
@@ -1027,7 +849,7 @@ export class AmgClientService extends Context.Service<
           Effect.gen(function* () {
             // B27 Fix: Check critical upgrade-lock fence locally BEFORE dispatching any network RPC!
             yield* assertNotUpgradeLockedEffect(input.agentId);
-            const transport = yield* ensureActiveTransport;
+            const transport = yield* connection.acquire;
             const submittedEventLogId = kernel.getCursor(input.agentId).eventLogId;
             const { result } = yield* transport.rpc<{
               readonly delivery: string;
@@ -1046,7 +868,7 @@ export class AmgClientService extends Context.Service<
 
         const listPendingMailbox = (agentId: string) =>
           Effect.gen(function* () {
-            const transport = yield* ensureActiveTransport;
+            const transport = yield* connection.acquire;
             const { result } = yield* transport.rpc<
               ReadonlyArray<{ readonly clientCommandId: string; readonly status: string }>
             >({
@@ -1062,7 +884,7 @@ export class AmgClientService extends Context.Service<
 
         const cancelPendingMailbox = (agentId: string, clientCommandId: string) =>
           Effect.gen(function* () {
-            const transport = yield* ensureActiveTransport;
+            const transport = yield* connection.acquire;
             const { result } = yield* transport.rpc<{ readonly cancelled: boolean }>({
               method: "mailbox.cancel",
               params: { agentId, clientCommandId },
@@ -1080,7 +902,7 @@ export class AmgClientService extends Context.Service<
         }) =>
           Effect.gen(function* () {
             yield* assertNotUpgradeLockedEffect(input.agentId);
-            const transport = yield* ensureActiveTransport;
+            const transport = yield* connection.acquire;
 
             // B4 Fix: Check existing frozen intent in `local_approval_commands` FIRST so retrying the
             // same `commandId` after a lost ACK / socket drop NEVER crashes with SQLITE_CONSTRAINT_PRIMARYKEY
@@ -1528,7 +1350,7 @@ export class AmgClientService extends Context.Service<
                   ? err
                   : new ProtocolInvariantError("INVALID_RECOVERY_SCOPE", String(err), false),
             });
-            const transport = yield* ensureActiveTransport;
+            const transport = yield* connection.acquire;
             const nowMs = Date.now();
             const { result } = yield* transport.rpc<ConversationSummaryView>({
               method: "recovery.resumeQueue",
@@ -1596,8 +1418,8 @@ export class AmgClientService extends Context.Service<
 
         return AmgClientService.of({
           kernel,
-          connect,
-          resumeForeground,
+          connect: Effect.asVoid(connection.acquire),
+          resumeForeground: connection.resumeForeground,
           syncAgent,
           paginateOlderChatList,
           loadTimelineRange,

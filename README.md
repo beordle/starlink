@@ -14,7 +14,7 @@
 3. **`packages/effect-acp`**：直接引入 `t3code` 的纯 `Effect v4` ACP v1.21 + v2 alpha.3 双向协议引擎与官方测试桩 `test/fixtures/acp-mock-peer.ts`。
 4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /auth/ws-ticket`、`WS /northbound`、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（前置鉴权/防 SSRF/禁 HTML `406` + `16KiB` 多路复用流）。
 5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data` + 空闲自动回收）、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
-6. **`packages/gateway-client-runtime`**：客户端 `Effect` `150ms` 亮屏竞速重连 Supervisor、静默连接 RPC Watchdog、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
+6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，`150ms` 亮屏竞速重连）、静默连接 RPC Watchdog、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
 7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
 
 ## 一键运行全量验收
@@ -24,6 +24,6 @@
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-1..S0-4 真三进程 E2E (4/4) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) -> 14/14 PASS
-npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK
+npm test              # S0-1..S0-4 真三进程 E2E (4/4) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 连接 Supervisor (5/5) -> 19/19 PASS
+npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 ```
