@@ -20,6 +20,7 @@ import type {
   PushSignal,
   RenderedApprovalTarget,
   RunPromptDetailView,
+  RunStatus,
   TimelineItemView,
 } from "./contracts.ts";
 
@@ -33,6 +34,54 @@ export interface IssueWsTicketResponse {
   readonly ticket: string;
   readonly expiresAtMs: number;
 }
+
+/** Host 对一条信箱指令的答复。 */
+export type MailboxConsumeOutcome =
+  | {
+      readonly outcome: "committed";
+      readonly status?: RunStatus;
+      readonly resolvedItem?: TimelineItemView;
+    }
+  | { readonly outcome: "recorded_in_timeline"; readonly rejectCode: string }
+  | { readonly outcome: "expired_in_flight" }
+  | { readonly outcome: "history_indeterminate" }
+  | {
+      readonly outcome: "rejected_orphan";
+      readonly rejectCode: string;
+      readonly rejectMessage: string;
+    };
+
+/** `command.submit` 的应答。 */
+export type CommandSubmitResult =
+  | {
+      readonly delivery: "committed";
+      readonly status?: RunStatus;
+      readonly rejectedInTimelineCode?: string;
+      readonly resolvedItem?: TimelineItemView;
+    }
+  | {
+      readonly delivery: "accepted_by_mailbox";
+      readonly mailboxSeq: number;
+      readonly expiresAtMs: number;
+      readonly ledgerStatus?: MailboxLedgerStatus;
+    }
+  | { readonly delivery: "already_settled_tombstone"; readonly outcome: MailboxLedgerStatus };
+
+/** `mailbox.getOutcome` 的应答：区分“从未到达网关”和“结算记录已过保留期”。 */
+export type MailboxCommandOutcomeView =
+  | {
+      readonly found: false;
+      readonly reason: "absent" | "retention_expired";
+      readonly expiredOutcome?: MailboxLedgerStatus;
+      readonly submittedEventLogId?: string | null;
+    }
+  | {
+      readonly found: true;
+      readonly mailboxSeq: number;
+      readonly status: MailboxLedgerStatus;
+      readonly submittedEventLogId: string | null;
+      readonly dispatchedEventLogId: string | null;
+    };
 
 export interface WireErrorPayload {
   readonly code: string;

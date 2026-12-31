@@ -27,12 +27,12 @@ import {
   type SouthboundControlHostToGatewayFrame,
   type SouthboundDataFrame,
   type WireErrorPayload,
-} from "../gateway-contracts/index.ts";
+} from "@starlink/gateway-contracts";
 import {
   BidirectionalHeartbeatMonitor,
   TunnelBackoffController,
   WorkerActiveConnectionFence,
-} from "../tunnel-forward/index.ts";
+} from "@starlink/tunnel-forward";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 

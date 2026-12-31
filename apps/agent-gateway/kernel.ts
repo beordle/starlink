@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   GATEWAY_CONTROL_SCHEMA_SQL,
   GATEWAY_CONTROL_SCHEMA_VERSION,
-} from "../../packages/gateway-contracts/schema.ts";
+} from "@starlink/gateway-contracts/schema";
 import {
   COMMAND_POLICIES,
   PROTOCOL_LIMITS,
@@ -13,25 +13,21 @@ import {
   assertRoutingIdentifierBounds,
   isTerminalMailboxStatus,
   resolveMailboxTransitionRule,
-  validateCompleteExpectedRecoveryScope,
   type AgentAuthorityLease,
   type CommandKind,
-  type CommandReceiptStatus,
-  type ConversationSummaryView,
-  type ExpectedRecoveryScope,
   type MailboxClaim,
   type MailboxCommand,
   type MailboxLedgerStatus,
   type MailboxSettlementTransitionRule,
   type MailboxTransitionRuleId,
-  type MailboxTurnSubmitCommand,
   type PtsCommitBatch,
   type PushSignal,
-  type RunPromptDetailView,
   type RunStatus,
-  type TimelineItemView,
-} from "../../packages/gateway-contracts/contracts.ts";
-import type { AgentHostRuntime } from "../../packages/agent-host-runtime/kernel.ts";
+} from "@starlink/gateway-contracts/contracts";
+import type {
+  CommandSubmitResult,
+  MailboxCommandOutcomeView,
+} from "@starlink/gateway-contracts";
 
 export interface ConnectedDeviceSession {
   readonly deviceId: string;
@@ -59,14 +55,43 @@ export interface ConnectedDeviceSession {
   ) => void;
 }
 
+/** 一条南向连接在网关内的身份；`active` 变为 false 后不再有权领取或结算指令。 */
 export interface AgentConnectionHandle {
   readonly agentId: string;
+  readonly accountId: string;
   readonly connectionGeneration: number;
-  readonly host: AgentHostRuntime;
-  readonly isRemoteAsync?: boolean;
   eventLogId: string;
   headPts: number;
   active: boolean;
+}
+
+/** 已被某条连接认领、等待派发或对账的指令。正文已清除的行（如审批）`command` 为 null，只能对账。 */
+export interface ClaimedMailboxEntry {
+  readonly mailboxSeq: number;
+  readonly clientCommandId: string;
+  readonly commandKind: CommandKind;
+  readonly submittedEventLogId: string | null;
+  readonly dispatchedEventLogId: string | null;
+  readonly createdAtMs: number;
+  readonly commandExpiresAtMs: number;
+  readonly payloadSha256: string;
+  readonly command: MailboxCommand | null;
+}
+
+export interface SubmitMailboxCommandInput {
+  readonly accountId: string;
+  readonly agentId: string;
+  readonly clientCommandId: string;
+  readonly submittedEventLogId: string | null;
+  readonly command: MailboxCommand;
+  readonly clientElapsedMs?: number;
+}
+
+interface AdmittedCommand {
+  readonly rxNowMs: number;
+  readonly payloadSha256: string;
+  readonly commandJson: string;
+  readonly commandExpiresAtMs: number;
 }
 
 export interface SystemPushDelivery {
@@ -132,7 +157,6 @@ export class StatelessAgentGateway {
   >();
   public readonly sentSystemPushes: SystemPushDelivery[] = [];
   private readonly dispatchedPushDedupe = new Set<string>();
-  public dropNextNorthboundForward = false;
   public readonly activeTunnelStreams = new Map<string, Set<number>>();
   private onAgentRevokedCallback?: (agentId: string) => void;
 
@@ -149,45 +173,13 @@ export class StatelessAgentGateway {
   >();
   private wsTicketSeq = 0;
   public readonly publishShedder = new PublishShedder();
-  public pushDispatchNowMs: number | null = null;
   private readonly activeApprovalAgentsByAccount = new Map<string, Set<string>>();
-  private readonly nowFn?: () => number;
-  private clockMs: number;
+  private readonly now: () => number;
 
-  constructor(
-    controlDb?: DatabaseSync,
-    opts?: { now?: () => number; initialNowMs?: number },
-  ) {
+  constructor(controlDb?: DatabaseSync, opts?: { readonly now?: () => number }) {
     this.controlDb = controlDb ?? new DatabaseSync(":memory:");
-    this.nowFn = opts?.now;
-    this.clockMs = opts?.initialNowMs ?? 0;
+    this.now = opts?.now ?? Date.now;
     this.initControlSchema();
-  }
-
-  /**
-   * Authoritative Gateway clock source (v3.5 Probe 07):
-   * NEVER falls back to untrusted client `command.nowMs`!
-   */
-  private resolveGatewayNow(explicitGatewayMs?: number): number {
-    if (explicitGatewayMs !== undefined) {
-      if (explicitGatewayMs > this.clockMs) {
-        this.clockMs = explicitGatewayMs;
-      }
-      return explicitGatewayMs;
-    }
-    if (this.nowFn) {
-      const n = this.nowFn();
-      if (n > this.clockMs) {
-        this.clockMs = n;
-      }
-      return n;
-    }
-    return this.clockMs;
-  }
-
-  peekAuthoritativeNowMs(): number | undefined {
-    if (this.nowFn) return this.resolveGatewayNow();
-    return this.clockMs > 0 ? this.clockMs : undefined;
   }
 
   private initControlSchema(): void {
@@ -218,10 +210,6 @@ export class StatelessAgentGateway {
       this.controlDb.exec("ROLLBACK");
       throw err;
     }
-  }
-
-  simulateRedisMemoryLoss(): void {
-    this.redisGenState.clear();
   }
 
   private ensureAgentRegistered(agentId: string, accountId: string): void {
@@ -366,80 +354,9 @@ export class StatelessAgentGateway {
     }
   }
 
-  connectAgent(host: AgentHostRuntime, gatewayNowMs?: number): AgentConnectionHandle {
-    assertRoutingIdentifierBounds("accountId", host.accountId);
-    assertRoutingIdentifierBounds("agentId", host.agentId);
-    const resolvedNowMs = this.resolveGatewayNow(gatewayNowMs);
-    const preReg = this.controlDb
-      .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
-      .get(host.agentId) as { owner_account_id: string; revoked: number } | undefined;
-    if (preReg && preReg.owner_account_id !== host.accountId) {
-      throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Agent owner mismatch", false);
-    }
-    if (preReg && Number(preReg.revoked) === 1) {
-      throw new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent credential revoked", false);
-    }
-    host.assertAuthorityLeaseValid(resolvedNowMs);
-    this.ensureAgentRegistered(host.agentId, host.accountId);
-    const nextGen = this.allocateConnectionGeneration(host.agentId, host.accountId);
-
-    const old = this.activeAgentRoutes.get(host.agentId);
-    if (old) {
-      old.active = false;
-    }
-
-    const meta = host.syncMeta;
-    const handle: AgentConnectionHandle = {
-      agentId: host.agentId,
-      connectionGeneration: nextGen,
-      host,
-      eventLogId: meta.eventLogId,
-      headPts: meta.lastPts,
-      active: true,
-    };
-    this.activeAgentRoutes.set(host.agentId, handle);
-    this.syncActiveApprovalState(host.accountId, host.agentId, host.hasPendingApprovals());
-
-    host.setListeners({
-      onCommittedBatch: ({ agentId, accountId, eventLogId, prevPts, batch }) => {
-        handle.eventLogId = eventLogId;
-        handle.headPts = batch.pts;
-        this.syncActiveApprovalState(accountId, agentId, host.hasPendingApprovals());
-        if (this.dropNextNorthboundForward) {
-          this.dropNextNorthboundForward = false;
-          return;
-        }
-        this.fanoutBatchToNorthbound({ agentId, accountId, eventLogId, prevPts, batch });
-      },
-      onEventLogRotated: ({ eventLogId, headPts }) => {
-        handle.eventLogId = eventLogId;
-        handle.headPts = headPts;
-        this.reconcileSubscribersAgainstHeadPts(handle);
-      },
-      onPushSignal: (signal) => {
-        this.evaluateAndDispatchPush(signal);
-      },
-    });
-
-    host.flushPendingPublications(resolvedNowMs);
-    this.drainDurableMailboxToOnlineAgent(handle, resolvedNowMs);
-    this.reconcileSubscribersAgainstHeadPts(handle);
-    return handle;
-  }
-
-  disconnectAgent(agentId: string): void {
-    const cur = this.activeAgentRoutes.get(agentId);
-    if (cur) {
-      cur.active = false;
-      cur.host.setListeners({});
-      this.syncActiveApprovalState(cur.host.accountId, agentId, false);
-      this.activeAgentRoutes.delete(agentId);
-    }
-  }
-
   /**
    * Pure read-only command outcome query by `clientCommandId` (`v4.5` Probes A & F + `v4.6` Probes A & E):
-   * - Strict zero-mutation read path: NEVER implicitly registers unknown `agentId` into `agent_registry` and NEVER advances `this.clockMs`.
+   * - Strict zero-mutation read path: NEVER implicitly registers unknown `agentId` into `agent_registry`.
    * - Explicitly distinguishes `reason: "absent"` (never reached Gateway) from `reason: "retention_expired"` (settled tombstone aged past 30d).
    */
   getMailboxCommandOutcome(input: {
@@ -447,23 +364,8 @@ export class StatelessAgentGateway {
     agentId: string;
     clientCommandId: string;
     expectedPayloadSha256?: string;
-    gatewayReceivedAtMs?: number;
-  }):
-    | {
-        readonly found: false;
-        readonly reason: "absent" | "retention_expired";
-        readonly expiredOutcome?: MailboxLedgerStatus;
-        readonly submittedEventLogId?: string | null;
-      }
-    | {
-        readonly found: true;
-        readonly mailboxSeq: number;
-        readonly status: MailboxLedgerStatus;
-        readonly submittedEventLogId: string | null;
-        readonly dispatchedEventLogId: string | null;
-      } {
-    const rxNowMs =
-      input.gatewayReceivedAtMs ?? (this.nowFn ? this.nowFn() : this.clockMs);
+  }): MailboxCommandOutcomeView {
+    const rxNowMs = this.now();
     const reg = this.controlDb
       .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
       .get(input.agentId) as { owner_account_id: string; revoked: number } | undefined;
@@ -522,63 +424,36 @@ export class StatelessAgentGateway {
   }
 
   /**
-   * Unified command submission consulting `COMMAND_POLICIES` SSOT and Gateway authoritative `gatewayReceivedAtMs`!
+   * 所有新指令的唯一准入：标识上限、归属与吊销、幂等摘要、TTL、大小。
+   * 已登记过的同一指令直接返回既有结果；`admitted` 只表示可以登记，尚未写库。
    */
-  submitMailboxCommand(input: {
-    accountId: string;
-    agentId: string;
-    clientCommandId: string;
-    submittedEventLogId: string | null;
-    command: MailboxCommand;
-    gatewayReceivedAtMs?: number;
-    clientElapsedMs?: number;
-  }):
-    | {
-        delivery: "committed";
-        status?: RunStatus;
-        rejectedInTimelineCode?: string;
-        resolvedItem?: TimelineItemView;
-      }
-    | {
-        delivery: "accepted_by_mailbox";
-        mailboxSeq: number;
-        expiresAtMs: number;
-        ledgerStatus?: MailboxLedgerStatus;
-      }
-    | {
-        delivery: "already_settled_tombstone";
-        outcome: MailboxLedgerStatus;
-      } {
+  private admitCommand(
+    input: SubmitMailboxCommandInput,
+  ): { readonly existing: CommandSubmitResult } | { readonly admitted: AdmittedCommand } {
+    const { command } = input;
     assertRoutingIdentifierBounds("accountId", input.accountId);
     assertRoutingIdentifierBounds("agentId", input.agentId);
     assertRoutingIdentifierBounds("clientCommandId", input.clientCommandId);
-    assertRoutingIdentifierBounds("conversationId", input.command.conversationId);
-    if (input.command.kind === "turn.submit") {
-      assertRoutingIdentifierBounds("runId", input.command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-      assertRoutingIdentifierBounds("userItemId", input.command.userItemId);
-      assertRoutingIdentifierBounds("assistantItemId", input.command.assistantItemId);
-    } else if (input.command.kind === "turn.interrupt") {
-      assertRoutingIdentifierBounds("runId", input.command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-    } else if (input.command.kind === "interaction.resolve") {
-      assertRoutingIdentifierBounds("itemId", input.command.itemId);
-      assertRoutingIdentifierBounds("interactionId", input.command.interactionId);
+    assertRoutingIdentifierBounds("conversationId", command.conversationId);
+    if (command.kind === "turn.submit") {
+      assertRoutingIdentifierBounds("runId", command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
+      assertRoutingIdentifierBounds("userItemId", command.userItemId);
+      assertRoutingIdentifierBounds("assistantItemId", command.assistantItemId);
+    } else if (command.kind === "turn.interrupt") {
+      assertRoutingIdentifierBounds("runId", command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
+    } else if (command.kind === "interaction.resolve") {
+      assertRoutingIdentifierBounds("itemId", command.itemId);
+      assertRoutingIdentifierBounds("interactionId", command.interactionId);
     } else if (
-      input.command.kind === "conversation.create" &&
-      input.command.providerInstanceId !== undefined
+      command.kind === "conversation.create" &&
+      command.providerInstanceId !== undefined
     ) {
-      assertRoutingIdentifierBounds("providerInstanceId", input.command.providerInstanceId);
+      assertRoutingIdentifierBounds("providerInstanceId", command.providerInstanceId);
     }
-    const rxNowMs = this.resolveGatewayNow(input.gatewayReceivedAtMs);
-    const rxClockSampleMs = this.nowFn ? this.nowFn() : undefined;
-    const payloadSha256 = computeCommandPayloadSha256(input.command);
 
     const reg = this.controlDb
-      .prepare(
-        "SELECT owner_account_id, host_mode, revoked FROM agent_registry WHERE agent_id = ?",
-      )
-      .get(input.agentId) as
-      | { owner_account_id: string; host_mode: string; revoked: number }
-      | undefined;
+      .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
+      .get(input.agentId) as { owner_account_id: string; revoked: number } | undefined;
     if (reg && reg.owner_account_id !== input.accountId) {
       throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false);
     }
@@ -586,395 +461,241 @@ export class StatelessAgentGateway {
       throw new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent has been revoked", false);
     }
 
-    // Check single-table `mailbox_commands` ledger FIRST for settled tombstones (`cancelled | committed | expired | rejected`) & payload hash!
-    const existingLedger = this.controlDb
+    const rxNowMs = this.now();
+    const payloadSha256 = computeCommandPayloadSha256(command);
+    const ledger = this.controlDb
       .prepare(
-        "SELECT mailbox_seq, payload_sha256, submitted_event_log_id, status, command_expires_at_ms, tombstone_expires_at_ms FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ?",
+        "SELECT mailbox_seq, payload_sha256, status, command_expires_at_ms, tombstone_expires_at_ms FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ?",
       )
       .get(input.agentId, input.clientCommandId) as
       | {
           mailbox_seq: number;
           payload_sha256: string;
-          submitted_event_log_id: string | null;
           status: MailboxLedgerStatus;
           command_expires_at_ms: number;
           tombstone_expires_at_ms: number;
         }
       | undefined;
-
-    let shouldRecycleExpiredSettledTombstone = false;
-    if (existingLedger) {
-      const isSettledTombstone = isTerminalMailboxStatus(existingLedger.status);
-      // v4.3 Probe B Fix: Unsettled (`pending | claimed | dispatched_unconfirmed`) rows MUST NEVER be purged by `tombstone_expires_at_ms`!
-      // Only already-settled terminal tombstones past their 30d retention window are eligible for recycling, and ONLY after new request admission succeeds!
-      if (!isSettledTombstone || rxNowMs <= Number(existingLedger.tombstone_expires_at_ms)) {
-        if (
-          existingLedger.payload_sha256 !== "" &&
-          existingLedger.payload_sha256 !== payloadSha256
-        ) {
-          throw new ProtocolInvariantError(
-            "COMMAND_ID_PAYLOAD_MISMATCH",
-            `ClientCommandId ${input.clientCommandId} reused with mutated semantic payload`,
-            false,
-          );
-        }
-        if (isSettledTombstone) {
-          return {
-            delivery: "already_settled_tombstone",
-            outcome: existingLedger.status,
-          };
-        }
-        return {
-          delivery: "accepted_by_mailbox",
-          mailboxSeq: Number(existingLedger.mailbox_seq),
-          expiresAtMs: Number(existingLedger.command_expires_at_ms),
-          ledgerStatus: existingLedger.status,
-        };
+    // 未结算的行永不因墓碑到期而回收；只有超过保留期的终态墓碑才允许同一 ID 重新登记（T91）。
+    if (
+      ledger &&
+      (!isTerminalMailboxStatus(ledger.status) || rxNowMs <= Number(ledger.tombstone_expires_at_ms))
+    ) {
+      if (ledger.payload_sha256 !== "" && ledger.payload_sha256 !== payloadSha256) {
+        throw new ProtocolInvariantError(
+          "COMMAND_ID_PAYLOAD_MISMATCH",
+          `ClientCommandId ${input.clientCommandId} reused with mutated semantic payload`,
+          false,
+        );
       }
-      shouldRecycleExpiredSettledTombstone = true;
+      return {
+        existing: isTerminalMailboxStatus(ledger.status)
+          ? { delivery: "already_settled_tombstone", outcome: ledger.status }
+          : {
+              delivery: "accepted_by_mailbox",
+              mailboxSeq: Number(ledger.mailbox_seq),
+              expiresAtMs: Number(ledger.command_expires_at_ms),
+              ledgerStatus: ledger.status,
+            },
+      };
     }
 
-    const policy = COMMAND_POLICIES[input.command.kind];
+    const policy = COMMAND_POLICIES[command.kind];
     const budget = computeCommandExecutionBudget(policy, rxNowMs, input.clientElapsedMs);
     if (budget.hasFiniteTtl && budget.isExpired) {
       throw new ProtocolInvariantError(
         "MAILBOX_COMMAND_TTL_EXPIRED",
-        `Command ${input.command.kind} already exceeded its ${policy.offlineAllowed ? policy.ttlMs : 0}ms end-to-end TTL before reaching Gateway`,
+        `Command ${command.kind} already exceeded its end-to-end TTL before reaching Gateway`,
         false,
       );
     }
-
-    const tombstoneExpiresAtMs = rxNowMs + PROTOCOL_LIMITS.COMMAND_RECEIPT_RETENTION_MS;
-    const active = this.activeAgentRoutes.get(input.agentId);
-    if (active && active.active && !active.isRemoteAsync) {
-      // Drain any previously queued/claimed Mailbox entries FIRST to guarantee strict FIFO ordering! (v3.7 P0-5)
-      if (this.getPendingMailboxCount(input.agentId) > 0) {
-        this.drainDurableMailboxToOnlineAgent(active, rxNowMs);
-      }
-      if (this.getPendingMailboxCount(input.agentId) === 0) {
-        const onlineCommandJson = JSON.stringify(input.command);
-        if (
-          Buffer.byteLength(onlineCommandJson, "utf8") > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES
-        ) {
-          throw new ProtocolInvariantError("MAILBOX_COMMAND_TOO_LARGE", "Exceeds 16KiB");
-        }
-        const preRule = resolveMailboxTransitionRule("preregister_online_claimed", {
-          fromStatus: "(new_online)",
-          offlineAllowed: policy.offlineAllowed,
-          currentCommandJson: onlineCommandJson,
-        });
-        if (preRule.target === "(deleted)") {
-          throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
-        }
-
-        // Pre-register online command with explicit `(preClaimId, active.connectionGeneration, authorityEpoch)` BEFORE invoking Agent.
-        // All subsequent settlements/errors MUST route through the single `settleMailboxByClaim` CAS entrypoint so a late callback
-        // from an old connection can NEVER overwrite a newer connection's terminal settlement! (v3.9 MailboxSettlement SSOT)
-        let preSeq = 0;
-        let preEpoch = 0;
-        // v4.7 Probes D & D2: Always stamp `dispatched_event_log_id` from the Host's confirmed live `eventLogId` (never from stale pre-heartbeat cache or client `submittedEventLogId`)!
-        active.eventLogId = active.host.syncMeta.eventLogId;
-        const dispatchedEventLogId = active.eventLogId;
-        const preClaimId = `online_${input.agentId}_${active.connectionGeneration}_${rxNowMs}_${input.clientCommandId}`;
-        this.controlDb.exec("BEGIN IMMEDIATE");
-        try {
-          this.ensureAgentRegistered(input.agentId, input.accountId);
-          if (shouldRecycleExpiredSettledTombstone) {
-            this.controlDb
-              .prepare(
-                "DELETE FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ? AND status IN ('committed', 'cancelled', 'expired', 'rejected', 'indeterminate')",
-              )
-              .run(input.agentId, input.clientCommandId);
-            shouldRecycleExpiredSettledTombstone = false;
-          }
-          const seqRow = this.controlDb
-            .prepare(
-              "SELECT COALESCE(MAX(mailbox_seq), 0) AS max_seq FROM mailbox_commands WHERE agent_id = ?",
-            )
-            .get(input.agentId) as { max_seq: number };
-          preSeq = Number(seqRow.max_seq) + 1;
-          const regEpoch = this.controlDb
-            .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
-            .get(input.agentId) as { authority_epoch: number };
-          preEpoch = Number(regEpoch.authority_epoch);
-          this.controlDb
-            .prepare(
-              `INSERT INTO mailbox_commands
-               (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, payload_sha256, submitted_event_log_id, dispatched_event_log_id, command_json, status, claim_id, claim_conn_gen, claim_authority_epoch, claim_expires_at_ms, created_at_ms, command_expires_at_ms, tombstone_expires_at_ms)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              input.agentId,
-              preSeq,
-              input.accountId,
-              input.command.conversationId,
-              input.clientCommandId,
-              input.command.kind,
-              payloadSha256,
-              input.submittedEventLogId,
-              dispatchedEventLogId,
-              preRule.nextCommandJson,
-              preRule.target,
-              preClaimId,
-              active.connectionGeneration,
-              preEpoch,
-              rxNowMs + 30_000,
-              rxNowMs,
-              budget.commandExpiresAtMs,
-              tombstoneExpiresAtMs,
-            );
-          this.controlDb.exec("COMMIT");
-        } catch (err) {
-          this.controlDb.exec("ROLLBACK");
-          throw err;
-        }
-
-        const expectedClaim = {
-          claimId: preClaimId,
-          connectionGeneration: active.connectionGeneration,
-          authorityEpoch: preEpoch,
-        };
-
-        // v4.3 Probe C Fix: Deduct any backlog-draining wait time measured on Gateway's clock source against `budget.commandExpiresAtMs` at dispatch!
-        const onlineWaitedMs =
-          rxClockSampleMs !== undefined && this.nowFn
-            ? Math.max(0, this.nowFn() - rxClockSampleMs)
-            : 0;
-        const dispatchNowMs = rxNowMs + onlineWaitedMs;
-        const ttlExpiredAtDispatch =
-          budget.hasFiniteTtl && budget.commandExpiresAtMs < dispatchNowMs;
-        const remainingBudgetAtDispatch = budget.hasFiniteTtl
-          ? ttlExpiredAtDispatch
-            ? 0
-            : Math.max(0, budget.commandExpiresAtMs - dispatchNowMs)
-          : undefined;
-
-        let res: ReturnType<AgentHostRuntime["consumeMailboxCommand"]>;
-        try {
-          const claimDispatchedAtMonotonicMs = active.host.nowMonotonicMs();
-          res = active.host.consumeMailboxCommand({
-            clientCommandId: input.clientCommandId,
-            submittedEventLogId: input.submittedEventLogId,
-            dispatchedEventLogId,
-            expectedHostEventLogId: dispatchedEventLogId,
-            commandCreatedAtMs: rxNowMs,
-            ttlExpiredAtGateway: ttlExpiredAtDispatch,
-            claimNowMs: dispatchNowMs,
-            remainingBudgetMs: remainingBudgetAtDispatch,
-            monotonicElapsedSinceClaimMs: 0,
-            claimDispatchedAtMonotonicMs,
-            command: input.command,
-          });
-        } catch (err) {
-          if (err instanceof ProtocolInvariantError) {
-            if (err.code === "COMMAND_COMMIT_ELIGIBILITY_CLOSED") {
-              const curRow = this.controlDb
-                .prepare(
-                  "SELECT status FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?",
-                )
-                .get(input.agentId, preSeq) as { status: MailboxLedgerStatus } | undefined;
-              if (curRow && isTerminalMailboxStatus(curRow.status)) {
-                return { delivery: "already_settled_tombstone", outcome: curRow.status };
-              }
-              const fence = active.host.reconcileOrCloseCommandEligibility({
-                principalId: input.accountId,
-                commandId: input.clientCommandId,
-                submittedEventLogId: input.submittedEventLogId,
-                dispatchedEventLogId,
-                commandCreatedAtMs: rxNowMs,
-                payloadSha256,
-                nowMs: dispatchNowMs,
-              });
-              const closedOutcome =
-                fence.status === "indeterminate_closed"
-                  ? ({ outcome: "history_indeterminate" } as const)
-                  : fence.status === "committed"
-                    ? ({ outcome: "committed" } as const)
-                    : ({ outcome: "expired_in_flight" } as const);
-              const closedSettle = this.settleMailboxByClaim({
-                agentId: input.agentId,
-                mailboxSeq: preSeq,
-                expectedClaim,
-                transition: { kind: "outcome", outcome: closedOutcome },
-                nowMs: rxNowMs,
-                strictClaimMatch: false,
-              });
-              return {
-                delivery: "already_settled_tombstone",
-                outcome: closedSettle.currentStatus,
-              };
-            }
-            this.settleMailboxByClaim({
-              agentId: input.agentId,
-              mailboxSeq: preSeq,
-              expectedClaim,
-              transition: { kind: "abort_pre_registered_online_rejection" },
-              nowMs: rxNowMs,
-              strictClaimMatch: false,
-            });
-          } else {
-            this.settleMailboxByClaim({
-              agentId: input.agentId,
-              mailboxSeq: preSeq,
-              expectedClaim,
-              transition: {
-                kind: "mark_dispatched_unconfirmed",
-                keepCommandJson: policy.offlineAllowed,
-              },
-              nowMs: rxNowMs,
-              strictClaimMatch: false,
-            });
-          }
-          throw err;
-        }
-
-        if (res.outcome === "rejected_orphan") {
-          const settled = this.settleMailboxByClaim({
-            agentId: input.agentId,
-            mailboxSeq: preSeq,
-            expectedClaim,
-            transition: policy.offlineAllowed
-              ? { kind: "outcome", outcome: res }
-              : { kind: "abort_pre_registered_online_rejection" },
-            nowMs: rxNowMs,
-            strictClaimMatch: false,
-          });
-          if (policy.offlineAllowed && settled.applied) {
-            this.broadcastMailboxUpdated(input.accountId, input.agentId);
-          }
-          if (!settled.applied && isTerminalMailboxStatus(settled.currentStatus)) {
-            return { delivery: "already_settled_tombstone", outcome: settled.currentStatus };
-          }
-          throw new ProtocolInvariantError(res.rejectCode, res.rejectMessage, false);
-        }
-
-        const settled = this.settleMailboxByClaim({
-          agentId: input.agentId,
-          mailboxSeq: preSeq,
-          expectedClaim,
-          transition: { kind: "outcome", outcome: res },
-          nowMs: rxNowMs,
-          strictClaimMatch: false,
-        });
-        if (settled.currentStatus !== "committed") {
-          return { delivery: "already_settled_tombstone", outcome: settled.currentStatus };
-        }
-
-        return {
-          delivery: "committed",
-          status: res.outcome === "committed" ? res.status : undefined,
-          ...(res.outcome === "committed" && res.resolvedItem !== undefined
-            ? { resolvedItem: res.resolvedItem }
-            : {}),
-          ...(res.outcome === "recorded_in_timeline"
-            ? { rejectedInTimelineCode: res.rejectCode }
-            : {}),
-        };
-      }
-    }
-
-    // Consult single SSOT `COMMAND_POLICIES[command.kind]` for offline admission & TTL!
-    if (!policy.offlineAllowed) {
-      throw new ProtocolInvariantError(
-        "OFFLINE_COMMAND_KIND_FORBIDDEN",
-        `${input.command.kind} is disallowed offline by COMMAND_POLICIES`,
-        false,
-      );
-    }
-
-    if (
-      (reg?.host_mode ?? "local_hosted") === "local_hosted" &&
-      input.command.kind === "turn.submit" &&
-      input.command.hasPendingLocalAttachment === true
-    ) {
-      throw new ProtocolInvariantError(
-        "OFFLINE_LOCAL_ATTACHMENT_UNSUPPORTED",
-        "Local-Hosted Agent is offline; local attachments cannot enter text mailbox without cloud staging",
-        false,
-      );
-    }
-
-    const commandJson = JSON.stringify(input.command);
+    const commandJson = JSON.stringify(command);
     if (Buffer.byteLength(commandJson, "utf8") > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
       throw new ProtocolInvariantError("MAILBOX_COMMAND_TOO_LARGE", "Exceeds 16KiB");
     }
+    return {
+      admitted: {
+        rxNowMs,
+        payloadSha256,
+        commandJson,
+        commandExpiresAtMs: budget.commandExpiresAtMs,
+      },
+    };
+  }
 
-    const offRule = resolveMailboxTransitionRule("enqueue_offline_pending", {
-      fromStatus: "(new_offline)",
-      offlineAllowed: policy.offlineAllowed,
-      currentCommandJson: commandJson,
-    });
-    if (offRule.target === "(deleted)") {
-      throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
-    }
-    const commandExpiresAtMs = budget.commandExpiresAtMs;
-
+  /** 在一个写事务内分配 `mailbox_seq` 并登记新行；`claim` 非空时该行直接归属当前连接。 */
+  private insertCommand(
+    input: SubmitMailboxCommandInput,
+    admitted: AdmittedCommand,
+    row: {
+      readonly status: MailboxLedgerStatus;
+      readonly commandJson: string | null;
+      readonly claim: {
+        readonly claimId: string;
+        readonly connectionGeneration: number;
+        readonly leaseExpiresAtMs: number;
+      } | null;
+    },
+  ): { readonly mailboxSeq: number; readonly authorityEpoch: number } {
     this.controlDb.exec("BEGIN IMMEDIATE");
-    let mailboxSeq = 0;
     try {
       this.ensureAgentRegistered(input.agentId, input.accountId);
-      if (shouldRecycleExpiredSettledTombstone) {
-        this.controlDb
-          .prepare(
-            "DELETE FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ? AND status IN ('committed', 'cancelled', 'expired', 'rejected', 'indeterminate')",
-          )
-          .run(input.agentId, input.clientCommandId);
-        shouldRecycleExpiredSettledTombstone = false;
-      }
-      const seqRow = this.controlDb
+      this.controlDb
         .prepare(
-          "SELECT COALESCE(MAX(mailbox_seq), 0) AS max_seq FROM mailbox_commands WHERE agent_id = ?",
+          `DELETE FROM mailbox_commands
+           WHERE agent_id = ? AND client_command_id = ? AND tombstone_expires_at_ms < ?
+             AND status IN ('committed', 'cancelled', 'expired', 'rejected', 'indeterminate')`,
         )
-        .get(input.agentId) as { max_seq: number };
-      mailboxSeq = Number(seqRow.max_seq) + 1;
+        .run(input.agentId, input.clientCommandId, admitted.rxNowMs);
+      const { next_seq } = this.controlDb
+        .prepare(
+          "SELECT COALESCE(MAX(mailbox_seq), 0) + 1 AS next_seq FROM mailbox_commands WHERE agent_id = ?",
+        )
+        .get(input.agentId) as { next_seq: number };
+      const { authority_epoch } = this.controlDb
+        .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
+        .get(input.agentId) as { authority_epoch: number };
       this.controlDb
         .prepare(
           `INSERT INTO mailbox_commands
-           (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, payload_sha256, submitted_event_log_id, command_json, status, created_at_ms, command_expires_at_ms, tombstone_expires_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, payload_sha256, submitted_event_log_id, command_json, status, claim_id, claim_conn_gen, claim_authority_epoch, claim_expires_at_ms, created_at_ms, command_expires_at_ms, tombstone_expires_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.agentId,
-          mailboxSeq,
+          Number(next_seq),
           input.accountId,
           input.command.conversationId,
           input.clientCommandId,
           input.command.kind,
-          payloadSha256,
+          admitted.payloadSha256,
           input.submittedEventLogId,
-          offRule.nextCommandJson,
-          offRule.target,
-          rxNowMs,
-          commandExpiresAtMs,
-          tombstoneExpiresAtMs,
+          row.commandJson,
+          row.status,
+          row.claim?.claimId ?? null,
+          row.claim?.connectionGeneration ?? null,
+          row.claim ? Number(authority_epoch) : null,
+          row.claim?.leaseExpiresAtMs ?? null,
+          admitted.rxNowMs,
+          admitted.commandExpiresAtMs,
+          admitted.rxNowMs + PROTOCOL_LIMITS.COMMAND_RECEIPT_RETENTION_MS,
         );
       this.controlDb.exec("COMMIT");
+      return { mailboxSeq: Number(next_seq), authorityEpoch: Number(authority_epoch) };
     } catch (err) {
       this.controlDb.exec("ROLLBACK");
       throw err;
     }
-    this.broadcastMailboxUpdated(input.accountId, input.agentId);
-    return { delivery: "accepted_by_mailbox", mailboxSeq, expiresAtMs: commandExpiresAtMs };
   }
 
-  submitTurnCommand(input: {
-    accountId: string;
-    agentId: string;
-    clientCommandId: string;
-    submittedEventLogId: string | null;
-    command: MailboxTurnSubmitCommand;
-    gatewayReceivedAtMs?: number;
-  }) {
-    const res = this.submitMailboxCommand(input);
-    return res.delivery === "committed"
-      ? { delivery: "committed" as const, status: res.status ?? ("queued" as RunStatus) }
-      : res;
+  /** Agent 不在线：按离线策略把指令写入信箱，等待其上线后领取。 */
+  enqueueMailboxCommand(input: SubmitMailboxCommandInput): CommandSubmitResult {
+    const admission = this.admitCommand(input);
+    if ("existing" in admission) return admission.existing;
+    const { admitted } = admission;
+
+    const { command } = input;
+    if (!COMMAND_POLICIES[command.kind].offlineAllowed) {
+      throw new ProtocolInvariantError(
+        "OFFLINE_COMMAND_KIND_FORBIDDEN",
+        `${command.kind} is disallowed offline by COMMAND_POLICIES`,
+        false,
+      );
+    }
+    if (command.kind === "turn.submit" && command.hasPendingLocalAttachment === true) {
+      const reg = this.controlDb
+        .prepare("SELECT host_mode FROM agent_registry WHERE agent_id = ?")
+        .get(input.agentId) as { host_mode: string } | undefined;
+      if ((reg?.host_mode ?? "local_hosted") === "local_hosted") {
+        throw new ProtocolInvariantError(
+          "OFFLINE_LOCAL_ATTACHMENT_UNSUPPORTED",
+          "Local-Hosted Agent is offline; local attachments cannot enter text mailbox without cloud staging",
+          false,
+        );
+      }
+    }
+    const rule = resolveMailboxTransitionRule("enqueue_offline_pending", {
+      fromStatus: "(new_offline)",
+      offlineAllowed: true,
+      currentCommandJson: admitted.commandJson,
+    });
+    if (rule.target === "(deleted)") {
+      throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
+    }
+    const { mailboxSeq } = this.insertCommand(input, admitted, {
+      status: rule.target,
+      commandJson: rule.nextCommandJson,
+      claim: null,
+    });
+    this.broadcastMailboxUpdated(input.accountId, input.agentId);
+    return {
+      delivery: "accepted_by_mailbox",
+      mailboxSeq,
+      expiresAtMs: admitted.commandExpiresAtMs,
+    };
+  }
+
+  /** Agent 在线：登记指令并直接归属当前连接，由调用方立即派发。 */
+  claimNewMailboxCommand(
+    handle: AgentConnectionHandle,
+    input: SubmitMailboxCommandInput,
+    leaseMs: number,
+  ):
+    | { readonly existing: CommandSubmitResult }
+    | { readonly claim: MailboxClaim; readonly entry: ClaimedMailboxEntry } {
+    this.assertCurrentConnection(handle);
+    const admission = this.admitCommand(input);
+    if ("existing" in admission) return admission;
+    const { admitted } = admission;
+
+    const rule = resolveMailboxTransitionRule("preregister_online_claimed", {
+      fromStatus: "(new_online)",
+      offlineAllowed: COMMAND_POLICIES[input.command.kind].offlineAllowed,
+      currentCommandJson: admitted.commandJson,
+    });
+    if (rule.target === "(deleted)") {
+      throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
+    }
+    const lease = {
+      claimId: `online_${input.agentId}_${handle.connectionGeneration}_${admitted.rxNowMs}_${input.clientCommandId}`,
+      connectionGeneration: handle.connectionGeneration,
+      leaseExpiresAtMs: admitted.rxNowMs + leaseMs,
+    };
+    const { mailboxSeq, authorityEpoch } = this.insertCommand(input, admitted, {
+      status: rule.target,
+      commandJson: rule.nextCommandJson,
+      claim: lease,
+    });
+    return {
+      claim: { ...lease, authorityEpoch },
+      entry: {
+        mailboxSeq,
+        clientCommandId: input.clientCommandId,
+        commandKind: input.command.kind,
+        submittedEventLogId: input.submittedEventLogId,
+        dispatchedEventLogId: null,
+        createdAtMs: admitted.rxNowMs,
+        commandExpiresAtMs: admitted.commandExpiresAtMs,
+        payloadSha256: admitted.payloadSha256,
+        command: input.command,
+      },
+    };
+  }
+
+  private assertCurrentConnection(handle: AgentConnectionHandle): void {
+    const cur = this.activeAgentRoutes.get(handle.agentId);
+    if (!cur || !handle.active || cur.connectionGeneration !== handle.connectionGeneration) {
+      throw new ProtocolInvariantError(
+        "STALE_CONNECTION_GENERATION",
+        `Connection gen ${handle.connectionGeneration} superseded by ${cur?.connectionGeneration ?? "none"}`,
+        true,
+      );
+    }
   }
 
   listMailboxEntries(
     accountId: string,
     agentId: string,
-    gatewayNowMs?: number,
   ): {
     mailboxSeq: number;
     conversationId: string;
@@ -984,7 +705,7 @@ export class StatelessAgentGateway {
     rejectMessage: string | null;
     command: MailboxCommand;
   }[] {
-    const evalNowMs = this.resolveGatewayNow(gatewayNowMs);
+    const evalNowMs = this.now();
     const rows = this.controlDb
       .prepare(
         `SELECT * FROM mailbox_commands
@@ -1203,56 +924,6 @@ export class StatelessAgentGateway {
     }
   }
 
-  convergeIndeterminateMailboxWithCommitProof(
-    handle: AgentConnectionHandle,
-    clientCommandId: string,
-  ): { converged: boolean; status: MailboxLedgerStatus | null } {
-    const cur = this.activeAgentRoutes.get(handle.agentId);
-    if (!cur || !handle.active || cur.connectionGeneration !== handle.connectionGeneration) {
-      throw new ProtocolInvariantError("STALE_CONNECTION_GENERATION", "Stale connection", true);
-    }
-    handle.eventLogId = handle.host.syncMeta.eventLogId;
-    const row = this.controlDb
-      .prepare(
-        "SELECT mailbox_seq, account_id, command_kind, command_json, payload_sha256, status FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ?",
-      )
-      .get(handle.agentId, clientCommandId) as
-      | {
-          mailbox_seq: number;
-          account_id: string;
-          command_kind: CommandKind;
-          command_json: string | null;
-          payload_sha256: string;
-          status: MailboxLedgerStatus;
-        }
-      | undefined;
-    if (!row) return { converged: false, status: null };
-    if (row.status !== "indeterminate") return { converged: false, status: row.status };
-    const verifiedCommitted = handle.host.hasCommandReceipt(
-      row.account_id,
-      clientCommandId,
-      row.payload_sha256 || undefined,
-    );
-    if (!verifiedCommitted) {
-      return { converged: false, status: "indeterminate" };
-    }
-    const resolved = resolveMailboxTransitionRule("converge_indeterminate_with_commit_proof", {
-      fromStatus: row.status,
-      offlineAllowed: COMMAND_POLICIES[row.command_kind].offlineAllowed,
-      currentCommandJson: row.command_json,
-    });
-    if (resolved.target === "(deleted)") {
-      throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
-    }
-    this.controlDb
-      .prepare(
-        "UPDATE mailbox_commands SET status = ?, command_json = ? WHERE agent_id = ? AND mailbox_seq = ? AND status = 'indeterminate'",
-      )
-      .run(resolved.target, resolved.nextCommandJson, handle.agentId, row.mailbox_seq);
-    this.broadcastMailboxUpdated(row.account_id, handle.agentId);
-    return { converged: true, status: resolved.target };
-  }
-
   cancelMailboxCommand(accountId: string, agentId: string, clientCommandId: string): boolean {
     this.controlDb.exec("BEGIN IMMEDIATE");
     try {
@@ -1308,36 +979,10 @@ export class StatelessAgentGateway {
 
   claimMailboxBatch(
     handle: AgentConnectionHandle,
-    gatewayClaimNowMs: number,
-    leaseMs = 30_000,
-  ): {
-    claim: MailboxClaim;
-    entries: {
-      mailboxSeq: number;
-      clientCommandId: string;
-      submittedEventLogId: string | null;
-      dispatchedEventLogId: string | null;
-      createdAtMs: number;
-      commandExpiresAtMs: number;
-      ttlExpiredAtGateway: boolean;
-      remainingBudgetMs: number;
-      command: MailboxCommand;
-    }[];
-    reconcileReceiptOnlyEntries: {
-      mailboxSeq: number;
-      accountId: string;
-      clientCommandId: string;
-      submittedEventLogId: string | null;
-      dispatchedEventLogId: string | null;
-      createdAtMs: number;
-      payloadSha256: string;
-    }[];
-  } {
-    const cur = this.activeAgentRoutes.get(handle.agentId);
-    if (!cur || !handle.active || cur.connectionGeneration !== handle.connectionGeneration) {
-      throw new ProtocolInvariantError("STALE_CONNECTION_GENERATION", "Stale connection", true);
-    }
-    handle.eventLogId = handle.host.syncMeta.eventLogId;
+    leaseMs: number,
+  ): { readonly claim: MailboxClaim; readonly entries: readonly ClaimedMailboxEntry[] } {
+    this.assertCurrentConnection(handle);
+    const gatewayClaimNowMs = this.now();
     const reg = this.controlDb
       .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
       .get(handle.agentId) as { authority_epoch: number };
@@ -1349,15 +994,14 @@ export class StatelessAgentGateway {
     };
 
     // v4.0 Two-Phase Evidence-Based Claim-and-Settle (`Probe B` & `T52`):
-    // 1. Gateway NEVER queries `handle.host` inside its DB transaction!
+    // 1. Gateway NEVER queries the Host inside its DB transaction!
     // 2. Actively in-flight deliveries on the current live `(connectionGeneration, authorityEpoch)` with unexpired `claim_expires_at_ms`
     //    are NEVER reclaimed or expired mid-flight (`Probe B`)!
     // 3. Only orphaned `dispatched_unconfirmed` rows or superseded/expired `claimed` rows (including redacted `command_json IS NULL`
     //    approvals whose prior attempt is provably no longer in flight) are leased under `claim`, then reconciled/consumed outside DB TX
     //    and settled exclusively via `settleMailboxByClaim`!
     this.controlDb.exec("BEGIN IMMEDIATE");
-    const replayRows: Record<string, unknown>[] = [];
-    const reconcileOnlyRows: Record<string, unknown>[] = [];
+    const claimedRows: Record<string, unknown>[] = [];
     try {
       const openRows = this.controlDb
         .prepare(
@@ -1378,18 +1022,14 @@ export class StatelessAgentGateway {
               (Number(r.claim_authority_epoch ?? 0) === claim.authorityEpoch &&
                 Number(r.claim_conn_gen ?? 0) < handle.connectionGeneration)));
         if (st === "pending" || isReclaimableClaim) {
-          if (r.command_json === null) {
-            reconcileOnlyRows.push(r);
-          } else {
-            replayRows.push(r);
-          }
+          claimedRows.push(r);
         } else {
           // Stop at the first actively-held in-flight claim so concurrent heartbeats or newer `pending` rows NEVER jump ahead!
           break;
         }
       }
 
-      for (const r of [...reconcileOnlyRows, ...replayRows]) {
+      for (const r of claimedRows) {
         const claimRule = resolveMailboxTransitionRule("claim_open_batch", {
           fromStatus: String(r.status) as MailboxLedgerStatus,
           offlineAllowed: COMMAND_POLICIES[String(r.command_kind) as CommandKind].offlineAllowed,
@@ -1426,39 +1066,25 @@ export class StatelessAgentGateway {
       throw err;
     }
 
-    if (replayRows.length > 0 || reconcileOnlyRows.length > 0) {
-      this.broadcastMailboxUpdated(handle.host.accountId, handle.agentId);
+    if (claimedRows.length > 0) {
+      this.broadcastMailboxUpdated(handle.accountId, handle.agentId);
     }
 
     return {
       claim,
-      entries: replayRows.map((r) => {
-        const expiresAt = Number(r.command_expires_at_ms);
-        const ttlExpiredAtGateway = expiresAt < gatewayClaimNowMs;
-        return {
-          mailboxSeq: Number(r.mailbox_seq),
-          clientCommandId: String(r.client_command_id),
-          submittedEventLogId:
-            r.submitted_event_log_id === null ? null : String(r.submitted_event_log_id),
-          dispatchedEventLogId:
-            r.dispatched_event_log_id === null ? null : String(r.dispatched_event_log_id),
-          createdAtMs: Number(r.created_at_ms ?? 0),
-          commandExpiresAtMs: expiresAt,
-          ttlExpiredAtGateway,
-          remainingBudgetMs: ttlExpiredAtGateway ? 0 : Math.max(0, expiresAt - gatewayClaimNowMs),
-          command: JSON.parse(String(r.command_json)) as MailboxCommand,
-        };
-      }),
-      reconcileReceiptOnlyEntries: reconcileOnlyRows.map((r) => ({
+      entries: claimedRows.map((r) => ({
         mailboxSeq: Number(r.mailbox_seq),
-        accountId: String(r.account_id),
         clientCommandId: String(r.client_command_id),
+        commandKind: String(r.command_kind) as CommandKind,
         submittedEventLogId:
           r.submitted_event_log_id === null ? null : String(r.submitted_event_log_id),
         dispatchedEventLogId:
           r.dispatched_event_log_id === null ? null : String(r.dispatched_event_log_id),
         createdAtMs: Number(r.created_at_ms ?? 0),
+        commandExpiresAtMs: Number(r.command_expires_at_ms),
         payloadSha256: String(r.payload_sha256 ?? ""),
+        command:
+          r.command_json === null ? null : (JSON.parse(String(r.command_json)) as MailboxCommand),
       })),
     };
   }
@@ -1476,11 +1102,7 @@ export class StatelessAgentGateway {
       mailboxSeq: number;
     },
   ): { dispatchedEventLogId: string; liveHostEventLogId: string } {
-    const cur = this.activeAgentRoutes.get(handle.agentId);
-    if (!cur || !handle.active || cur.connectionGeneration !== handle.connectionGeneration) {
-      throw new ProtocolInvariantError("STALE_CONNECTION_GENERATION", "Stale connection", true);
-    }
-    handle.eventLogId = handle.host.syncMeta.eventLogId;
+    this.assertCurrentConnection(handle);
     const liveHostEventLogId = handle.eventLogId;
     this.controlDb.exec("BEGIN IMMEDIATE");
     try {
@@ -1526,99 +1148,6 @@ export class StatelessAgentGateway {
     }
   }
 
-  getRunPromptDetailViaGateway(input: {
-    accountId: string;
-    agentId: string;
-    conversationId: string;
-    runId: string;
-  }): RunPromptDetailView {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    assertRoutingIdentifierBounds("conversationId", input.conversationId);
-    assertRoutingIdentifierBounds("runId", input.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-    return this.routeToActiveAgent(input.accountId, input.agentId, (host) =>
-      host.getRunPromptDetail({
-        principalId: input.accountId,
-        conversationId: input.conversationId,
-        runId: input.runId,
-      }),
-    );
-  }
-
-  getConversationRecoveryScopeViaGateway(input: {
-    accountId: string;
-    agentId: string;
-    conversationId: string;
-  }): ExpectedRecoveryScope {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    assertRoutingIdentifierBounds("conversationId", input.conversationId);
-    return this.routeToActiveAgent(input.accountId, input.agentId, (host) =>
-      host.getConversationRecoveryScope(input.conversationId),
-    );
-  }
-
-  resumeConversationQueueViaGateway(input: {
-    accountId: string;
-    agentId: string;
-    commandId: string;
-    conversationId: string;
-    expectedRecovery?: ExpectedRecoveryScope;
-    targetAttemptId?: string;
-    expectedHandoffGeneration?: number;
-    nowMs: number;
-  }): ConversationSummaryView {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    assertRoutingIdentifierBounds("commandId", input.commandId);
-    assertRoutingIdentifierBounds("conversationId", input.conversationId);
-    const validatedScope =
-      input.targetAttemptId === undefined
-        ? validateCompleteExpectedRecoveryScope(input.expectedRecovery)
-        : input.expectedRecovery;
-    return this.routeToActiveAgent(input.accountId, input.agentId, (host) =>
-      host.resumeConversationQueue({
-        principalId: input.accountId,
-        commandId: input.commandId,
-        conversationId: input.conversationId,
-        expectedRecovery: validatedScope,
-        requireExpectedRecovery: input.targetAttemptId === undefined,
-        targetAttemptId: input.targetAttemptId,
-        expectedHandoffGeneration: input.expectedHandoffGeneration,
-        nowMs: input.nowMs,
-      }),
-    );
-  }
-
-  settleClaimedMailboxEntry(
-    handle: AgentConnectionHandle,
-    input: {
-      claimId: string;
-      mailboxSeq: number;
-      clientCommandId: string;
-      outcome:
-        | { outcome: "committed" }
-        | { outcome: "recorded_in_timeline"; rejectCode: string }
-        | { outcome: "expired_in_flight" }
-        | { outcome: "history_indeterminate" }
-        | { outcome: "rejected_orphan"; rejectCode: string; rejectMessage: string };
-      nowMs: number;
-    },
-  ): void {
-    this.settleMailboxByClaim({
-      agentId: handle.agentId,
-      mailboxSeq: input.mailboxSeq,
-      expectedClaim: {
-        claimId: input.claimId,
-        connectionGeneration: handle.connectionGeneration,
-      },
-      transition: { kind: "outcome", outcome: input.outcome },
-      nowMs: input.nowMs,
-      strictClaimMatch: true,
-    });
-    this.broadcastMailboxUpdated(handle.host.accountId, handle.agentId);
-  }
-
   broadcastMailboxUpdated(accountId: string, agentId: string): void {
     for (const dev of this.deviceConnections) {
       if (dev.accountId === accountId) {
@@ -1638,118 +1167,6 @@ export class StatelessAgentGateway {
       )
       .get(agentId) as { cnt: number };
     return Number(row.cnt);
-  }
-
-  private drainDurableMailboxToOnlineAgent(
-    handle: AgentConnectionHandle,
-    gatewayNowMs: number,
-  ): void {
-    const drainStartSampleMs = this.nowFn ? this.nowFn() : undefined;
-    const currentDrainGatewayNowMs = (): number =>
-      drainStartSampleMs !== undefined && this.nowFn
-        ? gatewayNowMs + Math.max(0, this.nowFn() - drainStartSampleMs)
-        : gatewayNowMs;
-
-    const { claim, entries, reconcileReceiptOnlyEntries } = this.claimMailboxBatch(
-      handle,
-      gatewayNowMs,
-    );
-    for (const rec of reconcileReceiptOnlyEntries) {
-      const reconcileNowMs = currentDrainGatewayNowMs();
-      let fence: { status: CommandReceiptStatus };
-      try {
-        fence = handle.host.reconcileOrCloseCommandEligibility({
-          principalId: rec.accountId,
-          commandId: rec.clientCommandId,
-          submittedEventLogId: rec.submittedEventLogId,
-          dispatchedEventLogId: rec.dispatchedEventLogId,
-          commandCreatedAtMs: rec.createdAtMs,
-          payloadSha256: rec.payloadSha256,
-          nowMs: reconcileNowMs,
-        });
-      } catch (err) {
-        this.settleMailboxByClaim({
-          agentId: handle.agentId,
-          mailboxSeq: rec.mailboxSeq,
-          expectedClaim: {
-            claimId: claim.claimId,
-            connectionGeneration: handle.connectionGeneration,
-          },
-          transition: { kind: "mark_dispatched_unconfirmed", keepCommandJson: false },
-          nowMs: reconcileNowMs,
-          strictClaimMatch: false,
-        });
-        throw err;
-      }
-      this.settleClaimedMailboxEntry(handle, {
-        claimId: claim.claimId,
-        mailboxSeq: rec.mailboxSeq,
-        clientCommandId: rec.clientCommandId,
-        outcome:
-          fence.status === "committed"
-            ? { outcome: "committed" }
-            : fence.status === "indeterminate_closed"
-              ? { outcome: "history_indeterminate" }
-              : { outcome: "expired_in_flight" },
-        nowMs: reconcileNowMs,
-      });
-    }
-    for (const entry of entries) {
-      // v4.9 Probe C Fix: Persist first-dispatch epoch per-entry under active claim CAS right before transport invocation!
-      const preSend = this.beginClaimedMailboxEntryDispatch(handle, {
-        claimId: claim.claimId,
-        authorityEpoch: claim.authorityEpoch,
-        mailboxSeq: entry.mailboxSeq,
-      });
-      // v4.3 Probe C Fix: Re-evaluate remaining budget at actual per-entry dispatch time so preceding batch commands' elapsed time is deducted!
-      const dispatchNowMs = currentDrainGatewayNowMs();
-      const ttlExpiredAtDispatch =
-        entry.ttlExpiredAtGateway || entry.commandExpiresAtMs < dispatchNowMs;
-      const remainingBudgetAtDispatch = ttlExpiredAtDispatch
-        ? 0
-        : Math.max(0, entry.commandExpiresAtMs - dispatchNowMs);
-      const claimDispatchedAtMonotonicMs = handle.host.nowMonotonicMs();
-      let outcome: ReturnType<AgentHostRuntime["consumeMailboxCommand"]>;
-      try {
-        outcome = handle.host.consumeMailboxCommand({
-          clientCommandId: entry.clientCommandId,
-          submittedEventLogId: entry.submittedEventLogId,
-          dispatchedEventLogId: preSend.dispatchedEventLogId,
-          expectedHostEventLogId: preSend.liveHostEventLogId,
-          commandCreatedAtMs: entry.createdAtMs,
-          ttlExpiredAtGateway: ttlExpiredAtDispatch,
-          claimNowMs: dispatchNowMs,
-          remainingBudgetMs: remainingBudgetAtDispatch,
-          monotonicElapsedSinceClaimMs: 0,
-          claimDispatchedAtMonotonicMs,
-          command: entry.command,
-        });
-      } catch (err) {
-        this.settleMailboxByClaim({
-          agentId: handle.agentId,
-          mailboxSeq: entry.mailboxSeq,
-          expectedClaim: {
-            claimId: claim.claimId,
-            connectionGeneration: handle.connectionGeneration,
-          },
-          transition: {
-            kind: "mark_dispatched_unconfirmed",
-            keepCommandJson: COMMAND_POLICIES[entry.command.kind].offlineAllowed,
-          },
-          nowMs: currentDrainGatewayNowMs(),
-          strictClaimMatch: false,
-        });
-        throw err;
-      }
-      const settleNowMs = currentDrainGatewayNowMs();
-      this.settleClaimedMailboxEntry(handle, {
-        claimId: claim.claimId,
-        mailboxSeq: entry.mailboxSeq,
-        clientCommandId: entry.clientCommandId,
-        outcome,
-        nowMs: settleNowMs,
-      });
-    }
   }
 
   issuePreviewTicket(accountId: string, agentId: string, nowMs: number, ttlMs = 300_000): string {
@@ -2000,7 +1417,6 @@ export class StatelessAgentGateway {
     let closedLiveConnection = false;
     if (active && active.active) {
       active.active = false;
-      active.host.setListeners({});
       this.activeAgentRoutes.delete(agentId);
       closedLiveConnection = true;
     }
@@ -2015,27 +1431,9 @@ export class StatelessAgentGateway {
     };
   }
 
-  receiveAgentHeartbeat(handle: AgentConnectionHandle, gatewayNowMs?: number): void {
-    const current = this.activeAgentRoutes.get(handle.agentId);
-    if (!current || current.connectionGeneration !== handle.connectionGeneration) return;
-    const resolvedNowMs = this.resolveGatewayNow(gatewayNowMs);
-    if (this.getPendingMailboxCount(handle.agentId) > 0) {
-      this.drainDurableMailboxToOnlineAgent(current, resolvedNowMs);
-    }
-    const meta = handle.host.syncMeta;
-    current.eventLogId = meta.eventLogId;
-    current.headPts = meta.lastPts;
-    this.syncActiveApprovalState(
-      handle.host.accountId,
-      handle.agentId,
-      handle.host.hasPendingApprovals(),
-    );
-    this.reconcileSubscribersAgainstHeadPts(current);
-  }
-
   private reconcileSubscribersAgainstHeadPts(handle: AgentConnectionHandle): void {
     for (const dev of this.deviceConnections) {
-      if (dev.accountId !== handle.host.accountId) continue;
+      if (dev.accountId !== handle.accountId) continue;
       const st = dev.syncWaitByAgent.get(handle.agentId);
       if (!st || st.eventLogId !== handle.eventLogId || st.ackedPts < handle.headPts) {
         dev.onFrame({
@@ -2048,47 +1446,15 @@ export class StatelessAgentGateway {
     }
   }
 
-  dispatchCommandOverRoute<T>(
-    handle: AgentConnectionHandle,
-    fn: (host: AgentHostRuntime) => T,
-  ): T {
-    const current = this.activeAgentRoutes.get(handle.agentId);
-    if (
-      !current ||
-      !handle.active ||
-      current.connectionGeneration !== handle.connectionGeneration
-    ) {
-      throw new ProtocolInvariantError(
-        "STALE_CONNECTION_GENERATION",
-        `Connection gen ${handle.connectionGeneration} superseded by ${current?.connectionGeneration ?? "none"}`,
-        true,
-      );
-    }
-    return fn(current.host);
-  }
-
-  routeToActiveAgent<T>(accountId: string, agentId: string, fn: (host: AgentHostRuntime) => T): T {
-    const current = this.activeAgentRoutes.get(agentId);
-    if (!current || !current.active) {
-      throw new ProtocolInvariantError("AGENT_OFFLINE", `Agent ${agentId} is offline`, true);
-    }
-    if (current.host.accountId !== accountId) {
-      throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false);
-    }
-    return fn(current.host);
-  }
-
-  registerRemoteWebSocketAgent(input: {
+  connectAgent(input: {
     agentId: string;
     accountId: string;
     eventLogId: string;
     headPts: number;
     hasPendingApprovals: boolean;
-    nowMs?: number;
   }): AgentConnectionHandle {
     assertRoutingIdentifierBounds("accountId", input.accountId);
     assertRoutingIdentifierBounds("agentId", input.agentId);
-    const resolvedNowMs = this.resolveGatewayNow(input.nowMs);
     const preReg = this.controlDb
       .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
       .get(input.agentId) as { owner_account_id: string; revoked: number } | undefined;
@@ -2105,58 +1471,30 @@ export class StatelessAgentGateway {
       old.active = false;
     }
 
-    let liveEventLogId = input.eventLogId;
-    let liveHeadPts = input.headPts;
-    const remoteHostProxy = {
-      agentId: input.agentId,
-      accountId: input.accountId,
-      get syncMeta() {
-        return {
-          eventLogId: liveEventLogId,
-          lastPts: liveHeadPts,
-          minRetainedPts: 1,
-          publishedPts: liveHeadPts,
-        };
-      },
-      setListeners: () => {},
-    } as unknown as AgentHostRuntime;
-
     const handle: AgentConnectionHandle = {
       agentId: input.agentId,
+      accountId: input.accountId,
       connectionGeneration: nextGen,
-      host: remoteHostProxy,
-      isRemoteAsync: true,
       eventLogId: input.eventLogId,
       headPts: input.headPts,
       active: true,
     };
-    (
-      handle as AgentConnectionHandle & {
-        __updateSyncMeta?: (logId: string, pts: number) => void;
-      }
-    ).__updateSyncMeta = (logId: string, pts: number) => {
-      liveEventLogId = logId;
-      liveHeadPts = pts;
-      handle.eventLogId = logId;
-      handle.headPts = pts;
-    };
-
     this.activeAgentRoutes.set(input.agentId, handle);
     this.syncActiveApprovalState(input.accountId, input.agentId, input.hasPendingApprovals);
     this.reconcileSubscribersAgainstHeadPts(handle);
     return handle;
   }
 
-  unregisterRemoteWebSocketAgent(agentId: string, connectionGeneration: number): void {
+  disconnectAgent(agentId: string, connectionGeneration: number): void {
     const cur = this.activeAgentRoutes.get(agentId);
     if (cur && cur.connectionGeneration === connectionGeneration) {
       cur.active = false;
-      this.syncActiveApprovalState(cur.host.accountId, agentId, false);
+      this.syncActiveApprovalState(cur.accountId, agentId, false);
       this.activeAgentRoutes.delete(agentId);
     }
   }
 
-  onRemoteCommittedBatch(input: {
+  onCommittedBatch(input: {
     agentId: string;
     accountId: string;
     connectionGeneration: number;
@@ -2169,10 +1507,8 @@ export class StatelessAgentGateway {
     if (!cur || !cur.active || cur.connectionGeneration !== input.connectionGeneration) {
       return;
     }
-    const updater = (
-      cur as AgentConnectionHandle & { __updateSyncMeta?: (logId: string, pts: number) => void }
-    ).__updateSyncMeta;
-    updater?.(input.eventLogId, input.batch.pts);
+    cur.eventLogId = input.eventLogId;
+    cur.headPts = input.batch.pts;
     this.syncActiveApprovalState(input.accountId, input.agentId, input.hasPendingApprovals);
     this.fanoutBatchToNorthbound({
       agentId: input.agentId,
@@ -2183,203 +1519,10 @@ export class StatelessAgentGateway {
     });
   }
 
-  onRemotePushSignals(signals: readonly PushSignal[]): void {
+  onPushSignals(signals: readonly PushSignal[]): void {
     for (const sig of signals) {
       this.evaluateAndDispatchPush(sig);
     }
-  }
-
-  preregisterRemoteOnlineCommand(
-    handle: AgentConnectionHandle,
-    input: {
-      accountId: string;
-      agentId: string;
-      clientCommandId: string;
-      submittedEventLogId: string | null;
-      command: MailboxCommand;
-      clientElapsedMs?: number;
-      onlineLeaseMs?: number;
-      nowMs: number;
-    },
-  ):
-    | {
-        readonly mode: "already_settled";
-        readonly outcome: MailboxLedgerStatus;
-      }
-    | {
-        readonly mode: "already_in_flight";
-        readonly mailboxSeq: number;
-        readonly expiresAtMs: number;
-        readonly ledgerStatus: MailboxLedgerStatus;
-      }
-    | {
-        readonly mode: "preregistered";
-        readonly mailboxSeq: number;
-        readonly claimId: string;
-        readonly connectionGeneration: number;
-        readonly authorityEpoch: number;
-        readonly dispatchedEventLogId: string;
-        readonly payloadSha256: string;
-        readonly commandCreatedAtMs: number;
-        readonly commandExpiresAtMs: number;
-        readonly hasFiniteTtl: boolean;
-      } {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    assertRoutingIdentifierBounds("clientCommandId", input.clientCommandId);
-    assertRoutingIdentifierBounds("conversationId", input.command.conversationId);
-    if (input.command.kind === "interaction.resolve") {
-      assertRoutingIdentifierBounds("itemId", input.command.itemId);
-      assertRoutingIdentifierBounds("interactionId", input.command.interactionId);
-    } else if (input.command.kind === "turn.submit") {
-      assertRoutingIdentifierBounds("runId", input.command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-      assertRoutingIdentifierBounds("userItemId", input.command.userItemId);
-      assertRoutingIdentifierBounds("assistantItemId", input.command.assistantItemId);
-    } else if (input.command.kind === "turn.interrupt") {
-      assertRoutingIdentifierBounds("runId", input.command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-    }
-
-    const reg = this.controlDb
-      .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
-      .get(input.agentId) as { owner_account_id: string; revoked: number } | undefined;
-    if (reg && reg.owner_account_id !== input.accountId) {
-      throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false);
-    }
-    if (reg && Number(reg.revoked) === 1) {
-      throw new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent has been revoked", false);
-    }
-
-    const rxNowMs = input.nowMs;
-    const payloadSha256 = computeCommandPayloadSha256(input.command);
-    const existingLedger = this.controlDb
-      .prepare(
-        "SELECT mailbox_seq, payload_sha256, status, command_expires_at_ms, tombstone_expires_at_ms FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ?",
-      )
-      .get(input.agentId, input.clientCommandId) as
-      | {
-          mailbox_seq: number;
-          payload_sha256: string;
-          status: MailboxLedgerStatus;
-          command_expires_at_ms: number;
-          tombstone_expires_at_ms: number;
-        }
-      | undefined;
-
-    let shouldRecycleExpiredSettledTombstone = false;
-    if (existingLedger) {
-      const isSettledTombstone = isTerminalMailboxStatus(existingLedger.status);
-      if (!isSettledTombstone || rxNowMs <= Number(existingLedger.tombstone_expires_at_ms)) {
-        if (existingLedger.payload_sha256 !== "" && existingLedger.payload_sha256 !== payloadSha256) {
-          throw new ProtocolInvariantError(
-            "COMMAND_ID_PAYLOAD_MISMATCH",
-            `ClientCommandId ${input.clientCommandId} reused with mutated semantic payload`,
-            false,
-          );
-        }
-        if (isSettledTombstone) {
-          return { mode: "already_settled", outcome: existingLedger.status };
-        }
-        return {
-          mode: "already_in_flight",
-          mailboxSeq: Number(existingLedger.mailbox_seq),
-          expiresAtMs: Number(existingLedger.command_expires_at_ms),
-          ledgerStatus: existingLedger.status,
-        };
-      }
-      shouldRecycleExpiredSettledTombstone = true;
-    }
-
-    const policy = COMMAND_POLICIES[input.command.kind];
-    const budget = computeCommandExecutionBudget(policy, rxNowMs, input.clientElapsedMs);
-    if (budget.hasFiniteTtl && budget.isExpired) {
-      throw new ProtocolInvariantError(
-        "MAILBOX_COMMAND_TTL_EXPIRED",
-        `Command ${input.command.kind} exceeded TTL`,
-        false,
-      );
-    }
-
-    const onlineCommandJson = JSON.stringify(input.command);
-    if (Buffer.byteLength(onlineCommandJson, "utf8") > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
-      throw new ProtocolInvariantError("MAILBOX_COMMAND_TOO_LARGE", "Exceeds 16KiB");
-    }
-    const preRule = resolveMailboxTransitionRule("preregister_online_claimed", {
-      fromStatus: "(new_online)",
-      offlineAllowed: policy.offlineAllowed,
-      currentCommandJson: onlineCommandJson,
-    });
-    if (preRule.target === "(deleted)") {
-      throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
-    }
-
-    const dispatchedEventLogId = handle.eventLogId;
-    const preClaimId = `online_${input.agentId}_${handle.connectionGeneration}_${rxNowMs}_${input.clientCommandId}`;
-    const tombstoneExpiresAtMs = rxNowMs + PROTOCOL_LIMITS.COMMAND_RECEIPT_RETENTION_MS;
-    let preSeq = 0;
-    let preEpoch = 0;
-
-    this.controlDb.exec("BEGIN IMMEDIATE");
-    try {
-      this.ensureAgentRegistered(input.agentId, input.accountId);
-      if (shouldRecycleExpiredSettledTombstone) {
-        this.controlDb
-          .prepare(
-            "DELETE FROM mailbox_commands WHERE agent_id = ? AND client_command_id = ? AND status IN ('committed', 'cancelled', 'expired', 'rejected', 'indeterminate')",
-          )
-          .run(input.agentId, input.clientCommandId);
-      }
-      const seqRow = this.controlDb
-        .prepare("SELECT COALESCE(MAX(mailbox_seq), 0) AS max_seq FROM mailbox_commands WHERE agent_id = ?")
-        .get(input.agentId) as { max_seq: number };
-      preSeq = Number(seqRow.max_seq) + 1;
-      const regEpoch = this.controlDb
-        .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
-        .get(input.agentId) as { authority_epoch: number };
-      preEpoch = Number(regEpoch.authority_epoch);
-      this.controlDb
-        .prepare(
-          `INSERT INTO mailbox_commands
-           (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, payload_sha256, submitted_event_log_id, dispatched_event_log_id, command_json, status, claim_id, claim_conn_gen, claim_authority_epoch, claim_expires_at_ms, created_at_ms, command_expires_at_ms, tombstone_expires_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          input.agentId,
-          preSeq,
-          input.accountId,
-          input.command.conversationId,
-          input.clientCommandId,
-          input.command.kind,
-          payloadSha256,
-          input.submittedEventLogId,
-          dispatchedEventLogId,
-          preRule.nextCommandJson,
-          preRule.target,
-          preClaimId,
-          handle.connectionGeneration,
-          preEpoch,
-          rxNowMs + (input.onlineLeaseMs ?? 30_000),
-          rxNowMs,
-          budget.commandExpiresAtMs,
-          tombstoneExpiresAtMs,
-        );
-      this.controlDb.exec("COMMIT");
-    } catch (err) {
-      this.controlDb.exec("ROLLBACK");
-      throw err;
-    }
-
-    return {
-      mode: "preregistered",
-      mailboxSeq: preSeq,
-      claimId: preClaimId,
-      connectionGeneration: handle.connectionGeneration,
-      authorityEpoch: preEpoch,
-      dispatchedEventLogId,
-      payloadSha256,
-      commandCreatedAtMs: rxNowMs,
-      commandExpiresAtMs: budget.commandExpiresAtMs,
-      hasFiniteTtl: budget.hasFiniteTtl,
-    };
   }
 
   disconnectDevice(deviceId: string, expectedSession?: ConnectedDeviceSession): void {
@@ -2564,7 +1707,7 @@ export class StatelessAgentGateway {
       return;
     }
 
-    const evalNowMs = this.pushDispatchNowMs ?? this.resolveGatewayNow();
+    const evalNowMs = this.now();
     const eventAgeMs =
       signal.eventUpdatedAtMs !== undefined ? Math.max(0, evalNowMs - signal.eventUpdatedAtMs) : 0;
     const isStaleNormalCompletion =

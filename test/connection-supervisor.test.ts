@@ -12,13 +12,13 @@ import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import { makeConnectionSupervisor } from "../packages/gateway-client-runtime/connectionSupervisor.ts";
+import { makeConnectionSupervisor } from "@starlink/gateway-client-runtime/connectionSupervisor";
 import {
   AmgClientService,
   NorthboundTransportDriver,
   type ScopedNorthboundTransport,
-} from "../packages/gateway-client-runtime/index.ts";
-import { ProtocolInvariantError } from "../packages/gateway-contracts/index.ts";
+} from "@starlink/gateway-client-runtime";
+import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 
 interface FakeSocket {
   readonly id: number;

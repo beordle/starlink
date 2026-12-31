@@ -10,7 +10,8 @@
     "./rpc": "./src/rpc.ts",
     "./protocol": "./src/protocol.ts",
     "./errors": "./src/errors.ts",
-    "./schema-v1": "./src/_generated/schema-v1.gen.ts"
+    "./schema-v1": "./src/_generated/schema-v1.gen.ts",
+    "./testing": "./src/_internal/stdio.ts"
   },
   "dependencies": {
     "effect": "^4.2.3"

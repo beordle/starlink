@@ -4,7 +4,7 @@
 
 ## 七包架构
 
-1. **`packages/gateway-contracts`**：纯 TypeScript 领域、线帧与多集群四元组/流复用契约（**零 `effect` / `ws` 依赖红线**，`S0-1` 静态门禁守护）。
+1. **`packages/gateway-contracts`**：纯 TypeScript 领域、线帧与多集群四元组/流复用契约（**零 `effect` / `ws` 依赖红线**，`test/architecture.test.ts` 守护：各包只能导入自己声明的依赖）。
 2. **`packages/tunnel-forward`**：`Starlink-Forward` 反向隧道核心库（`Effect v4` 控制面 + **零 Fiber 分配同步 `Uint8Array` 热路径**）：
    - `OnDemandForwardPool`（100 并发冷请求单飞合并为 1 次拨号、部分/全取消隔离、`60s ± 20%` 空闲自动释放回 `0` 连接）；
    - `TunnelBackoffController` & `LayeredGatewayAdmissionGate`（`W >= N / R` 机群首波散列、`>= 60s + >= 2 Pongs` 稳定度重置、`Retry-After` 下限、`429` 租户 / `503` 池双层令牌桶）；
@@ -24,6 +24,6 @@
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-1..S0-4 真三进程 E2E (4/4) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 连接 Supervisor (5/5) -> 19/19 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发 (4/4) -> 24/24 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 ```

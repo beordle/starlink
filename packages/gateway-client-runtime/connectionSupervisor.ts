@@ -16,7 +16,7 @@ import {
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   type AmgClientUiSnapshot,
-} from "../gateway-contracts/index.ts";
+} from "@starlink/gateway-contracts";
 
 /** 拨号卡住会挡住所有后续请求，因此必须有上限；与一次性票据的有效期一致。 */
 const DIAL_TIMEOUT_MS = PROTOCOL_LIMITS.WS_TICKET_TTL_MS;

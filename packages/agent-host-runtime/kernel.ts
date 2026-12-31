@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   AGENT_HOST_SCHEMA_SQL,
   AGENT_HOST_SCHEMA_VERSION,
-} from "../gateway-contracts/schema.ts";
+} from "@starlink/gateway-contracts/schema";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   PROTOCOL_LIMITS,
@@ -50,7 +50,7 @@ import {
   type RunStatus,
   type TimelineItemPayload,
   type TimelineItemView,
-} from "../gateway-contracts/contracts.ts";
+} from "@starlink/gateway-contracts/contracts";
 
 export interface NativeProviderTurnInspection {
   readonly status: "completed" | "failed" | "running" | "unknown";

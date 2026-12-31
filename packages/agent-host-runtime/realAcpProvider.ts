@@ -21,7 +21,7 @@ import type {
   NativeProviderTurnInspection,
   ProviderAdapter,
 } from "./kernel.ts";
-import type { InteractionOption } from "../gateway-contracts/index.ts";
+import type { InteractionOption } from "@starlink/gateway-contracts";
 
 export interface ProviderReportCallbackInput {
   readonly reportId: string;

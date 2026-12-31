@@ -4,9 +4,13 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./kernel": "./kernel.ts",
+    "./mailboxDispatcher": "./mailboxDispatcher.ts"
   },
   "dependencies": {
+    "@starlink/gateway-contracts": "*",
+    "@starlink/tunnel-forward": "*",
     "effect": "^4.2.3",
     "ws": "^8.23.4"
   }
