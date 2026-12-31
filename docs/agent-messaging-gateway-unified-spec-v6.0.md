@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.2（在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。v6.1 与 v6.2 目前只改规范，代码仍实现 v6.0；差异清单见 §6.1 末尾，对应验收项 `T134–T158` 尚未实现）
+- **文档版本**：v6.2（在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的本机托管部分；§6.4、信箱正文静态加密（§6.5）与云端启动授权尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -111,7 +111,7 @@ Starlink 需要一套面向移动端 App（主消费端）及 Web / Desktop 的*
   2. **`N/R` 机群首波重连散列、`60s + 2 Pongs` 稳定度重置与双层令牌桶准入（`TunnelBackoffController` + `LayeredGatewayAdmissionGate`，`VF2`）**：拒绝“握手成功即清零 `failures`”的经典闪断风暴陷阱，要求连续 `READY >= 60s` 且收到 `>= 2` 次合法 `Pong` 才清零退避计数；`50,000` 台断连机器按 `W >= N / R` 独立种子均匀铺开，配合服务端 `Retry-After`（秒数或 HTTP-date，不受客户端本地 `cap` 截断）与 `429`（单租户桶）/ `503`（连接池握手前+注册后双桶）；
   3. **零 Fiber 分配四级流控与断链零自动重放（`FourTierStreamMux` + `PodMemoryBudget`，`VF3 / VF4`）**：`16KiB` 帧切片 + 交互流 `3:1` 加权字节轮转（大文件批流不饿死终端交互）+ 单流 `64KiB` 阻塞满 `5s` 独立 `RST(SLOW_CONSUMER)` + 单隧道 `2MiB` + 单 Pod `512MiB`（`80%` 停止新批流，`<= 65%` 持续 `30s` 恢复）；物理隧道中途断开对已发上线的 `OPEN` **自动重放次数恒为 `0`**，确定性返回 `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`，交由 `AMG` `getMailboxCommandOutcome / command_receipts` 幂等裁决；
   4. **多集群 `(clusterId, gatewayId, bootId, connId)` 四元组目录、心跳 `0` Redis 写与 Redis 回滚免疫（`MultiClusterDirectory` + `WorkerActiveConnectionFence`，`VF5 / VF6`）**：网关按进程续租 `(gatewayId, bootId)`（`SIGKILL` 重启换新 `bootId` 即刻使旧路由失效），Worker `20s ± 10%` 双向心跳完全在网关内存闭环（**`0` 次 Redis 写**），断连走 `(gatewayId, bootId, connId)` 条件 CAS 注销；Worker 本地通过单串行点先切 `activeConnSeq` 再发注册，即使 Redis 主从切换把路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A`），`A` 仍 `100%` 拒绝新 `OPEN(STALE_ROUTE)` 并触发 `B` 自愈覆盖路由；
-  5. **K8s `105s` 四阶段幂等摘流与 BYOM 一次性挑战拨号票据（`PodDrainStateMachine` + `ByomSecurityGate`，`VF7 / VF8 / VF9`）**：`preStop` 与 `SIGTERM` 共享同一幂等 `DRAINING` 截止线（`0s` 摘除 `readiness` 拒新升级/新 `OPEN` → `0~30s` 按活跃连接分批下发 `(earliestRedialAtMs, spreadMs, hardCloseAtMs)` → `30~75s` 排空存量流 → `75~90s` 对残余流发 `DRAIN_DEADLINE` 并 CAS 注销，留足 `15~30s` 安全裕量早于 `105s` `SIGKILL`）；BYOM 拨号强制校验 `HMAC-SHA256` 一次性 `challengeNonce` 票据（防重放集独立于可回滚路由目录）、拦截跨租户 `OPEN` 与客户端指定内网 Pod IP（防 SSRF），且审计日志零密钥/零票据/零命令与终端载荷泄露。
+  5. **K8s `105s` 四阶段幂等摘流、BYOM 签名握手与开流门禁（`PodDrainStateMachine` + `ByomSecurityGate`，`VF7 / VF8 / VF9`）**：`preStop` 与 `SIGTERM` 共享同一幂等 `DRAINING` 截止线（`0s` 摘除 `readiness` 拒新升级/新 `OPEN` → `0~30s` 按活跃连接分批下发 `(earliestRedialAtMs, spreadMs, hardCloseAtMs)` → `30~75s` 排空存量流 → `75~90s` 对残余流发 `DRAIN_DEADLINE` 并 CAS 注销，留足 `15~30s` 安全裕量早于 `105s` `SIGKILL`）；BYOM 拨号须以 Host 私钥签名网关下发的一次性 `nonce`（§6.6），`ByomSecurityGate` 拦截跨租户 `OPEN` 与客户端指定内网 Pod IP（防 SSRF），且审计日志零密钥/零票据/零命令与终端载荷泄露。
 
 ---
 
@@ -261,6 +261,10 @@ export const PROTOCOL_LIMITS = {
   HOT_WINDOW_TOP_CONVERSATIONS: 50,
   COMMAND_OUTPUT_MAX_APPEND_BYTES: 16 * 1024,
   MAILBOX_MAX_COMMAND_BYTES: 16 * 1024,
+  /** 每台 Agent 同时在途的 `ordered` 指令上限（初值，待压测校准）。 */
+  MAILBOX_ORDERED_INFLIGHT_MAX: 8,
+  /** `control` 指令的专用名额，`ordered` 不得占用（初值，待压测校准）。 */
+  MAILBOX_CONTROL_INFLIGHT_RESERVED: 4,
   MAILBOX_REJECTED_TTL_MS: 48 * 3600_000,
   COMMAND_RECEIPT_RETENTION_MS: 30 * 24 * 3600_000,
   WS_TICKET_TTL_MS: 10_000,
@@ -296,50 +300,61 @@ export type CommandKind =
 
 export type CommandPolicy =
   | {
+      readonly lane: "ordered" | "control";
       readonly offlineAllowed: true;
       readonly ttlMs: number;
       readonly scope: "conversation" | "runAttempt";
     }
   | {
+      /** `ordered` 在会话内按提交顺序执行；`control`（停止、审批）使用专用名额，可以越过无关指令。 */
+      readonly lane: "ordered" | "control";
       readonly offlineAllowed: false;
       readonly scope: "conversation" | "interaction";
     };
 
 export const COMMAND_POLICIES = {
   "turn.submit": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "turn.interrupt": {
+    lane: "control",
     offlineAllowed: true,
     ttlMs: 15 * 60_000, // 15-minute short TTL prevents day-old offline Stop from ambushing woken tasks (T44)
     scope: "runAttempt",
   },
   "conversation.create": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "conversation.markRead": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "conversation.updateMeta": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "interaction.resolve": {
+    lane: "control",
     offlineAllowed: false,
     scope: "interaction",
   },
   "conversation.resumeQueue": {
+    lane: "ordered",
     offlineAllowed: false,
     scope: "conversation",
   },
   "conversation.switchProvider": {
+    lane: "ordered",
     offlineAllowed: false,
     scope: "conversation",
   },
@@ -758,6 +773,13 @@ export interface EventCompatibility {
   readonly minReaderVersion: number;
   readonly critical: boolean;
 }
+
+export interface MailboxClaim {
+  readonly claimId: string;
+  readonly connectionGeneration: number;
+  readonly authorityEpoch: number;
+  readonly leaseExpiresAtMs: number;
+}
 ```
 <!-- GENERATED:CORE_CONTRACTS_TS:END -->
 
@@ -784,6 +806,13 @@ CREATE TABLE IF NOT EXISTS sync_state (
   last_pts                   INTEGER NOT NULL,
   min_retained_pts           INTEGER NOT NULL,
   published_pts              INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_identity (
+  singleton_id           INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+  agent_id               TEXT NOT NULL,
+  account_id             TEXT NOT NULL,
+  needs_disaster_recovery INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS provider_instances (
@@ -1141,7 +1170,19 @@ CREATE TABLE IF NOT EXISTS agent_registry (
   allocated_gen_ceiling   INTEGER NOT NULL DEFAULT 0,
   authority_epoch         INTEGER NOT NULL DEFAULT 0,
   lease_holder_id         TEXT,
-  lease_expires_at_ms     INTEGER NOT NULL DEFAULT 0
+  active_credential_id    TEXT,
+  display_name            TEXT
+);
+
+CREATE TABLE IF NOT EXISTS agent_credentials (
+  credential_id  TEXT PRIMARY KEY,
+  agent_id       TEXT NOT NULL,
+  public_key_jwk TEXT NOT NULL,
+  origin         TEXT NOT NULL CHECK (origin IN ('pairing', 'rotation')),
+  created_at_ms  INTEGER NOT NULL,
+  ended_at_ms    INTEGER,
+  end_reason     TEXT CHECK (end_reason IN ('superseded', 'revoked')),
+  CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS mailbox_commands (
@@ -1151,6 +1192,7 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
   conversation_id         TEXT NOT NULL DEFAULT '',
   client_command_id       TEXT NOT NULL,
   command_kind            TEXT NOT NULL,
+  target_run_id           TEXT,
   payload_sha256          TEXT NOT NULL DEFAULT '',
   submitted_event_log_id  TEXT,
   dispatched_event_log_id TEXT,
@@ -1173,30 +1215,29 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
     OR (status IN ('committed', 'cancelled', 'expired', 'indeterminate') AND command_json IS NULL)
   )
 );
+
+CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
+  ON mailbox_commands (agent_id, conversation_id, status, mailbox_seq);
 ```
 <!-- GENERATED:GATEWAY_CONTROL_SCHEMA_SQL:END -->
 
-#### v6.1 / v6.2 契约与 Schema 差异清单（规范已定，代码未落实）
-本文中 `GENERATED` 区块由源码生成，仍反映 v6.0 代码，不手工改写。落地时应先改 `contracts.ts` / `schema.ts` 并按三端各自的 `user_version` 做事务迁移，再重新生成这些区块，最后删除本清单。
+#### v6.1 / v6.2 契约与 Schema 差异清单（规范已定，代码尚未落实的部分）
+会话定序与快车道（§6.2）、本机托管的登记与南向鉴权（§6.6）已经落实，本清单只列剩余的契约与 Schema 差异：信箱归属与 Cell 切换（§6.4）和云端启动授权（§6.6 第 4 点）。
+
+本文中 `GENERATED` 区块取自源码，反映当前代码，不手工改写。落地时应先改 `contracts.ts` / `schema.ts` 并按三端各自的 `user_version` 做事务迁移，再按源码更新这些区块并删去对应条目；全部落实后删除本清单。
 
 | 位置 | 变更 | 用途 |
 | --- | --- | --- |
-| `COMMAND_POLICIES` | 每个 `CommandKind` 增加 `lane: "ordered" \| "control"`；仅 `turn.interrupt` 与 `interaction.resolve` 为 `control` | §6.2 第 3 条 |
-| `PROTOCOL_LIMITS` | `MAILBOX_ORDERED_INFLIGHT_MAX = 8`、`MAILBOX_CONTROL_INFLIGHT_RESERVED = 4`（每台 Agent，初值，待压测校准） | §6.2 第 3 条 |
-| `mailbox_commands` | 增加 `target_run_id TEXT`（`turn.submit` / `turn.interrupt` 必填），以及 `requires_reconfirmation INTEGER NOT NULL DEFAULT 0`；增加索引 `(agent_id, conversation_id, status, mailbox_seq)` | 不读正文即可判断依赖；有损切换后的待确认标记 |
+| `mailbox_commands` | 增加 `requires_reconfirmation INTEGER NOT NULL DEFAULT 0` | 有损切换后的待确认标记 |
 | `mailbox_ownership`（新表） | `account_id` 主键、`mailbox_epoch`、`owner_cell_id`、`last_promotion ('initial' \| 'planned' \| 'lossless' \| 'lossy')` | §6.4 |
-| `MAILBOX_SETTLEMENT_TRANSITIONS` | 增加 `enqueue_online_blocked`：`(new_online)` → `pending`，守卫 `offline_allowed`，正文 `not_null` | 在线但前序未结清时入箱等待；`T88` 的规则穷举由 12 条增至 13 条 |
 | Host `sync_state` | 增加 `min_fenced_mailbox_epoch INTEGER NOT NULL DEFAULT 0` | 拒绝旧 Cell |
 | `SOUTH_WELCOME`、北向握手响应、`command.submit` 应答 | 携带 `mailboxEpoch` | Host 围栏；客户端发现归属切换 |
 | `host.consumeMailboxCommand` | 携带 `requiresReconfirmation` | 有损切换后不自动执行 |
 | 客户端 `local_pending_commands` | `status` 增加 `accepted`；增加 `accepted_mailbox_epoch INTEGER`；记录保留到指令进入终态 | §6.4 补投 |
-| `agent_registry` | 增加 `active_credential_id TEXT`、`display_name TEXT`；`lease_holder_id` 改存 `workerBootId`。删除各入口顺带建行的 `ensureAgentRegistered`，以及 `configureAgentRegistration` 中的 `revoked = 0` | §6.6 |
-| `agent_credentials`（新表） | `credential_id` 主键、`agent_id`、`public_key_jwk`、`origin ('pairing' \| 'launch' \| 'rotation')`、`created_at_ms`、`ended_at_ms`、`end_reason` | §6.6 密钥历史 |
+| `agent_credentials` | `origin` 增加 `'launch'` | §6.6 云端启动授权 |
 | `agent_launches`（新表） | `agent_id` 主键（只保留最近一次）、`launch_id`、`grant_sha256`、`data_origin`、`redeemable_at_ms`、`expires_at_ms`、`redeemed_credential_id` | §6.6 云端启动授权 |
-| 南向帧 | 增加 `SOUTH_CHALLENGE` 与轮换帧；`SOUTH_PING` 增加 `ackedPongNonce`；`SOUTH_HELLO` / `DATA_HELLO` 增加 `proof`；`SOUTH_WELCOME` 增加 `authorityEpoch`；全部南向帧删除 `accountId`，`agentId` 只留在 `proof` 中；删除 `dialTicket` 与 `SouthboundDialTicketClaims` | §6.6 握手 |
-| `ByomSecurityGate` | 删除票据签发与核销，保留开流授权、SSRF 拦截与脱敏审计 | 由 §6.6 握手取代 |
-| Host 启动参数 | 删除 `--agent-id`、`--account-id`、`controlDialTicketProvider`；增加 `enroll` 子命令、`HostKeyStore` 与启动授权来源 | §6.6 |
-| 北向权限 | 增加 `agent.manage` | §6.6 批准配对、解绑 |
+| 南向帧 | `SOUTH_PING` 增加 `ackedPongNonce` | §6.6 云端租约 |
+| Host 启动参数 | 增加启动授权来源 | §6.6 云端启动授权 |
 
 已有的 `agent_registry` 行都来自自报身份，没有凭证，升级后须重新登记，不做自动迁移。
 
@@ -1215,6 +1256,7 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 | 规则 ID (`ruleId`) | 原状态 (`fromStatuses`) | 策略守卫 (`pathGuard`) | 触发事件 (`trigger`) | 目标状态 (`to`) | `command_json` 约束 | 唯一裁决真源 (`authority`) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `enqueue_offline_pending` | `(new_offline)` | `offline_allowed` | submitMailboxCommand (Agent offline) | `pending` | `not_null` | Gateway clock & COMMAND_POLICIES |
+| `enqueue_online_blocked` | `(new_online)` | `offline_allowed` | submitMailboxCommand (Agent online, predecessors unsettled or lane slots exhausted) | `pending` | `not_null` | Gateway mailboxPredecessors + lane slots |
 | `preregister_online_claimed` | `(new_online)` | `any_policy` | submitMailboxCommand pre-dispatch (bound to claimId + connGen + authorityEpoch) | `claimed` | `policy_dependent` | Gateway active route lease (offlineAllowed=false stores command_json=NULL) |
 | `claim_open_batch` | `pending \| dispatched_unconfirmed \| claimed` | `any_policy` | claimMailboxBatch (connGen superseded or lease expired; lease-only claim) | `claimed` | `preserve` | Gateway two-phase lease claim (preserves prior dispatched_event_log_id; first-dispatch epoch stamped per-entry pre-send) |
 | `demote_transport_unconfirmed` | `claimed \| dispatched_unconfirmed` | `any_policy` | RPC transport / reconciliation failure before Host proof | `dispatched_unconfirmed` | `policy_dependent` | settleMailboxByClaim CAS (non-cancellable until Host receipt check) |
@@ -1252,7 +1294,7 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 
 ### 6.3 一次性 `wsTicket` 握手、逐 RPC 权限、实时吊销与慢库削峰（`T24`、`T33`、`T34`）
 1. **10 秒一次性 `wsTicket`（URL 零长效凭证，`T33`）**：客户端先通过 HTTPS `POST /v1/ws-tickets`（校验 Bearer/DPoP）在 Redis 生成 `amg:wsticket:{nonce}`（TTL `10s`，绑定 `accountId, deviceId, scopes`），随后连接 `wss://<gw>/ws/client?ticket={nonce}`；网关在 HTTP Upgrade 时执行原子 `GETDEL` 一次性核销，重放或过期票据直接 `401` 拒绝；连接建立后每个 RPC 独立核验 `scopes`，支持连接内 `AUTH_REFRESH` 无感续期。
-2. **解绑/吊销毫秒级强断与单写者租约同步失效（`T24`、`T61`）**：`acquireAuthorityLease` 与 `issuePreviewTicket` 强制校验 `owner_account_id` 归属与 `revoked = 0`（严防跨账号夺取租约或窃取预览票据）；吊销 `agentId` 时原子置 `revoked = 1, lease_holder_id = NULL, lease_expires_at_ms = 0`（使运行中实例 `isAuthorityLeaseValid` 立即失效停写），清空待领 `Mailbox` 并广播 `FRM_FIN(CREDENTIAL_REVOKED)` 强断双通道连接与隧道子流。
+2. **解绑/吊销毫秒级强断与单写者租约同步失效（`T24`、`T61`）**：写者租约只发给当前有效凭证的持有者（`acquireLease`，§6.6），`issuePreviewTicket` 强制校验 `owner_account_id` 归属与 `revoked = 0`（严防跨账号夺取租约或窃取预览票据）；吊销 `agentId` 时原子置 `revoked = 1, active_credential_id = NULL, lease_holder_id = NULL`（运行中实例的凭证与租约同时失效），清空待领 `Mailbox` 并广播 `FRM_FIN(CREDENTIAL_REVOKED)` 强断双通道连接与隧道子流。
 3. **心跳 `headPts` 自愈（`T18`）与 `publishShedder` 自适应削峰（`T34`）**：
    - Agent 每 `25s` 心跳上报 `{ eventLogId, headPts }`，网关对比在线订阅端 `ackedPts < headPts` 自动补发 `NOTIFY_HINT`（治愈“网关回完发布 ACK 后、转发前崩溃”盲区）；
    - 非核心活动状态落库连续 **3 次耗时 `>= 3s`** 时，`publishShedder` 自动开启 **30s 削峰保护**（每 30s 放行 1 个探测写请求，成功后立即解除削峰），确保数据库抖动期核心指令与消息转发零阻塞。
@@ -1640,7 +1682,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 2. **K8s `terminationGracePeriodSeconds: 105` 四阶段幂等摘流（`PodDrainStateMachine`，`VF8`）**：
    - `preStop` 与 `SIGTERM` 共用幂等 `initiateDrain(nowMs)`（重复触发绝不重置截止时间）：**`0s`** `/healthz` 立即返 `503` 摘除 LB `readiness` 并拒绝一切新 WS 升级与新 `OPEN`；**`0~30s`** 按活跃连接分批下发 `SOUTH_DRAIN / FWD_DRAIN(earliestRedialAtMs, spreadMs, hardCloseAtMs)`（`0` 活跃流空闲连接即刻释放）；**`30~75s`** 仅服务存量流；**`75~90s`** 对未完结残余流显式发 `DRAIN_DEADLINE`、关闭全部 Socket 并执行 CAS 注销，留足 **`15~30s`** 安全余量早于 K8s `105s` `SIGKILL`。
 3. **南向身份与 `Agent Endpoint` 安全红线（`T19 / B8 / B17 / B25 / VF9`）**：
-   - **南向身份（v6.2 起见 §6.6）**：Control 与 Data 连接都由 Host 用登记过的私钥签名网关下发的一次性 `nonce`，账号由登记记录得出。v6.0 代码中的 `HMAC-SHA256` 拨号票据由此取代；
+   - **南向身份（v6.2 起见 §6.6）**：Control 与 Data 连接都由 Host 用登记过的私钥签名网关下发的一次性 `nonce`，账号由登记记录得出。v6.0 的 `HMAC-SHA256` 拨号票据已删除；
    - **开流门禁（`ByomSecurityGate`）**：**严禁客户端请求头/参数指定内网 Pod IP 或任意拨号目标**（`ARBITRARY_TARGET_FORBIDDEN` 防 SSRF），**严禁跨租户复用同一 Worker 隧道开流**（`AUTH_FORBIDDEN`），安全审计日志强制剥离一切密钥、原始票据、命令正文、终端输入输出与文件块；
    - **一期 `Agent Endpoint`（`/a/{agentId}/{subpath}`）禁 HTML 防同源 XSS + 未鉴权前置拦截**：未授权/越权/SSRF 请求在唤醒按需 `Forward` 隧道**之前**即 `403` 拦截（攻击者无法借无效请求唤醒闲置机器）；POSIX 路径归一化拦截 `..`，上游返回 `text/html` 或 `application/xhtml+xml` 一律拦截返 `406 HTML_REQUIRES_PREVIEW_ORIGIN` 并强制 `Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`；Host 侧 ACP `fs/read_text_file` 与 `fs/write_text_file` 强制 `fs.realpathSync` 工作区沙箱校验（`B25`）。
 
@@ -1681,7 +1723,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 | 29 | 网关 `SIGKILL` 崩溃未来得及清路由表；百万心跳打爆 Redis 写入；或 Redis 主从切换把路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A` 双活脑裂） | `(clusterId, gatewayId, bootId, connId)` 四元组 + 网关进程独立 `(gatewayId, bootId)` 租约（心跳 **`0` 次 Redis 写**）；Worker `WorkerActiveConnectionFence` 单串行点拒收 `A` 上 `100%` 新 `OPEN(STALE_ROUTE)` 并触发 `B` 自愈覆盖路由 | `VF5, VF6` |
 | 30 | NAT 静默丢包导致 `Control WSS` 半开黑洞，Host `ws.send` 写入死内核缓冲区即提前推进 `published_pts` 与 `push_outbox.dispatched=1` 永久吞掉手机锁屏审批通知 | `SOUTH_WELCOME` 后才挂载监听器 + `deferPublicationAck: true`（仅收到网关 `SOUTH_PUB_ACK` 才推进水位）+ 双向 `20s ± 10%` `SOUTH_PING/PONG` 满 2 次丢 `Pong` 强断半开连接并自动重连补发 | `B32, VF7, VF10` |
 | 31 | K8s 滚动升级时 `preStop` 与 `SIGTERM` 重复重置截止时间，或瞬间踢断所有长连接引发重连尖峰与在途流大面积报错 | `105s` 四阶段幂等 `PodDrainStateMachine`（`0s` 摘除 `readiness` 拒新流 → `0~30s` 分批 `DRAIN` 抖动迁移 → `30~75s` 排空存量流 → `75~90s` `DRAIN_DEADLINE` 收尾早于 `105s` `SIGKILL`） | `VF8` |
-| 32 | 恶意租户在共享或伪造南向连接上注入跨账号 `SOUTH_COMMITTED_BATCH / PushSignal / DATA_OUTPUT_CHUNK`、重放拨号票据、传内网 Pod IP 探测 SSRF、或借 ACP `fs/*` 软链逃逸工作区 | 南向全帧会话身份硬绑定（`1008 AUTH_FORBIDDEN`）+ Host 密钥签名握手（§6.6，v6.0 代码为 HMAC 票据）与 `ByomSecurityGate` 内网目标拦截（零敏感日志）+ ACP `fs.realpathSync` 沙箱与 `maxPayload` 防爆帧 | `B8, B17, B24, B25, VF9, VF10` |
+| 32 | 恶意租户在共享或伪造南向连接上注入跨账号 `SOUTH_COMMITTED_BATCH / PushSignal / DATA_OUTPUT_CHUNK`、重放握手签名、传内网 Pod IP 探测 SSRF、或借 ACP `fs/*` 软链逃逸工作区 | 南向全帧会话身份硬绑定（`1008 AUTH_FORBIDDEN`）+ Host 密钥签名握手（§6.6）与 `ByomSecurityGate` 内网目标拦截（零敏感日志）+ ACP `fs.realpathSync` 沙箱与 `maxPayload` 防爆帧 | `B8, B17, B24, B25, VF9, VF10` |
 | 33 | 某会话的一条指令迟迟无应答，按整台 Agent 排队使其他会话的“停止”一起等待；或为提速让停止无条件插队，结果停止先于目标提交到达而失效 | 定序域收窄到会话；停止只等待自己的目标 `turn.submit`，并使用专用在途名额；审批不得越过更早的停止 | `T134–T138` |
 | 34 | 网关已答复“已受理”后集群故障，备 Cell 用空信箱接管，指令滞留；旧 Cell 恢复后又重复派发；有损恢复让已撤回的任务复活 | 信箱属于账号并跨可用区同步持久化后才答复受理；`mailbox_epoch` 围栏旧 Cell；有损恢复出的任务一律待用户确认，客户端凭原 `clientCommandId` 补投 | `T139–T143` |
 | 35 | Host 自报账号即可冒充 Agent；云端实例从快照克隆后带着同一把密钥同时接入；攻击者看到配对码后抢先批准，把用户的电脑接到自己账号下 | 账号只由登记记录得出，每条连接都要签名一次性 `nonce`；密钥不进磁盘与快照，每次启动换新密钥并使旧密钥失效；配对须在 App 与电脑两端分别确认 | `T145–T158` |
@@ -1810,7 +1852,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，需随代码一起更新并重跑；`T134–T144` 为 v6.1 新增项，`T145–T158` 为 v6.2 新增项，**均未实现**。`VF9` 与 `VF10` 中的拨号票据用例须在落地 §6.6 时改为签名握手。
+> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）已实现并通过，其中 `T150`、`T158` 涉及云端启动授权的部分除外；`T139–T143`（§6.4）与 `T152–T154`（云端启动授权）**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |
@@ -1901,7 +1943,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T85** | **批准已执行但回传网关 ACK 丢失后，分别经历 `30d`、`30d + 1ms`（开/关 GC）、`10s` 批准后灾备快照与 `10s` 批准前旧灾备快照恢复并重复重连（`v4.1` Probe A）** | 有回执恒结算 `committed`；跨过 `receipt_history_floor_ms` GC 截止点或批准前旧快照恢复均写 `indeterminate_closed` 并结算为 `indeterminate`（绝不误标 `expired`，重复重连稳定不漂移，支持后续凭可验证 `'committed'` 回执收敛） |
 | **T86** | **客户端已耗 `899,999ms`（仅剩 `1ms` 预算）的 `turn.interrupt` 在在线直投与离线信箱两条路径分别经历 `1ms` 刚好到期与 `2ms` 超限延迟（`v4.1` Probe B）** | 双路径共用 `computeCommandExecutionBudget` 与 Host 单调时钟扣减：`1ms` 正常提交取消，`2ms` 双路径一致判 `expired`（`0` 次停止调用） |
 | **T87** | **`Run R` 第 2 代预约超时后 `Run S` 启动亦进入自身第 2 代预约，此时迟到的无目标整队 `expectedHandoffGeneration = 2` 恢复请求到达（`v4.1` Probe C）** | `expectedHandoffGeneration` 强制要求与 `targetAttemptId` 成对绑定，单独传代次立即抛 `RESUME_RESERVATION_TARGET_REQUIRED`，完整保留 `s:att1` 预约 |
-| **T88** | **同一孤儿 `conversation.markRead` 走在线/离线双入口、在线专用审批孤儿拒绝、以及全 12 条规则的四字段（`fromStatuses / pathGuard / to / commandJsonRule`）与非法来源/错误策略拒绝码穷举（`v4.1` Probe D & `v4.2` `--rules`）** | `resolveMailboxTransitionRule` 直接驱动运行时：双路径孤儿拒绝落 `rejected(body=1)`，在线审批 `0` 正文落盘；单独篡改目标状态、放宽 `pathGuard` 或向 `fromStatuses` 混入 `committed` 均必触发测试失败 |
+| **T88** | **同一孤儿 `conversation.markRead` 走在线/离线双入口、在线专用审批孤儿拒绝、以及全 13 条规则的四字段（`fromStatuses / pathGuard / to / commandJsonRule`）与非法来源/错误策略拒绝码穷举（`v4.1` Probe D & `v4.2` `--rules`）** | `resolveMailboxTransitionRule` 直接驱动运行时：双路径孤儿拒绝落 `rejected(body=1)`，在线审批 `0` 正文落盘；单独篡改目标状态、放宽 `pathGuard` 或向 `fromStatuses` 混入 `committed` 均必触发测试失败 |
 | **T89** | **客户端 `clickApprovalOnClient` vs 直接 `submitMailboxCommand` 在正常返回与 Host 提交后丢失 ACK 重连四组组合下的网关账本一致性（`v4.2` Probe D）** | 四组一致：Host 执行时网关均登记 `claimed(body=0)`，丢 ACK 转 `dispatched_unconfirmed` 并在重连后凭回执收敛为 `committed`，Provider 恒执行 `1` 次 |
 | **T90** | **在线批准提交时传入 `submittedEventLogId = null`，丢 ACK 后从批准前快照恢复且恢复机时钟偏移为 `+1ms`、`0ms` 与 `-1000ms`（`v4.2` Probe A）** | 网关持久化实际派发的 `dispatched_event_log_id`；恢复换代后不依赖恢复机墙钟快慢，四组全部写入 `indeterminate_closed` 并结算为 `indeterminate`，绝不误判 `expired` |
 | **T91** | **批准已提交但丢 ACK 保持 `dispatched_unconfirmed`，离线满 `30d + 1ms`（Host 回执仍在）后重连前收到重复请求（`v4.2` Probe B）** | 未结算记录严格免疫墓碑过期清理（`beforeReconnect = 'dispatched_unconfirmed'`），Agent 重连后精确对账收敛为 `committed` |
@@ -1996,7 +2038,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **VF6** | `1,000` 次心跳写压测 + Redis 主从故障切换导致路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A`） | `1,000` 次心跳 **`0` 次 Redis 写**；`WorkerActiveConnectionFence` 拒收 `A` 上 `100%` 新 `OPEN(STALE_ROUTE)` 并自动修复目录回 `B` |
 | **VF7** | NAT 静默丢包形成 TCP 半开连接（夹杂错误 nonce 伪造 `Pong`） | 错误 nonce 被拒；`20s ± 10%` 双向探测连续 `2` 次丢 `Pong`（`~40s`）判定 `dead_half_open` 主动断连 |
 | **VF8** | K8s 滚动升级 `105s` `PodDrainStateMachine`（`preStop` + `SIGTERM` 双触发、新流请求、`45s` 短流与 `>75s` 长流） | 双触发严格幂等不重置截止时间；`0s` 摘除 `readiness` 并 `100%` 拒新升级/新 `OPEN`；`45s` 流正常完结，`75s` 残余流发 `DRAIN_DEADLINE` |
-| **VF9** | 伪造/跨池/过期/重放拨号票据、跨租户 `OPEN`、客户端指定内网 Pod IP，以及审计日志扫描 | 全数以精确错误码拦截；`sanitizedAuditLogs` 记录完整允许/拒绝元数据且含 **`0` 处** 密钥、票据、命令、终端或文件载荷 |
+| **VF9** | 跨租户 `OPEN`、客户端指定内网 Pod IP，以及审计日志扫描 | 全数以精确错误码拦截；`sanitizedAuditLogs` 记录完整允许/拒绝元数据且含 **`0` 处** 密钥、票据、命令、终端或文件载荷 |
 | **VF10** | **真实 HTTP + WebSocket 全链路 E2E**：`1+0` 稳态 → 越权/SSRF 前置拦截 → `20` 并发 `40KiB` POST `/a/{id}/api/echo` → `text/html` 拦截 → 空闲自动关 `Data WSS` → `Control WSS` 半开黑洞下 `SOUTH_PUB_ACK` 系统 Push 自愈 | 闲置 `0` `Data WSS`；被拒请求 `0` 次唤醒；`20` 并发冷请求仅触发 **`1` 次** `Data WSS` 握手并全返 `200`；HTML 返 `406`；空闲自动关回 `0`；半开黑洞探测重连后 `publishedPts` 与高优审批 Push `100%` 补齐收敛 |
 
 #### C. `B1–B32` 四轮分布式、多租户安全与 ACP 沙箱对抗探针（`test/stage0-adversarial-probes.mjs --check`，`32/32 OK`）
