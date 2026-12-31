@@ -701,16 +701,7 @@ export async function startAgentHostDaemon(opts: {
   };
   kernel.setListeners({});
 
-  // 3. Start Effect background `EffectOutbox` + `Early Stop` reaper worker fiber (`B13` Fix):
-  const hasPendingEarlyStopCandidates = (): boolean => {
-    const row = db
-      .prepare(
-        "SELECT 1 AS ok FROM run_attempts WHERE pending_interrupt = 1 AND provider_turn_started = 0 AND status = 'cancelling' LIMIT 1",
-      )
-      .get() as { ok: number } | undefined;
-    return row !== undefined;
-  };
-
+  // 3. Start Effect background `EffectOutbox` + deadline worker fiber (`B13` Fix):
   const workerLoopEffect = Effect.gen(function* () {
     while (!stopping) {
       let progressed = true;
@@ -718,7 +709,7 @@ export async function startAgentHostDaemon(opts: {
         progressed = yield* hostLock.withPermits(1)(
           Effect.sync(() => {
             const nowMs = Date.now();
-            const reaped = kernel.enforceEarlyStopGraceTimeout(nowMs, opts.earlyStopGraceMs);
+            const settled = kernel.settleDeadlines(nowMs, opts.earlyStopGraceMs);
             const eff = canClaimEffects() ? kernel.stepEffectWorker(undefined, nowMs) : null;
             if (eff !== null) {
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
@@ -726,17 +717,17 @@ export async function startAgentHostDaemon(opts: {
               // and idle reaper auto-closes Data WSS back to 0 after `forwardIdleCloseMs`!):
               void ensureDataWsConnected().catch(() => {});
             }
-            return reaped > 0 || eff !== null;
+            return settled > 0 || eff !== null;
           }),
         );
       }
       if (stopping) break;
-      const needsGraceTick = yield* hostLock.withPermits(1)(
-        Effect.sync(() => hasPendingEarlyStopCandidates()),
+      const nextDeadlineMs = yield* hostLock.withPermits(1)(
+        Effect.sync(() => kernel.nextDeadlineMs(opts.earlyStopGraceMs)),
       );
-      if (needsGraceTick) {
+      if (nextDeadlineMs !== null) {
         const maybeWake = yield* Queue.take(workerWakeQueue).pipe(
-          Effect.timeoutOption("50 millis"),
+          Effect.timeoutOption(Math.max(1, nextDeadlineMs - Date.now())),
         );
         if (maybeWake._tag === "Some" && !maybeWake.value) break;
       } else {
