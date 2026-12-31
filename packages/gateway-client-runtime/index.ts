@@ -30,7 +30,10 @@ import {
   type ConversationSummaryView,
   type ExpectedRecoveryScope,
   type GetDifferenceResponse,
+  type AuthRefreshResult,
+  type IssueWsTicketRequest,
   type IssueWsTicketResponse,
+  type WireErrorPayload,
   type MailboxCommand,
   type MailboxCommandOutcomeView,
   type MailboxLedgerStatus,
@@ -70,9 +73,56 @@ export class NorthboundTransportDriver extends Context.Service<
   }
 >()("@starlink/gateway-client-runtime/NorthboundTransportDriver") {}
 
+/**
+ * 取得当前有效的访问令牌。每次拨号和续期时调用，由应用负责登录、缓存和换新，SDK 不保存令牌。
+ */
+export type AccessTokenProvider = () => Promise<string>;
+
+/** 续期失败后剩余时长低于此值就不再尝试，等网关断开后重新拨号。 */
+const MIN_REFRESH_WINDOW_MS = 1_000;
+
+const requestWsTicket = async (opts: {
+  readonly gatewayHttpBaseUrl: string;
+  readonly accessToken: AccessTokenProvider;
+  readonly accountId: string;
+  readonly deviceId: string;
+  readonly platform: IssueWsTicketRequest["platform"];
+}): Promise<IssueWsTicketResponse> => {
+  const res = await fetch(`${opts.gatewayHttpBaseUrl}/v1/ws-tickets`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${await opts.accessToken()}`,
+    },
+    body: JSON.stringify({
+      deviceId: opts.deviceId,
+      platform: opts.platform,
+    } satisfies IssueWsTicketRequest),
+  });
+  if (!res.ok) {
+    // 保留网关给出的错误码：凭证无效需要重新登录，与网络故障不是一回事。
+    const err = (await res.json().catch(() => null)) as WireErrorPayload | null;
+    throw new ProtocolInvariantError(
+      err?.code ?? "WS_TICKET_ISSUE_FAILED",
+      err?.message ?? `wsTicket HTTP ${res.status}`,
+      err?.retryable ?? true,
+    );
+  }
+  const ticket = (await res.json()) as IssueWsTicketResponse;
+  if (ticket.accountId !== opts.accountId) {
+    throw new ProtocolInvariantError(
+      "AUTH_ACCOUNT_MISMATCH",
+      "Access token belongs to a different account than this local store",
+      false,
+    );
+  }
+  return ticket;
+};
+
 export function makeLiveWebSocketDriverLayer(opts: {
   readonly gatewayHttpBaseUrl: string;
   readonly gatewayWsBaseUrl: string;
+  readonly accessToken: AccessTokenProvider;
   readonly accountId: string;
   readonly deviceId: string;
   readonly platform: "ios" | "android" | "web" | "desktop";
@@ -89,23 +139,11 @@ export function makeLiveWebSocketDriverLayer(opts: {
         Effect.gen(function* () {
           // 1. Issue short-lived one-time `wsTicket` over HTTP POST:
           const ticketResp = yield* Effect.tryPromise({
-            try: async () => {
-              const res = await fetch(`${opts.gatewayHttpBaseUrl}/auth/ws-ticket`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  accountId: opts.accountId,
-                  deviceId: opts.deviceId,
-                  platform: opts.platform,
-                }),
-              });
-              if (!res.ok) {
-                throw new Error(`wsTicket HTTP ${res.status}`);
-              }
-              return (await res.json()) as IssueWsTicketResponse;
-            },
+            try: () => requestWsTicket(opts),
             catch: (err) =>
-              new ProtocolInvariantError("WS_TICKET_ISSUE_FAILED", String(err), true),
+              err instanceof ProtocolInvariantError
+                ? err
+                : new ProtocolInvariantError("WS_TICKET_ISSUE_FAILED", String(err), true),
           });
 
           const socketId = `nbws_${opts.deviceId}_${socketSeq++}`;
@@ -266,6 +304,30 @@ export function makeLiveWebSocketDriverLayer(opts: {
               );
               return { result: out.result as T, serverNowMs: out.serverNowMs };
             });
+
+          // 3. 到期前在连接内续期（`auth.refresh`）；随连接的 Scope 一起结束。
+          yield* Effect.gen(function* () {
+            let leftMs = ticketResp.authorizationTtlMs;
+            while (leftMs >= MIN_REFRESH_WINDOW_MS) {
+              const waitMs = Math.floor(leftMs * 0.8);
+              yield* Effect.sleep(`${waitMs} millis`);
+              const refreshed = yield* Effect.exit(
+                Effect.tryPromise({
+                  try: () => opts.accessToken(),
+                  catch: (err) =>
+                    new ProtocolInvariantError("ACCESS_TOKEN_UNAVAILABLE", String(err), true),
+                }).pipe(
+                  Effect.flatMap((accessToken) =>
+                    callRpc<AuthRefreshResult>({ method: "auth.refresh", params: { accessToken } }),
+                  ),
+                ),
+              );
+              leftMs =
+                refreshed._tag === "Success"
+                  ? refreshed.value.result.authorizationTtlMs
+                  : leftMs - waitMs;
+            }
+          }).pipe(Effect.forkScoped);
 
           return {
             socketId,
@@ -1345,6 +1407,7 @@ export class AmgClientService extends Context.Service<
 export function createAmgMobileWebSdk(opts: {
   readonly gatewayHttpBaseUrl: string;
   readonly gatewayWsBaseUrl: string;
+  readonly accessToken: AccessTokenProvider;
   readonly accountId: string;
   readonly deviceId: string;
   readonly platform?: "ios" | "android" | "web" | "desktop";
@@ -1356,6 +1419,7 @@ export function createAmgMobileWebSdk(opts: {
   const driverLayer = makeLiveWebSocketDriverLayer({
     gatewayHttpBaseUrl: opts.gatewayHttpBaseUrl,
     gatewayWsBaseUrl: opts.gatewayWsBaseUrl,
+    accessToken: opts.accessToken,
     accountId: opts.accountId,
     deviceId: opts.deviceId,
     platform: opts.platform ?? "ios",

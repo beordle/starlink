@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./clientAuth": "./clientAuth.ts",
     "./contracts": "./contracts.ts",
     "./schema": "./schema.ts"
   }

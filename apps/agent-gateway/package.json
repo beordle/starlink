@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./clientAuth": "./clientAuth.ts",
     "./kernel": "./kernel.ts",
     "./mailboxDispatcher": "./mailboxDispatcher.ts"
   },
@@ -12,6 +13,7 @@
     "@starlink/gateway-contracts": "*",
     "@starlink/tunnel-forward": "*",
     "effect": "^4.2.3",
+    "jose": "^6.3.1",
     "ws": "^8.23.4"
   }
 }

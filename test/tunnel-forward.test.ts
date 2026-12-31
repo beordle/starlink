@@ -17,7 +17,9 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
 import { startAgentHostDaemon } from "@starlink/agent-host-runtime";
+import { createTestIdentityProvider } from "@starlink/gateway-testkit";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 import {
   BidirectionalHeartbeatMonitor,
@@ -717,7 +719,10 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
   });
 
   it("VF10: Live sockets E2E — 1+0 steady state, 20 concurrent HTTP /a/{agentId}/api/* single-flight dial + idle reaper, and half-open SOUTH_PUB_ACK push survival", async () => {
+    const identity = await createTestIdentityProvider();
+    const ownerAuth = `Bearer ${await identity.issue("acc-1")}`;
     const gw = await startLiveGatewayServer({
+      clientAuthenticator: makeJwtClientAuthenticator(identity),
       clusterId: "cell-live-1",
       gatewayId: "gw-live-1",
       requireDialTickets: true,
@@ -790,13 +795,13 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
 
       // 2. Unauthorized / SSRF prechecks fail BEFORE dialing any Forward tunnel (`getDataDialCount() === 0`!):
       const crossTenantRes = await fetch(`${gw.httpBaseUrl}/a/ag-forward/api/echo`, {
-        headers: { "x-starlink-account-id": "acc-evil" },
+        headers: { authorization: `Bearer ${await identity.issue("acc-evil")}` },
       });
       assert.equal(crossTenantRes.status, 403);
 
       const arbitraryIpRes = await fetch(`${gw.httpBaseUrl}/a/ag-forward/api/echo`, {
         headers: {
-          "x-starlink-account-id": "acc-1",
+          authorization: ownerAuth,
           "x-starlink-target-pod-ip": "10.244.0.99:8080",
         },
       });
@@ -811,7 +816,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
           fetch(`${gw.httpBaseUrl}/a/ag-forward/api/echo?i=${idx}`, {
             method: "POST",
             headers: {
-              "x-starlink-account-id": "acc-1",
+              authorization: ownerAuth,
               "content-type": "application/octet-stream",
             },
             body: body40k,
@@ -837,7 +842,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
 
       // 4. HTML content on main Gateway origin is blocked with `406 HTML_REQUIRES_PREVIEW_ORIGIN`:
       const htmlRes = await fetch(`${gw.httpBaseUrl}/a/ag-forward/api/html`, {
-        headers: { "x-starlink-account-id": "acc-1" },
+        headers: { authorization: ownerAuth },
       });
       assert.equal(htmlRes.status, 406);
       assert.equal(await htmlRes.text(), "HTML_REQUIRES_PREVIEW_ORIGIN");

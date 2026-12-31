@@ -2,9 +2,12 @@
  * Standalone OS Process #1 Entrypoint: `apps/agent-gateway/bin.ts`
  *
  * Usage:
- *   node apps/agent-gateway/bin.ts --db /path/to/gateway.sqlite --port 0
+ *   node apps/agent-gateway/bin.ts --db /path/to/gateway.sqlite --port 0 \
+ *     --auth-jwks <file | https URL> --auth-issuer <iss> --auth-audience <aud>
+ * 三个 `--auth-*` 参数描述签发访问令牌的账号系统，缺一不可：没有它们网关不会启动。
  * Prints `GATEWAY_READY {"port":...,"httpBaseUrl":...,"wsBaseUrl":...}` on stdout when listening.
  */
+import { loadJwks, makeJwtClientAuthenticator } from "./clientAuth.ts";
 import { startLiveGatewayServer } from "./index.ts";
 
 function getArg(flag: string, fallback: string): string {
@@ -12,10 +15,26 @@ function getArg(flag: string, fallback: string): string {
   return idx !== -1 && process.argv[idx + 1] ? process.argv[idx + 1]! : fallback;
 }
 
+function requireArg(flag: string): string {
+  const value = getArg(flag, "");
+  if (!value) {
+    throw new Error(`Missing required ${flag}`);
+  }
+  return value;
+}
+
 const dbPath = getArg("--db", ":memory:");
 const port = Number(getArg("--port", "0"));
 
-const server = await startLiveGatewayServer({ dbPath, port });
+const server = await startLiveGatewayServer({
+  dbPath,
+  port,
+  clientAuthenticator: makeJwtClientAuthenticator({
+    jwks: loadJwks(requireArg("--auth-jwks")),
+    issuer: requireArg("--auth-issuer"),
+    audience: requireArg("--auth-audience"),
+  }),
+});
 process.stdout.write(
   `GATEWAY_READY ${JSON.stringify({
     pid: process.pid,

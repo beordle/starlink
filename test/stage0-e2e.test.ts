@@ -35,6 +35,7 @@ import {
   createAmgMobileWebSdk,
 } from "@starlink/gateway-client-runtime";
 import {
+  createTestIdentityProvider,
   isPidAlive,
   spawnAgentHostOsProcess,
   spawnGatewayOsProcess,
@@ -59,10 +60,13 @@ const T3_ELICITATION_TRANSCRIPT = path.resolve(
   "fixtures/t3code/acp_elicitation.ndjson",
 );
 
+const identity = await createTestIdentityProvider();
+
 test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts` (ACP v2 AcpAgent.layerStdio)", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "amg-t3-mock-peer-"));
   const gwProc = await spawnGatewayOsProcess({
     gatewayBinPath: GATEWAY_BIN,
+    identity,
     dbPath: path.join(tmpRoot, "gateway.sqlite"),
   });
   const hostProc = await spawnAgentHostOsProcess({
@@ -78,6 +82,7 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
   const phoneSdk = createAmgMobileWebSdk({
     gatewayHttpBaseUrl: gwProc.httpBaseUrl,
     gatewayWsBaseUrl: gwProc.wsBaseUrl,
+    accessToken: () => identity.issue("acc-t3"),
     accountId: "acc-t3",
     deviceId: "iphone-t3",
     platform: "ios",
@@ -186,12 +191,14 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
 
   const gwProc = await spawnGatewayOsProcess({
     gatewayBinPath: GATEWAY_BIN,
+    identity,
     dbPath: gatewayDbPath,
   });
 
   const phoneSdk = createAmgMobileWebSdk({
     gatewayHttpBaseUrl: gwProc.httpBaseUrl,
     gatewayWsBaseUrl: gwProc.wsBaseUrl,
+    accessToken: () => identity.issue("acc-starlink-1"),
     accountId: "acc-starlink-1",
     deviceId: "iphone-16-pro",
     platform: "ios",
@@ -200,6 +207,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
   const webSdk = createAmgMobileWebSdk({
     gatewayHttpBaseUrl: gwProc.httpBaseUrl,
     gatewayWsBaseUrl: gwProc.wsBaseUrl,
+    accessToken: () => identity.issue("acc-starlink-1"),
     accountId: "acc-starlink-1",
     deviceId: "mac-web-tab",
     platform: "web",
@@ -211,11 +219,13 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
 
   try {
     // 1. One-time `wsTicket` `GETDEL` anti-replay over real HTTP + WebSocket Upgrade:
-    const ticketRes = await fetch(`${gwProc.httpBaseUrl}/auth/ws-ticket`, {
+    const ticketRes = await fetch(`${gwProc.httpBaseUrl}/v1/ws-tickets`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${await identity.issue("acc-starlink-1")}`,
+      },
       body: JSON.stringify({
-        accountId: "acc-starlink-1",
         deviceId: "probe-ticket-dev",
         platform: "ios",
       }),

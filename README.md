@@ -12,10 +12,23 @@
    - `MultiClusterDirectory` & `WorkerActiveConnectionFence`（`(clusterId, gatewayId, bootId, connId)` 四元组路由、心跳 **`0` Redis 写**、CAS 注销、Redis 主从回滚 `A -> B -> A` 免疫与路由自愈）；
    - `BidirectionalHeartbeatMonitor`（`20s ± 10%` 双向探测，2 次丢 `Pong` 掐断半开连接）、`PodDrainStateMachine`（K8s `105s` 四阶段幂等摘流）、`ByomSecurityGate`（`HMAC-SHA256` 一次性 `challengeNonce` 拨号票据、跨租户与内网 Pod IP SSRF 拦截、零敏感载荷脱敏审计）。
 3. **`packages/effect-acp`**：直接引入 `t3code` 的纯 `Effect v4` ACP v1.21 + v2 alpha.3 双向协议引擎与官方测试桩 `test/fixtures/acp-mock-peer.ts`。
-4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /auth/ws-ticket`、`WS /northbound`、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（前置鉴权/防 SSRF/禁 HTML `406` + `16KiB` 多路复用流）。
+4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /v1/ws-tickets`（须带访问令牌）、`WS /northbound`、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（前置鉴权/防 SSRF/禁 HTML `406` + `16KiB` 多路复用流）。
 5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data` + 空闲自动回收）、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
 6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，`150ms` 亮屏竞速重连）、静默连接 RPC Watchdog、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
 7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
+
+## 客户端鉴权
+
+网关只验证账号系统签发的短期 JWT 访问令牌，不签发、不保存用户凭证。启动时必须指明账号系统，否则拒绝启动：
+
+```bash
+node apps/agent-gateway/bin.ts --db gateway.sqlite --port 8080 \
+  --auth-jwks https://identity.example/jwks.json --auth-issuer https://identity.example --auth-audience agent-gateway
+```
+
+令牌的 `sub` 是账号，`scope` 是以空格分隔的权限：`agent.read`（读取与推送）、`agent.write`（提交、撤回、停止）、`agent.approve`（回应审批）、`agent.endpoint`（访问 `/a/{agentId}/*`）。每个 RPC 需要哪个权限见 `packages/gateway-contracts/clientAuth.ts`。
+
+SDK 通过 `accessToken: () => Promise<string>` 向应用索取令牌，拨号时使用，并在到期前于连接内续期。
 
 ## 一键运行全量验收
 
@@ -24,6 +37,6 @@
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发 (4/4) -> 24/24 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发 (4/4) + 鉴权 (7/7) -> 31/31 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 ```
