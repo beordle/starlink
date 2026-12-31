@@ -21,10 +21,10 @@ import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 
 import {
+  ENDPOINT_STREAM_LIMITS,
   ProtocolInvariantError,
   type BackoffServerHint,
   type ForwardStreamMode,
-  type ForwardStreamResetCode,
   type GatewayProcessLease,
   type SouthboundPoolKind,
   type WorkerFourTupleRoute,
@@ -473,6 +473,11 @@ export class OnDemandForwardPool<THandle> {
     };
   }
 
+  /** 现有的隧道；没有或正在拨号时为 null。 */
+  get current(): THandle | null {
+    return this.ready?.handle ?? null;
+  }
+
   /** 取用隧道直到调用方的 `Scope` 关闭。 */
   acquireStream(opts: {
     readonly budgetMs: number;
@@ -548,6 +553,39 @@ export class OnDemandForwardPool<THandle> {
     if (tunnel?.handle === handle && tunnel.idleUntilMs !== null) {
       tunnel.idleUntilMs = nowMs + this.idleRetentionMs();
     }
+  }
+
+  /**
+   * 接管一条由对端建立的隧道，从此由池决定何时闲置关闭；`release` 关闭隧道。
+   * 正在进行的拨号就此完成。对端只在旧隧道不可用时才会重新建立，因此它取代现有的那条。
+   */
+  adopt(handle: THandle, release: Effect.Effect<void>): Effect.Effect<void> {
+    return Effect.clockWith((clock) => {
+      if (this.closed) return release;
+      const previous = this.ready;
+      const dial = this.dialing;
+      const tunnel: PooledTunnel<THandle> = {
+        handle,
+        scope: Scope.forkUnsafe(this.scope),
+        streams: 0,
+        idleUntilMs: null,
+        reaperRunning: false,
+      };
+      this.ready = tunnel;
+      this.dialing = null;
+      this.backoff.markReady(clock.currentTimeMillisUnsafe());
+      return Scope.addFinalizer(tunnel.scope, release).pipe(
+        Effect.andThen(
+          Effect.suspend(() => {
+            if (dial) Deferred.doneUnsafe(dial.result, Effect.succeed(tunnel));
+            return dial ? Scope.close(dial.scope, Exit.void) : Effect.void;
+          }),
+        ),
+        Effect.andThen(previous ? Scope.close(previous.scope, Exit.void) : Effect.void),
+        Effect.andThen(this.settleUnused),
+        Effect.uninterruptible,
+      );
+    });
   }
 
   /** 隧道已断：立即让位给下一次拨号，并计入退避。 */
@@ -748,9 +786,7 @@ interface InternalMuxStream {
   readonly streamId: number;
   readonly requestId: string;
   readonly mode: ForwardStreamMode;
-  openSentOnWire: boolean;
   openConfirmed: boolean;
-  payloadBytesSent: number;
   nextChunkSeq: number;
   queuedChunks: Uint8Array[];
   queuedHeadOffset: number;
@@ -759,7 +795,6 @@ interface InternalMuxStream {
   blockedSinceMs: number | null;
   lastProgressAtMs: number;
   closed: boolean;
-  resetReason: ForwardStreamResetCode | null;
 }
 
 export class FourTierStreamMux {
@@ -773,11 +808,8 @@ export class FourTierStreamMux {
   private readonly streams = new Map<number, InternalMuxStream>();
   private tunnelQueuedBytes = 0;
   private rrCursor = 0;
-  public readonly resetEvents: Array<{
-    readonly streamId: number;
-    readonly requestId: string;
-    readonly code: ForwardStreamResetCode;
-  }> = [];
+  /** 每条流在 Pod 配额中一次预留的字节数，已打开的流因此不会中途缺内存。 */
+  private readonly reservedBytesPerStream: number;
 
   constructor(opts?: {
     readonly podBudget?: PodMemoryBudget;
@@ -786,13 +818,16 @@ export class FourTierStreamMux {
     readonly slowConsumerTimeoutMs?: number;
     readonly maxStreamsPerTunnel?: number;
     readonly maxTunnelQueuedBytes?: number;
+    /** 每条流的接收额度；由传输层缓冲，但同样计入 Pod 配额。 */
+    readonly receiveWindowBytes?: number;
   }) {
     this.podBudget = opts?.podBudget ?? new PodMemoryBudget();
     this.maxFrameSliceBytes = opts?.maxFrameSliceBytes ?? 16 * 1024;
     this.maxStreamQueuedBytes = opts?.maxStreamQueuedBytes ?? 64 * 1024;
-    this.slowConsumerTimeoutMs = opts?.slowConsumerTimeoutMs ?? 5_000;
+    this.slowConsumerTimeoutMs = opts?.slowConsumerTimeoutMs ?? ENDPOINT_STREAM_LIMITS.STALL_TIMEOUT_MS;
     this.maxStreamsPerTunnel = opts?.maxStreamsPerTunnel ?? 64;
     this.maxTunnelQueuedBytes = opts?.maxTunnelQueuedBytes ?? 2 * 1024 * 1024;
+    this.reservedBytesPerStream = this.maxStreamQueuedBytes + (opts?.receiveWindowBytes ?? 0);
   }
 
   get stats(): {
@@ -825,13 +860,14 @@ export class FourTierStreamMux {
     if (input.mode === "batch" && this.podBudget.isBatchThrottled(input.nowMs)) {
       return { ok: false, code: "BATCH_SHEDDING" };
     }
+    if (!this.podBudget.tryReserveSync(this.reservedBytesPerStream)) {
+      return { ok: false, code: "QUOTA_EXCEEDED" };
+    }
     this.streams.set(input.streamId, {
       streamId: input.streamId,
       requestId: input.requestId,
       mode: input.mode,
-      openSentOnWire: true,
       openConfirmed: false,
-      payloadBytesSent: 0,
       nextChunkSeq: 1,
       queuedChunks: [],
       queuedHeadOffset: 0,
@@ -840,7 +876,6 @@ export class FourTierStreamMux {
       blockedSinceMs: null,
       lastProgressAtMs: input.nowMs,
       closed: false,
-      resetReason: null,
     });
     return { ok: true };
   }
@@ -852,9 +887,26 @@ export class FourTierStreamMux {
     st.lastProgressAtMs = nowMs;
   }
 
+  queuedBytesOf(streamId: number): number {
+    return this.streams.get(streamId)?.queuedBytes ?? 0;
+  }
+
+  /** 现在可以放入多少字节而不触及单流与单隧道上限。 */
+  writableBytesOf(streamId: number): number {
+    const st = this.streams.get(streamId);
+    if (!st) return 0;
+    return Math.max(
+      0,
+      Math.min(
+        this.maxStreamQueuedBytes - st.queuedBytes,
+        this.maxTunnelQueuedBytes - this.tunnelQueuedBytes,
+      ),
+    );
+  }
+
   /**
    * Synchronous zero-Fiber-allocation hot path:
-   * Enforces per-stream (`64KiB`), per-tunnel (`2MiB`), and per-Pod (`512MiB`) ceilings in O(1)!
+   * Enforces per-stream (`64KiB`) and per-tunnel (`2MiB`) ceilings in O(1); Pod 配额已在开流时预留。
    */
   pushChunkSync(
     streamId: number,
@@ -862,7 +914,7 @@ export class FourTierStreamMux {
     nowMs: number,
   ):
     | { readonly ok: true }
-    | { readonly ok: false; readonly code: "STREAM_CLOSED" | "STREAM_BACKPRESSURE" | "TUNNEL_QUOTA" | "POD_QUOTA" } {
+    | { readonly ok: false; readonly code: "STREAM_CLOSED" | "STREAM_BACKPRESSURE" | "TUNNEL_QUOTA" } {
     const st = this.streams.get(streamId);
     if (!st || st.closed) {
       return { ok: false, code: "STREAM_CLOSED" };
@@ -878,9 +930,6 @@ export class FourTierStreamMux {
     }
     if (this.tunnelQueuedBytes + len > this.maxTunnelQueuedBytes) {
       return { ok: false, code: "TUNNEL_QUOTA" };
-    }
-    if (!this.podBudget.tryReserveSync(len)) {
-      return { ok: false, code: "POD_QUOTA" };
     }
 
     st.queuedChunks.push(chunk);
@@ -937,7 +986,6 @@ export class FourTierStreamMux {
         );
         const slice = this.popBytesFromStreamSync(st, maxTake);
         st.downstreamCreditBytes -= slice.byteLength;
-        st.payloadBytesSent += slice.byteLength;
         st.lastProgressAtMs = nowMs;
         st.blockedSinceMs = st.queuedBytes > 0 && st.downstreamCreditBytes === 0 ? nowMs : null;
 
@@ -966,7 +1014,6 @@ export class FourTierStreamMux {
       }
       st.queuedBytes -= takeBytes;
       this.tunnelQueuedBytes -= takeBytes;
-      this.podBudget.releaseSync(takeBytes);
       return view;
     }
 
@@ -986,13 +1033,12 @@ export class FourTierStreamMux {
     }
     st.queuedBytes -= written;
     this.tunnelQueuedBytes -= written;
-    this.podBudget.releaseSync(written);
     return merged;
   }
 
   /**
    * Sweeps ONLY streams that have pending queued bytes (`queuedBytes > 0` or blocked on 0 credit)
-   * with zero write progress for `>= slowConsumerTimeoutMs` (`5,000ms`).
+   * with zero write progress for `>= slowConsumerTimeoutMs`.
    * Idle streams (`queuedBytes === 0` and not blocked) NEVER trigger slow-consumer reset (`Starlink-Forward` §4)!
    */
   sweepSlowConsumersSync(nowMs: number): ReadonlyArray<{
@@ -1012,7 +1058,7 @@ export class FourTierStreamMux {
       if (!hasPendingBlockedData) continue;
       const stalledSince = st.blockedSinceMs ?? st.lastProgressAtMs;
       if (nowMs - stalledSince >= this.slowConsumerTimeoutMs) {
-        this.resetStreamSync(st.streamId, "SLOW_CONSUMER");
+        this.closeStreamSync(st.streamId);
         victims.push({
           streamId: st.streamId,
           requestId: st.requestId,
@@ -1023,46 +1069,23 @@ export class FourTierStreamMux {
     return victims;
   }
 
-  /**
-   * Idempotent stream cleanup (`releaseOnce` — never double-returns quota to `podBudget`!).
-   */
-  resetStreamSync(streamId: number, code: ForwardStreamResetCode): boolean {
+  /** 关闭一条流并归还它的全部配额；重复调用无效果，配额不会归还两次。 */
+  closeStreamSync(streamId: number): boolean {
     const st = this.streams.get(streamId);
     if (!st || st.closed) return false;
     st.closed = true;
-    st.resetReason = code;
-    const leftover = st.queuedBytes;
     st.queuedChunks = [];
     st.queuedHeadOffset = 0;
+    this.tunnelQueuedBytes -= st.queuedBytes;
     st.queuedBytes = 0;
-    if (leftover > 0) {
-      this.tunnelQueuedBytes = Math.max(0, this.tunnelQueuedBytes - leftover);
-      this.podBudget.releaseSync(leftover);
-    }
-    this.streams.delete(streamId);
-    this.resetEvents.push({ streamId, requestId: st.requestId, code });
-    return true;
-  }
-
-  closeStreamNormallySync(streamId: number): boolean {
-    const st = this.streams.get(streamId);
-    if (!st || st.closed) return false;
-    st.closed = true;
-    const leftover = st.queuedBytes;
-    st.queuedChunks = [];
-    st.queuedHeadOffset = 0;
-    st.queuedBytes = 0;
-    if (leftover > 0) {
-      this.tunnelQueuedBytes = Math.max(0, this.tunnelQueuedBytes - leftover);
-      this.podBudget.releaseSync(leftover);
-    }
+    this.podBudget.releaseSync(this.reservedBytesPerStream);
     this.streams.delete(streamId);
     return true;
   }
 
   /**
    * `VF5`: When the physical tunnel breaks mid-stream or after `OPEN` was already put on the wire,
-   * proxy auto-replay count MUST be ZERO (`OUTCOME_UNKNOWN` if `OPEN` unconfirmed, `STREAM_INTERRUPTED` if partial bytes sent)!
+   * proxy auto-replay count MUST be ZERO: `OUTCOME_UNKNOWN` 表示未收到对端的响应头（请求体可能已送达），否则为 `STREAM_INTERRUPTED`。
    */
   abortEntireTunnelOnTransportBreakSync(): ReadonlyArray<{
     readonly streamId: number;
@@ -1077,11 +1100,10 @@ export class FourTierStreamMux {
       readonly autoReplayed: false;
     }> = [];
     for (const st of [...this.streams.values()]) {
-      const status =
-        !st.openConfirmed && st.payloadBytesSent === 0
-          ? ("OUTCOME_UNKNOWN" as const)
-          : ("STREAM_INTERRUPTED" as const);
-      this.resetStreamSync(st.streamId, "PROTOCOL_ERROR");
+      const status = st.openConfirmed
+        ? ("STREAM_INTERRUPTED" as const)
+        : ("OUTCOME_UNKNOWN" as const);
+      this.closeStreamSync(st.streamId);
       reports.push({
         streamId: st.streamId,
         requestId: st.requestId,

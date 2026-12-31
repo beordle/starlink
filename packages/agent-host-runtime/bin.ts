@@ -11,7 +11,8 @@
  *   node packages/agent-host-runtime/bin.ts \
  *     --gateway https://gateway.example --db /path/to/host.sqlite \
  *     --workspace /path/to/workdir [--key-file /path/to/key.json] \
- *     [--golden /path/to/golden.ndjson]
+ *     [--endpoint-origin http://127.0.0.1:3000] [--golden /path/to/golden.ndjson]
+ * `--endpoint-origin` 是经网关 `/a/{agentId}/*` 访问的本机 HTTP 服务；不提供则不开放。
  *
  * 云端实例不配对，由编排方把一次性启动授权写入文件；文件与密钥都须放在 tmpfs：
  *   node packages/agent-host-runtime/bin.ts \
@@ -89,6 +90,7 @@ const daemonOptions = {
   workspaceDir: requireArg("--workspace"),
   acpCommand: getArg("--acp-cmd") || undefined,
   acpArgs: acpArgsJson ? (JSON.parse(acpArgsJson) as string[]) : undefined,
+  endpointOrigin: getArg("--endpoint-origin") || undefined,
   goldenTranscriptPath: getArg("--golden") || undefined,
   onNotice: ({ code, message }: { readonly code: string; readonly message: string }) =>
     void process.stderr.write(`HOST_NOTICE ${code}: ${message}\n`),

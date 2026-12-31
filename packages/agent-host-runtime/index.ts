@@ -2,7 +2,7 @@
  * `packages/agent-host-runtime` — Effect v4 Agent Host Daemon wrapping the full `v6.0`
  * 14-table SQLite WAL `EventSink` kernel + `Starlink-Forward` On-Demand Reverse Tunnel
  * (`1` permanent `Control/Notify` WSS + `0..1` on-demand `Data/Forward` WSS with single-flight dial,
- * `SOUTH_PUB_ACK` half-open survival, `WorkerActiveConnectionFence`, and multiplexed HTTP Endpoint proxy)
+ * `SOUTH_PUB_ACK` half-open survival, `WorkerActiveConnectionFence`, and streaming HTTP Endpoint forwarding)
  * + Real OS Subprocess `opencode acp` Provider.
  */
 import { randomUUID } from "node:crypto";
@@ -19,6 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   AGENT_JWS_TYPE,
+  ENDPOINT_STREAM_PROTOCOL,
   ProtocolInvariantError,
   WS_CLOSE_AGENT_ALREADY_RUNNING,
   WS_CLOSE_CREDENTIAL_REJECTED,
@@ -26,6 +27,7 @@ import {
   isCredentialRejection,
   type ChatListSortTuple,
   type ConversationFolder,
+  type EndpointRequestHead,
   type ExpectedRecoveryScope,
   type MailboxCommand,
   type SouthboundControlGatewayToHostFrame,
@@ -42,6 +44,8 @@ import {
   TunnelBackoffController,
   WorkerActiveConnectionFence,
 } from "@starlink/tunnel-forward";
+import type { InboundTunnelStream, TunnelConnection } from "@starlink/tunnel-forward/transport";
+import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import { AuthorityLease } from "./authorityLease.ts";
 import {
   clearDisasterRecoveryFlag,
@@ -58,6 +62,11 @@ import {
   type HostKeyStore,
 } from "./hostKeyStore.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
+import {
+  endpointNotConfigured,
+  makeLocalEndpointServer,
+  parseEndpointOrigin,
+} from "./localEndpoint.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
 export { AgentHostRuntime } from "./kernel.ts";
@@ -77,20 +86,6 @@ export {
 export { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 export { AcpLifecycleNormalizer } from "./acpNormalizer.ts";
 export { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
-
-export interface LocalEndpointHttpRequest {
-  readonly method: string;
-  readonly subpath: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: Uint8Array;
-}
-
-export interface LocalEndpointHttpResponse {
-  readonly status: number;
-  readonly contentType: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly body: string | Uint8Array;
-}
 
 function toWireError(err: unknown): WireErrorPayload {
   if (err instanceof ProtocolInvariantError) {
@@ -116,6 +111,9 @@ class SouthConnectionClosed extends Error {
 
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 500;
+const MAX_SOUTH_FRAME_BYTES = 256 * 1024;
+/** 高于网关自己的上限，使网关刚归还的名额不会因本机稍晚释放而被拒。 */
+const MAX_ENDPOINT_STREAMS = 128;
 const DEFAULT_KEY_MAX_AGE_MS = 90 * 24 * 60 * 60_000;
 
 export interface AgentHostDaemonHandle {
@@ -166,12 +164,13 @@ export async function startAgentHostDaemon(opts: {
   readonly initialEventLogId?: string;
   readonly reconnectDelayMs?: number;
   readonly acpInitTimeoutMs?: number;
-  readonly onDemandDataTunnel?: boolean;
-  readonly forwardIdleCloseMs?: number;
-  readonly localEndpointHandler?: (
-    req: LocalEndpointHttpRequest,
-  ) => Promise<LocalEndpointHttpResponse> | LocalEndpointHttpResponse;
+  /** `/a/{agentId}/*` 转发到的本机 HTTP 服务，例如 `http://127.0.0.1:3000`；缺省不提供。 */
+  readonly endpointOrigin?: string;
 }): Promise<AgentHostDaemonHandle> {
+  const serveEndpoint = opts.endpointOrigin
+    ? makeLocalEndpointServer(parseEndpointOrigin(opts.endpointOrigin))
+    : endpointNotConfigured;
+
   const db = new DatabaseSync(opts.dbPath);
   if (opts.dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
@@ -206,9 +205,6 @@ export async function startAgentHostDaemon(opts: {
   /** 当前 Control 连接使用的密钥；Data 连接与之相同。 */
   let sessionKey: HostKey | null = enrollment.key;
 
-  const onDemandDataTunnel = opts.onDemandDataTunnel ?? true;
-  const forwardIdleCloseMs = opts.forwardIdleCloseMs ?? 60_000;
-
   const runtime = ManagedRuntime.make(Layer.empty);
   const hostLock = Semaphore.makeUnsafe(1);
   const workerWakeQueue = await runtime.runPromise(Queue.unbounded<boolean>());
@@ -227,29 +223,18 @@ export async function startAgentHostDaemon(opts: {
   const controlHeartbeat = new BidirectionalHeartbeatMonitor({ periodBaseMs: 20_000 });
 
   let controlWs: WebSocket | null = null;
-  let dataWs: WebSocket | null = null;
-  let dataWsWelcomed = false;
-  let currentDataConnId = "";
-  let inFlightDataDial: Promise<WebSocket> | null = null;
-  let dataIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let dataTunnel: TunnelConnection | null = null;
+  let inFlightDataDial: Promise<void> | null = null;
   let dataDialCount = 0;
 
   const pendingDataFrames: SouthboundDataFrame[] = [];
-  const activeInboundHttpStreams = new Map<
-    number,
-    {
-      readonly openFrame: Extract<SouthboundDataFrame, { type: "FWD_STREAM_OPEN" }>;
-      readonly bodyChunks: Buffer[];
-      aborted: boolean;
-    }
-  >();
 
   /** 所有尚未关闭的南向连接，包括正在拨号的；它们的回调都会用到数据库。 */
   const openSockets = new Set<WebSocket>();
   const dialSouth = (path: "control" | "data"): WebSocket => {
     const ws = new WebSocket(
       `${gatewayWsBaseUrl}/southbound/${path}?agentId=${encodeURIComponent(agentId)}`,
-      { handshakeTimeout: HANDSHAKE_TIMEOUT_MS },
+      { handshakeTimeout: HANDSHAKE_TIMEOUT_MS, maxPayload: MAX_SOUTH_FRAME_BYTES },
     );
     openSockets.add(ws);
     ws.once("close", () => openSockets.delete(ws));
@@ -301,211 +286,69 @@ export async function startAgentHostDaemon(opts: {
     }
   };
 
-  const clearDataIdleTimer = (): void => {
-    if (dataIdleTimer !== null) {
-      clearTimeout(dataIdleTimer);
-      dataIdleTimer = null;
-    }
-  };
-
-  const scheduleDataIdleClose = (): void => {
-    clearDataIdleTimer();
-    if (!onDemandDataTunnel) return;
-    if (!dataWs || dataWs.readyState !== dataWs.OPEN || activeInboundHttpStreams.size > 0) {
+  const acceptEndpointStream = (connId: string, stream: InboundTunnelStream): void => {
+    const head = stream.head as EndpointRequestHead;
+    const fence = workerFence.evaluateIncomingOpenSync({
+      incomingConnId: connId,
+      incomingConnSeq: head.expectedWorkerConnSeq,
+      requestAuthorityEpoch: head.authorityEpoch,
+    });
+    if (!fence.ok) {
+      stream.destroy(new ProtocolInvariantError(fence.code, "Worker fenced incoming stream", true));
       return;
     }
-    const targetWs = dataWs;
-    dataIdleTimer = setTimeout(() => {
-      if (
-        dataWs === targetWs &&
-        activeInboundHttpStreams.size === 0 &&
-        pendingDataFrames.length === 0
-      ) {
-        dataWs = null;
-        dataWsWelcomed = false;
-        currentDataConnId = "";
-        try {
-          targetWs.close(1000, "FORWARD_IDLE_CLOSE");
-        } catch {
-          // ignore
-        }
-      }
-    }, forwardIdleCloseMs);
-    dataIdleTimer.unref?.();
-  };
-
-  const handleDataMessage = (ws: WebSocket, raw: unknown): void => {
-    let frame: SouthboundDataFrame;
     try {
-      frame = JSON.parse(String(raw)) as SouthboundDataFrame;
-    } catch {
-      return;
-    }
-    if (!frame || typeof frame !== "object" || !("type" in frame)) return;
-
-    if (frame.type === "FWD_PING") {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ type: "FWD_PONG", nonce: frame.nonce } satisfies SouthboundDataFrame));
-      }
-      return;
-    }
-
-    if (frame.type === "FWD_DRAIN") {
-      // Gateway Pod is draining: close once active streams finish so next stream dials a healthy Pod.
-      if (activeInboundHttpStreams.size === 0) {
-        if (dataWs === ws) {
-          dataWs = null;
-          dataWsWelcomed = false;
-        }
-        try {
-          ws.close(1000, "FWD_DRAIN_ACK");
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
-
-    if (frame.type === "FWD_STREAM_OPEN") {
-      clearDataIdleTimer();
-      const fenceEval = workerFence.evaluateIncomingOpenSync({
-        incomingConnId: currentDataConnId,
-        incomingConnSeq: frame.expectedWorkerConnSeq ?? workerFence.current.activeConnSeq,
-        requestAuthorityEpoch: frame.authorityEpoch,
-      });
-      if (!fenceEval.ok) {
-        if (ws.readyState === ws.OPEN) {
-          const errFrame: SouthboundDataFrame = {
-            type: "FWD_STREAM_OPEN_ERR",
-            streamId: frame.streamId,
-            code: fenceEval.code,
-            message: `Worker fenced incoming stream (${fenceEval.code})`,
-            activeWorkerConnSeq: fenceEval.activeWorkerConnSeq,
-          };
-          ws.send(JSON.stringify(errFrame));
-        }
-        scheduleDataIdleClose();
-        return;
-      }
-
-      activeInboundHttpStreams.set(frame.streamId, {
-        openFrame: frame,
-        bodyChunks: [],
-        aborted: false,
-      });
-      return;
-    }
-
-    if (frame.type === "FWD_STREAM_DATA") {
-      const st = activeInboundHttpStreams.get(frame.streamId);
-      if (!st || st.aborted) return;
-      st.bodyChunks.push(Buffer.from(frame.payloadBase64, "base64"));
-      return;
-    }
-
-    if (frame.type === "FWD_STREAM_RST") {
-      const st = activeInboundHttpStreams.get(frame.streamId);
-      if (st) {
-        st.aborted = true;
-        activeInboundHttpStreams.delete(frame.streamId);
-      }
-      scheduleDataIdleClose();
-      return;
-    }
-
-    if (frame.type === "FWD_STREAM_EOF") {
-      const st = activeInboundHttpStreams.get(frame.streamId);
-      if (!st || st.aborted) return;
-      const reqBody = Buffer.concat(st.bodyChunks);
-      const handler = opts.localEndpointHandler;
-
-      void (async () => {
-        try {
-          const resp: LocalEndpointHttpResponse = handler
-            ? await handler({
-                method: st.openFrame.httpMethod ?? "GET",
-                subpath: st.openFrame.subpath ?? "/",
-                headers: st.openFrame.headers ?? {},
-                body: reqBody,
-              })
-            : {
-                status: 404,
-                contentType: "application/json",
-                body: JSON.stringify({ error: "NO_LOCAL_ENDPOINT_HANDLER" }),
-              };
-          if (st.aborted || ws.readyState !== ws.OPEN) return;
-
-          const openOk: SouthboundDataFrame = {
-            type: "FWD_STREAM_OPEN_OK",
-            streamId: st.openFrame.streamId,
-            httpStatus: resp.status,
-            contentType: resp.contentType,
-            headers: resp.headers,
-          };
-          ws.send(JSON.stringify(openOk));
-
-          const bodyBuf =
-            typeof resp.body === "string" ? Buffer.from(resp.body, "utf8") : Buffer.from(resp.body);
-          const sliceSize = 16 * 1024;
-          let seq = 1;
-          for (let offset = 0; offset < bodyBuf.byteLength; offset += sliceSize) {
-            if (st.aborted || ws.readyState !== ws.OPEN) return;
-            const slice = bodyBuf.subarray(offset, Math.min(bodyBuf.byteLength, offset + sliceSize));
-            const dataFrame: SouthboundDataFrame = {
-              type: "FWD_STREAM_DATA",
-              streamId: st.openFrame.streamId,
-              chunkSeq: seq++,
-              payloadBase64: slice.toString("base64"),
-              byteLength: slice.byteLength,
-            };
-            ws.send(JSON.stringify(dataFrame));
-          }
-          if (!st.aborted && ws.readyState === ws.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: "FWD_STREAM_EOF",
-                streamId: st.openFrame.streamId,
-              } satisfies SouthboundDataFrame),
-            );
-          }
-        } catch (err) {
-          if (!st.aborted && ws.readyState === ws.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: "FWD_STREAM_RST",
-                streamId: st.openFrame.streamId,
-                code: "UPSTREAM_ERROR",
-                message: err instanceof Error ? err.message : String(err),
-              } satisfies SouthboundDataFrame),
-            );
-          }
-        } finally {
-          activeInboundHttpStreams.delete(st.openFrame.streamId);
-          scheduleDataIdleClose();
-        }
-      })();
+      serveEndpoint(stream, head);
+    } catch (err) {
+      stream.destroy(err as Error);
     }
   };
 
-  const ensureDataWsConnected = (dialOpts?: {
-    readonly requestId?: string;
-  }): Promise<WebSocket> => {
+  /** 握手已完成。此后何时闲置关闭由网关决定；本机只在网关要求迁移时关闭。 */
+  const openDataTunnel = (ws: WebSocket, connId: string): void => {
+    let draining = false;
+    const closeIfDrained = (): void => {
+      if (draining && connection.activeStreams === 0) ws.close(1000, "FWD_DRAIN_ACK");
+    };
+    const connection = makeWebSocketTunnel({
+      socket: ws,
+      maxStreams: MAX_ENDPOINT_STREAMS,
+      onStream: (stream) => {
+        stream.once("close", closeIfDrained);
+        acceptEndpointStream(connId, stream);
+      },
+      onMessage: (text) => {
+        let frame: SouthboundDataFrame;
+        try {
+          frame = JSON.parse(text) as SouthboundDataFrame;
+        } catch {
+          return;
+        }
+        if (frame?.type !== "FWD_DRAIN") return;
+        draining = true;
+        // 新的输出改走别的 Pod；存量流留在这条连接上直到结束。
+        if (dataTunnel === connection) dataTunnel = null;
+        closeIfDrained();
+      },
+      onClosed: () => {
+        if (dataTunnel === connection) dataTunnel = null;
+      },
+    });
+    workerFence.activateNewConnectionSync(connId);
+    dataTunnel = connection;
+    for (const frame of pendingDataFrames.splice(0)) connection.sendMessage(JSON.stringify(frame));
+  };
+
+  const ensureDataTunnel = (requestId?: string): Promise<void> => {
     if (stopping || isIdentityEnded()) {
       return Promise.reject(new Error("Host stopping or credential rejected"));
     }
-    if (dataWs && dataWs.readyState === dataWs.OPEN && dataWsWelcomed) {
-      scheduleDataIdleClose();
-      return Promise.resolve(dataWs);
-    }
-    if (inFlightDataDial) {
-      return inFlightDataDial;
-    }
+    if (dataTunnel?.isOpen) return Promise.resolve();
+    if (inFlightDataDial) return inFlightDataDial;
 
     dataDialCount += 1;
-    const dialPromise = new Promise<WebSocket>((resolve, reject) => {
+    inFlightDataDial = new Promise<void>((resolve, reject) => {
       const ws = dialSouth("data");
-      let welcomed = false;
-      const candidateSeq = workerFence.current.activeConnSeq + 1;
       const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
       handshakeTimer.unref?.();
 
@@ -514,84 +357,52 @@ export async function startAgentHostDaemon(opts: {
         const hello: SouthboundDataFrame = {
           type: "DATA_HELLO",
           proof: await signSouthProof(sessionKey, "forward", nonce),
-          workerConnSeq: candidateSeq,
-          requestId: dialOpts?.requestId,
+          workerConnSeq: workerFence.current.activeConnSeq + 1,
+          requestId,
+          streamProtocol: ENDPOINT_STREAM_PROTOCOL,
         };
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(hello));
       };
 
-      ws.on("message", (raw) => {
-        if (!welcomed) {
-          try {
-            const first = JSON.parse(String(raw)) as SouthboundDataFrame | SouthboundChallengeFrame;
-            if (first.type === "SOUTH_CHALLENGE") {
-              void answerChallenge(first.nonce).catch(() => ws.terminate());
-              return;
-            }
-            if (first.type === "DATA_WELCOME") {
-              welcomed = true;
-              clearTimeout(handshakeTimer);
-              currentDataConnId = first.connId;
-              workerFence.activateNewConnectionSync(first.connId);
-              dataWs = ws;
-              dataWsWelcomed = true;
-              while (pendingDataFrames.length > 0 && ws.readyState === ws.OPEN) {
-                const next = pendingDataFrames.shift()!;
-                ws.send(JSON.stringify(next));
-              }
-              scheduleDataIdleClose();
-              resolve(ws);
-              return;
-            }
-          } catch {
-            // fallthrough
-          }
+      const onHandshake = (raw: unknown): void => {
+        let frame: SouthboundDataFrame;
+        try {
+          frame = JSON.parse(String(raw)) as SouthboundDataFrame;
+        } catch {
+          return;
         }
-        handleDataMessage(ws, raw);
-      });
-
-      ws.once("error", (err) => {
-        if (!welcomed) {
-          reject(err);
+        if (frame.type === "SOUTH_CHALLENGE") {
+          void answerChallenge(frame.nonce).catch(() => ws.terminate());
+        } else if (frame.type === "DATA_WELCOME") {
+          clearTimeout(handshakeTimer);
+          ws.off("message", onHandshake);
+          openDataTunnel(ws, frame.connId);
+          resolve();
         }
-      });
-
+      };
+      ws.on("message", onHandshake);
+      ws.on("error", reject);
       // 凭证是否失效只由 Control 连接判断：轮换期间 Data 连接可能恰好用了刚被取代的密钥。
       ws.on("close", (code, reason) => {
         clearTimeout(handshakeTimer);
-        if (dataWs === ws) {
-          dataWs = null;
-          dataWsWelcomed = false;
-          currentDataConnId = "";
-        }
-        for (const st of activeInboundHttpStreams.values()) {
-          st.aborted = true;
-        }
-        activeInboundHttpStreams.clear();
-        clearDataIdleTimer();
-        if (!welcomed) {
-          reject(new SouthConnectionClosed("forward", code, String(reason)));
-        }
+        reject(new SouthConnectionClosed("forward", code, String(reason)));
       });
     }).finally(() => {
       inFlightDataDial = null;
     });
-
-    inFlightDataDial = dialPromise;
-    return dialPromise;
+    return inFlightDataDial;
   };
 
   const sendDataFrame = (frame: SouthboundDataFrame): void => {
     if (stopping || isIdentityEnded()) return;
-    if (dataWs && dataWs.readyState === dataWs.OPEN && dataWsWelcomed) {
-      dataWs.send(JSON.stringify(frame));
-      scheduleDataIdleClose();
+    if (dataTunnel?.isOpen) {
+      dataTunnel.sendMessage(JSON.stringify(frame));
       return;
     }
     if (pendingDataFrames.length < 256) {
       pendingDataFrames.push(frame);
     }
-    void ensureDataWsConnected().catch(() => {});
+    void ensureDataTunnel().catch(() => {});
   };
 
   let kernelRef: AgentHostRuntime | null = null;
@@ -723,8 +534,8 @@ export async function startAgentHostDaemon(opts: {
             if (eff !== null) {
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
               // (99% idle Agents keep 0 Data WSS; active Runs stream chunks with 0ms cold-dial race,
-              // and idle reaper auto-closes Data WSS back to 0 after `forwardIdleCloseMs`!):
-              void ensureDataWsConnected().catch(() => {});
+              // and Gateway auto-closes idle Data WSS back to 0!):
+              void ensureDataTunnel().catch(() => {});
             }
             return reaped > 0 || eff !== null;
           }),
@@ -1052,7 +863,7 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "ENSURE_FORWARD_TUNNEL") {
-          void ensureDataWsConnected({ requestId: frame.requestId }).catch(() => {});
+          void ensureDataTunnel(frame.requestId).catch(() => {});
           return;
         }
 
@@ -1131,9 +942,6 @@ export async function startAgentHostDaemon(opts: {
         }
       }
     }
-    if (!onDemandDataTunnel) {
-      await ensureDataWsConnected();
-    }
   };
 
   const reconnectDelayMs = opts.reconnectDelayMs ?? 300;
@@ -1143,9 +951,7 @@ export async function startAgentHostDaemon(opts: {
       if (!wake || stopping || isIdentityEnded()) break;
       while (!stopping && !isIdentityEnded()) {
         const ctrlAlive = controlWs !== null && controlWs.readyState === controlWs.OPEN;
-        const dataNeed = !onDemandDataTunnel;
-        const dataAlive = !dataNeed || (dataWs !== null && dataWs.readyState === dataWs.OPEN);
-        if (ctrlAlive && dataAlive) break;
+        if (ctrlAlive) break;
         const waitMs = Math.max(
           reconnectDelayMs,
           Math.min(2_000, controlBackoff.remainingCooldownMs(Date.now())),
@@ -1172,7 +978,6 @@ export async function startAgentHostDaemon(opts: {
 
   const close = async (): Promise<void> => {
     stopping = true;
-    clearDataIdleTimer();
     Queue.offerUnsafe(workerWakeQueue, false);
     Queue.offerUnsafe(reconnectWakeQueue, false);
     await runtime.runPromise(Fiber.interrupt(workerFiber));
@@ -1222,15 +1027,13 @@ export async function startAgentHostDaemon(opts: {
       pendingDataFrames.length = 0;
       keyStore.update(NO_KEYS);
       Queue.offerUnsafe(reconnectWakeQueue, false);
-      controlWs?.terminate();
-      dataWs?.terminate();
+      for (const ws of openSockets) ws.terminate();
       opts.onIdentityEnded?.();
     },
     kernel,
     acpProvider,
     workerFence,
-    isDataTunnelConnected: () =>
-      dataWs !== null && dataWs.readyState === dataWs.OPEN && dataWsWelcomed,
+    isDataTunnelConnected: () => dataTunnel?.isOpen === true,
     getDataDialCount: () => dataDialCount,
     emitBulkDataStreamForTest: ({ conversationId, runId, chunkCount, chunkBytes }) => {
       const payload = "D".repeat(chunkBytes);

@@ -6,6 +6,8 @@
  * plus `VF10` real live HTTP + WebSocket on-demand tunnel coalescing & half-open `SOUTH_PUB_ACK` survival!
  */
 import * as assert from "node:assert/strict";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import { describe, it } from "node:test";
 
@@ -357,7 +359,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     assert.deepEqual(reaped, [{ streamId: 1, requestId: "req-slow", code: "SLOW_CONSUMER" }]);
     assert.equal(mux.stats.activeStreamCount, 1);
     assert.equal(mux.stats.tunnelQueuedBytes, 0);
-    assert.equal(mux.stats.podUsedBytes, 0);
+    assert.equal(mux.stats.podUsedBytes, 64 * 1024, "只剩健康流的预留");
 
     // Stream 2 continues working normally after Stream 1 was reset:
     assert.equal(mux.pushChunkSync(2, chunk16k, 6_010).ok, true);
@@ -711,13 +713,34 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
       platform: "ios",
     });
 
+    const endpoint = http.createServer((req, res) => {
+      if (req.url!.startsWith("/api/html")) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end("<script>alert(1)</script>");
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            subpath: req.url,
+            receivedBytes: body.byteLength,
+            shaHead: body.subarray(0, 8).toString("utf8"),
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
+
     const host = await startEnrolledHost(gw, {
       agentId: "ag-forward",
       accountId: "acc-1",
       dbPath: ":memory:",
       workspaceDir: os.tmpdir(),
-      onDemandDataTunnel: true,
-      forwardIdleCloseMs: 220,
+      endpointOrigin: `http://127.0.0.1:${(endpoint.address() as AddressInfo).port}`,
       reconnectDelayMs: 60,
       customProvider: {
         startTurn: () => {},
@@ -725,25 +748,6 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         abortStartingTurn: () => ({ outcome: "terminated" }),
         applyDecision: () => {},
         inspectTurnAfterCrash: () => ({ status: "unknown" }),
-      },
-      localEndpointHandler: async (req) => {
-        if (req.subpath.startsWith("/api/html")) {
-          return {
-            status: 200,
-            contentType: "text/html; charset=utf-8",
-            body: "<script>alert(1)</script>",
-          };
-        }
-        return {
-          status: 200,
-          contentType: "application/json",
-          headers: { "x-worker-echo": req.method },
-          body: JSON.stringify({
-            subpath: req.subpath,
-            receivedBytes: req.body.byteLength,
-            shaHead: Buffer.from(req.body.subarray(0, 8)).toString("utf8"),
-          }),
-        };
       },
     });
 
@@ -832,7 +836,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
       );
 
       // Freeze `Control WSS` into a silent half-open TCP blackhole BEFORE Host commits an approval card + push signal:
-      gw.setSouthControlBlackholeForAgentForTest("ag-forward", true);
+      gw.blackholeSouthControlSocketForAgentForTest("ag-forward");
 
       host.kernel.consumeMailboxCommand({
         clientCommandId: "cmd-ho-turn",
@@ -877,12 +881,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         "publishedPts MUST NOT advance without SOUTH_PUB_ACK!",
       );
 
-      // Bidirectional `SOUTH_PING` misses 2 Pongs (~140ms) and terminates the dead half-open socket;
-      // lift blackhole so Host's auto-reconnect reaches healthy Gateway and replays unacked batch + push!
-      setTimeout(() => {
-        gw.setSouthControlBlackholeForAgentForTest("ag-forward", false);
-      }, 170);
-
+      // 网关连续两次收不到 Pong 就终止这条半开连接；宿主机自动重连到新连接，补发未确认的批次与推送。
       await waitForCondition(
         "half-open recovery delivers push & advances publishedPts via SOUTH_PUB_ACK",
         () => ({
@@ -896,6 +895,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     } finally {
       await host.close();
       await gw.close();
+      endpoint.close();
     }
   });
 });
