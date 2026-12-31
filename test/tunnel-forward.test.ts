@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
@@ -33,7 +34,6 @@ import {
   WorkerActiveConnectionFence,
   computeFleetFirstWaveWindowMs,
   makeSeededUniformRng,
-  type ForwardTunnelLease,
 } from "@starlink/tunnel-forward";
 
 async function waitForCondition<T>(
@@ -69,23 +69,26 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         idleBaseMs: 60_000,
         rng: makeSeededUniformRng(202),
         dial: (epoch) =>
-          Effect.gen(function* () {
-            dialCalls += 1;
-            yield* Deferred.await(dialGate);
-            return { id: `fwd_conn_${epoch}` };
-          }),
-        closeHandle: () =>
-          Effect.sync(() => {
-            closedHandles += 1;
-          }),
+          Effect.acquireRelease(
+            Effect.gen(function* () {
+              dialCalls += 1;
+              yield* Deferred.await(dialGate);
+              return { id: `fwd_conn_${epoch}` };
+            }),
+            () => Effect.sync(() => (closedHandles += 1)),
+            { interruptible: true },
+          ),
       });
 
       // 1. Launch 100 concurrent cold `acquireStream` fibers:
       // 40 have a short 200ms budget (will time out while dial takes 500ms); 60 have a 5_000ms budget!
+      const callers = yield* Scope.make();
       const fibers = [];
       for (let i = 0; i < 100; i++) {
         const budgetMs = i < 40 ? 200 : 5_000;
-        const f = yield* pool.acquireStream({ budgetMs }).pipe(Effect.exit, Effect.forkChild);
+        const f = yield* pool
+          .acquireStream({ budgetMs })
+          .pipe(Scope.provide(callers), Effect.exit, Effect.forkChild);
         fibers.push(f);
       }
 
@@ -107,22 +110,13 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         results.push(yield* Fiber.join(f));
       }
       const timedOutCount = results.filter((r) => Exit.isFailure(r)).length;
-      const succeededLeases = results
-        .filter(
-          (r): r is Exit.Success<ForwardTunnelLease<{ readonly id: string }>, ProtocolInvariantError> =>
-            Exit.isSuccess(r),
-        )
-        .map((r) => r.value);
-
       assert.equal(timedOutCount, 40);
-      assert.equal(succeededLeases.length, 60);
+      assert.equal(results.filter(Exit.isSuccess).length, 60);
       assert.equal(dialCalls, 1);
       assert.equal(pool.snapshot.activeStreams, 60);
 
       // Release all 60 stream leases -> idle timer (`60s ± 20%`, max 72s) starts!
-      for (const lease of succeededLeases) {
-        yield* lease.releaseStream;
-      }
+      yield* Scope.close(callers, Exit.void);
       assert.equal(pool.snapshot.activeStreams, 0);
       assert.equal(pool.snapshot.hasReadyHandle, true);
 
@@ -147,15 +141,11 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
             yield* Deferred.await(slowGate);
             return { id: `late_${ep}` };
           }),
-        closeHandle: () =>
-          Effect.sync(() => {
-            closedHandles += 1;
-          }),
       });
       const cancelledFibers = [];
       for (let i = 0; i < 10; i++) {
         cancelledFibers.push(
-          yield* pool2.acquireStream({ budgetMs: 100 }).pipe(Effect.exit, Effect.forkChild),
+          yield* pool2.acquireStream({ budgetMs: 100 }).pipe(Effect.scoped, Effect.exit, Effect.forkChild),
         );
       }
       yield* Effect.yieldNow;
@@ -170,6 +160,58 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     }).pipe(Effect.provide(TestClock.layer()));
 
     await Effect.runPromise(program);
+  });
+
+  it("隧道池：发起拨号的请求离开后，拨号继续为其他请求服务，隧道闲置后照常关闭", async () => {
+    let closed = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const pool = new OnDemandForwardPool<{ readonly id: number }>({
+          backoff: new TunnelBackoffController(),
+          idleBaseMs: 60_000,
+          rng: () => 0.5,
+          dial: (id) =>
+            Effect.acquireRelease(
+              Effect.as(Effect.sleep("500 millis"), { id }),
+              () => Effect.sync(() => (closed += 1)),
+              { interruptible: true },
+            ),
+        });
+        const request = Effect.scoped(pool.acquireStream({ budgetMs: 5_000 }));
+        const first = yield* Effect.forkDetach(request);
+        const second = yield* Effect.forkDetach(request);
+        yield* TestClock.adjust("100 millis");
+        yield* Fiber.interrupt(first);
+        yield* TestClock.adjust("400 millis");
+        assert.deepEqual(yield* Fiber.join(second), { id: 1 });
+        assert.equal(closed, 0);
+        yield* TestClock.adjust("60 seconds");
+        assert.equal(closed, 1);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
+  it("隧道池：宿主机仍在上行输出时不算闲置，输出停止后才开始计时", async () => {
+    let closed = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const pool = new OnDemandForwardPool<{ readonly id: number }>({
+          backoff: new TunnelBackoffController(),
+          idleBaseMs: 60_000,
+          rng: () => 0.5,
+          dial: (id) => Effect.acquireRelease(Effect.succeed({ id }), () => Effect.sync(() => (closed += 1))),
+        });
+        const tunnel = yield* Effect.scoped(pool.acquireStream({ budgetMs: 1_000 }));
+        for (let i = 1; i <= 4; i++) {
+          yield* TestClock.adjust("30 seconds");
+          pool.noteTraffic(tunnel, i * 30_000);
+        }
+        yield* TestClock.adjust("59 seconds");
+        assert.equal(closed, 0);
+        yield* TestClock.adjust("1 seconds");
+        assert.equal(closed, 1);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
   });
 
   it("VF2: 50,000-worker fleet reconnect storm N/R smoothing, 60s+2-Pong backoff reset rule, and 429/503 admission buckets", () => {

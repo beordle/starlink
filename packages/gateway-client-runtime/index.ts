@@ -20,6 +20,7 @@ import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  PROTOCOL_LIMITS,
   ProtocolInvariantError,
   computeCommandPayloadSha256,
   validateCompleteExpectedRecoveryScope,
@@ -43,7 +44,11 @@ import {
   type RunPromptDetailView,
   type TimelineItemView,
 } from "@starlink/gateway-contracts";
-import { makeConnectionSupervisor, type ConnectionState } from "./connectionSupervisor.ts";
+import {
+  makeConnectionSupervisor,
+  type ConnectionState,
+  type ReportTransport,
+} from "./connectionSupervisor.ts";
 import { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
 
 export { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
@@ -69,6 +74,7 @@ export class NorthboundTransportDriver extends Context.Service<
   {
     readonly connect: (
       onPushFrame: (frame: Exclude<NorthboundDownlinkFrame, { type: "RPC_RES" }>) => void,
+      report: ReportTransport,
     ) => Effect.Effect<ScopedNorthboundTransport, ProtocolInvariantError, Scope.Scope>;
   }
 >()("@starlink/gateway-client-runtime/NorthboundTransportDriver") {}
@@ -81,15 +87,19 @@ export type AccessTokenProvider = () => Promise<string>;
 /** 续期失败后剩余时长低于此值就不再尝试，等网关断开后重新拨号。 */
 const MIN_REFRESH_WINDOW_MS = 1_000;
 
-const requestWsTicket = async (opts: {
-  readonly gatewayHttpBaseUrl: string;
-  readonly accessToken: AccessTokenProvider;
-  readonly accountId: string;
-  readonly deviceId: string;
-  readonly platform: IssueWsTicketRequest["platform"];
-}): Promise<IssueWsTicketResponse> => {
+const requestWsTicket = async (
+  opts: {
+    readonly gatewayHttpBaseUrl: string;
+    readonly accessToken: AccessTokenProvider;
+    readonly accountId: string;
+    readonly deviceId: string;
+    readonly platform: IssueWsTicketRequest["platform"];
+  },
+  signal: AbortSignal,
+): Promise<IssueWsTicketResponse> => {
   const res = await fetch(`${opts.gatewayHttpBaseUrl}/v1/ws-tickets`, {
     method: "POST",
+    signal,
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${await opts.accessToken()}`,
@@ -119,6 +129,9 @@ const requestWsTicket = async (opts: {
   return ticket;
 };
 
+const toUpgradeError = (err: unknown): ProtocolInvariantError =>
+  new ProtocolInvariantError("WS_UPGRADE_FAILED", String(err), true);
+
 export function makeLiveWebSocketDriverLayer(opts: {
   readonly gatewayHttpBaseUrl: string;
   readonly gatewayWsBaseUrl: string;
@@ -126,20 +139,22 @@ export function makeLiveWebSocketDriverLayer(opts: {
   readonly accountId: string;
   readonly deviceId: string;
   readonly platform: "ios" | "android" | "web" | "desktop";
+  /** 有请求在等待而整条连接持续无下行帧，达到此时长即判定连接已死。此前会先报告 `unanswered`。 */
   readonly silentRpcTimeoutMs?: number;
 }): Layer.Layer<NorthboundTransportDriver> {
   const silentRpcTimeoutMs = opts.silentRpcTimeoutMs ?? 5_000;
+  const silenceCheckMs = Math.min(PROTOCOL_LIMITS.UNANSWERED_REQUEST_PROBE_MS, silentRpcTimeoutMs);
   let socketSeq = 1;
   let rpcSeq = 1;
 
   return Layer.succeed(
     NorthboundTransportDriver,
     NorthboundTransportDriver.of({
-      connect: (onPushFrame) =>
+      connect: (onPushFrame, report) =>
         Effect.gen(function* () {
           // 1. Issue short-lived one-time `wsTicket` over HTTP POST:
           const ticketResp = yield* Effect.tryPromise({
-            try: () => requestWsTicket(opts),
+            try: (signal) => requestWsTicket(opts, signal),
             catch: (err) =>
               err instanceof ProtocolInvariantError
                 ? err
@@ -157,80 +172,76 @@ export function makeLiveWebSocketDriverLayer(opts: {
             >
           >();
 
-          // 2. Acquire real WebSocket inside caller's `Scope` (`Effect.acquireRelease` guarantees deterministic close!):
+          // 2. 套接字从创建那一刻起就归调用方的 `Scope` 所有；等待握手在此之外进行，因此可以被超时或关闭打断。
           const ws = yield* Effect.acquireRelease(
-            Effect.tryPromise({
-              try: () =>
-                new Promise<WebSocket>((resolve, reject) => {
-                  const url = `${opts.gatewayWsBaseUrl}/northbound?ticket=${encodeURIComponent(ticketResp.ticket)}&platform=${opts.platform}`;
-                  const client = new WebSocket(url);
+            Effect.try({
+              try: () => {
+                const url = `${opts.gatewayWsBaseUrl}/northbound?ticket=${encodeURIComponent(ticketResp.ticket)}&platform=${opts.platform}`;
+                const client = new WebSocket(url);
 
-                  client.on("message", (raw) => {
-                    Effect.runSync(Ref.set(lastFrameAtMs, Date.now()));
-                    let frame: NorthboundDownlinkFrame;
-                    try {
-                      frame = JSON.parse(String(raw)) as NorthboundDownlinkFrame;
-                    } catch {
-                      // B24b Fix: Corrupt downlink JSON MUST NEVER throw uncaught out of `ws` EventEmitter;
-                      // close socket cleanly so `pendingRpcs` fail with retryable `NORTHBOUND_WS_CLOSED`!
-                      client.on("error", () => {});
-                      client.close(1007, "MALFORMED_DOWNLINK_JSON");
-                      return;
-                    }
-                    if (!frame || typeof frame !== "object" || !("type" in frame)) {
-                      return;
-                    }
-                    if (frame.type === "RPC_RES") {
-                      const waiter = pendingRpcs.get(frame.rpcId);
-                      if (!waiter) return;
-                      pendingRpcs.delete(frame.rpcId);
-                      if (frame.ok) {
-                        Effect.runSync(
-                          Deferred.succeed(waiter, {
-                            result: frame.result,
-                            serverNowMs: frame.serverNowMs,
-                          }),
-                        );
-                      } else {
-                        Effect.runSync(
-                          Deferred.fail(
-                            waiter,
-                            new ProtocolInvariantError(
-                              frame.error.code,
-                              frame.error.message,
-                              frame.error.retryable,
-                            ),
-                          ),
-                        );
-                      }
-                      return;
-                    }
-                    onPushFrame(frame);
-                  });
-
-                  client.once("open", () => resolve(client));
-                  client.once("error", (err) => reject(err));
-                  client.once("unexpected-response", (_req, resp) => {
-                    reject(new Error(`HTTP Upgrade rejected with status ${resp.statusCode}`));
-                  });
-                  client.once("close", () => {
-                    for (const waiter of pendingRpcs.values()) {
+                client.on("message", (raw) => {
+                  Effect.runSync(Ref.set(lastFrameAtMs, Date.now()));
+                  let frame: NorthboundDownlinkFrame;
+                  try {
+                    frame = JSON.parse(String(raw)) as NorthboundDownlinkFrame;
+                  } catch {
+                    // B24b Fix: Corrupt downlink JSON MUST NEVER throw uncaught out of `ws` EventEmitter;
+                    // close socket cleanly so `pendingRpcs` fail with retryable `NORTHBOUND_WS_CLOSED`!
+                    client.close(1007, "MALFORMED_DOWNLINK_JSON");
+                    return;
+                  }
+                  if (!frame || typeof frame !== "object" || !("type" in frame)) {
+                    return;
+                  }
+                  if (frame.type === "RPC_RES") {
+                    const waiter = pendingRpcs.get(frame.rpcId);
+                    if (!waiter) return;
+                    pendingRpcs.delete(frame.rpcId);
+                    if (frame.ok) {
+                      Effect.runSync(
+                        Deferred.succeed(waiter, {
+                          result: frame.result,
+                          serverNowMs: frame.serverNowMs,
+                        }),
+                      );
+                    } else {
                       Effect.runSync(
                         Deferred.fail(
                           waiter,
                           new ProtocolInvariantError(
-                            "NORTHBOUND_WS_CLOSED",
-                            "Northbound WebSocket closed mid-RPC",
-                            true,
+                            frame.error.code,
+                            frame.error.message,
+                            frame.error.retryable,
                           ),
                         ),
                       );
                     }
-                    pendingRpcs.clear();
-                  });
-                }),
-              catch: (err) =>
-                new ProtocolInvariantError("WS_UPGRADE_FAILED", String(err), true),
+                    return;
+                  }
+                  onPushFrame(frame);
+                });
+
+                // 出错之后必有 `close`，由它统一收尾；没有监听器的 `error` 会让进程崩溃。
+                client.on("error", () => {});
+                client.once("close", () => {
+                  for (const waiter of pendingRpcs.values()) {
+                    Effect.runSync(
+                      Deferred.fail(
+                        waiter,
+                        new ProtocolInvariantError(
+                          "NORTHBOUND_WS_CLOSED",
+                          "Northbound WebSocket closed mid-RPC",
+                          true,
+                        ),
+                      ),
+                    );
+                  }
+                  pendingRpcs.clear();
+                  report("closed");
+                });
+                return client;
+              },
+              catch: toUpgradeError,
             }),
             (sock) =>
               Effect.sync(() => {
@@ -243,7 +254,6 @@ export function makeLiveWebSocketDriverLayer(opts: {
                   );
                 }
                 pendingRpcs.clear();
-                sock.on("error", () => {});
                 if (sock.readyState === sock.OPEN) {
                   sock.close();
                 } else {
@@ -251,6 +261,23 @@ export function makeLiveWebSocketDriverLayer(opts: {
                 }
               }),
           );
+
+          yield* Effect.callback<void, ProtocolInvariantError>((resume) => {
+            // 注册监听之前握手可能已经有了结果，所以先看当前状态。
+            if (ws.readyState === ws.OPEN) return resume(Effect.void);
+            if (ws.readyState !== ws.CONNECTING) {
+              return resume(Effect.fail(toUpgradeError(new Error("Socket closed during handshake"))));
+            }
+            ws.once("open", () => resume(Effect.void));
+            ws.once("error", (err) => resume(Effect.fail(toUpgradeError(err))));
+            ws.once("unexpected-response", (_req, resp) => {
+              resume(
+                Effect.fail(
+                  toUpgradeError(new Error(`HTTP Upgrade rejected with status ${resp.statusCode}`)),
+                ),
+              );
+            });
+          });
 
           const callRpc = <T>(
             req: NorthboundRpcCallPayload,
@@ -273,15 +300,20 @@ export function makeLiveWebSocketDriverLayer(opts: {
               let baselineFrameAtMs = yield* Ref.get(lastFrameAtMs);
               ws.send(JSON.stringify({ type: "RPC_REQ", rpcId, ...req }));
 
-              // B15b Fix: Silent-Socket Watchdog! If ZERO downlink frames of any kind arrive on `ws`
-              // within `silentRpcTimeoutMs`, treat `ws` as a half-open TCP blackhole, terminate it,
-              // and fail with retryable `NORTHBOUND_SILENT_SOCKET_TIMEOUT` so caller can auto-replace!
+              // 静默看门狗（B15b）：每满 `silenceCheckMs` 无下行帧就报告一次，由 supervisor 探活并准备替换。
+              // 探活的 PONG 也是下行帧，所以只是处理得慢的请求不会累计到 `silentRpcTimeoutMs` 而误杀连接。
               const watchdogEffect = Effect.gen(function* () {
+                let silentMs = 0;
                 while (true) {
-                  yield* Effect.sleep(`${silentRpcTimeoutMs} millis`);
+                  yield* Effect.sleep(`${silenceCheckMs} millis`);
                   const latestFrameAtMs = yield* Ref.get(lastFrameAtMs);
-                  if (latestFrameAtMs <= baselineFrameAtMs) {
-                    ws.on("error", () => {});
+                  if (latestFrameAtMs > baselineFrameAtMs) {
+                    baselineFrameAtMs = latestFrameAtMs;
+                    silentMs = 0;
+                    continue;
+                  }
+                  silentMs += silenceCheckMs;
+                  if (silentMs >= silentRpcTimeoutMs) {
                     ws.terminate();
                     return yield* Effect.fail(
                       new ProtocolInvariantError(
@@ -291,7 +323,7 @@ export function makeLiveWebSocketDriverLayer(opts: {
                       ),
                     );
                   }
-                  baselineFrameAtMs = latestFrameAtMs;
+                  report("unanswered");
                 }
               });
 
@@ -369,6 +401,8 @@ export class AmgClientService extends Context.Service<
       },
       ProtocolInvariantError
     >;
+    readonly enterForeground: () => void;
+    readonly enterBackground: () => void;
     readonly syncAgent: (agentId: string) => Effect.Effect<void, ProtocolInvariantError>;
     readonly paginateOlderChatList: (
       folder?: ConversationFolder,
@@ -503,7 +537,7 @@ export class AmgClientService extends Context.Service<
         };
 
         const connection = yield* makeConnectionSupervisor<ScopedNorthboundTransport>({
-          dial: Effect.suspend(() => driver.connect(handlePushFrame)),
+          dial: (report) => driver.connect(handlePushFrame, report),
           onStateChange: () => emitSnapshot(),
           onReplaced: () => resyncLiveAgents(),
         });
@@ -877,8 +911,7 @@ export class AmgClientService extends Context.Service<
 
         const listPendingMailbox = (agentId: string) =>
           Effect.gen(function* () {
-            const transport = yield* connection.acquire;
-            const { result } = yield* transport.rpc<
+            const { result } = yield* callReadRpc<
               ReadonlyArray<{ readonly clientCommandId: string; readonly status: string }>
             >({
               method: "mailbox.listPending",
@@ -1377,6 +1410,8 @@ export class AmgClientService extends Context.Service<
           kernel,
           connect: Effect.asVoid(connection.acquire),
           resumeForeground: connection.resumeForeground,
+          enterForeground: connection.enterForeground,
+          enterBackground: connection.enterBackground,
           syncAgent,
           paginateOlderChatList,
           loadTimelineRange,
@@ -1448,8 +1483,13 @@ export function createAmgMobileWebSdkFromLayer(
         AmgClientService.use((svc) => Effect.sync(() => svc.subscribeSnapshot(listener))),
       ),
     connect: () => runtime.runPromise(AmgClientService.use((svc) => svc.connect)),
-    resumeForeground: () =>
-      runtime.runPromise(AmgClientService.use((svc) => svc.resumeForeground)),
+    resumeForeground: async () => {
+      // 先同步记下已回到前台，之后的竞速才是异步的；否则随即切回后台时，两次切换的先后会颠倒。
+      runtime.runSync(AmgClientService.use((svc) => Effect.sync(() => svc.enterForeground())));
+      return runtime.runPromise(AmgClientService.use((svc) => svc.resumeForeground));
+    },
+    enterBackground: () =>
+      runtime.runSync(AmgClientService.use((svc) => Effect.sync(() => svc.enterBackground()))),
     syncAgent: (agentId) =>
       runtime.runPromise(AmgClientService.use((svc) => svc.syncAgent(agentId))),
     paginateOlderChatList: (folder, limitPerAgent) =>

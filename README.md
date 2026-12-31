@@ -14,7 +14,7 @@
 3. **`packages/effect-acp`**：直接引入 `t3code` 的纯 `Effect v4` ACP v1.21 + v2 alpha.3 双向协议引擎与官方测试桩 `test/fixtures/acp-mock-peer.ts`。
 4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /v1/ws-tickets`（须带访问令牌）、`WS /northbound`、`/v1/agent-enrollments`（宿主机配对）、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（前置鉴权/防 SSRF/禁 HTML `406` + `16KiB` 多路复用流）。
 5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data` + 空闲自动回收）、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
-6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，`150ms` 亮屏竞速重连）、静默连接 RPC Watchdog、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
+6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，断线退避重连、后台 `30s` 停止重连、`150ms` 亮屏竞速）、`1s` 静默探活、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
 7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
 
 ## 客户端鉴权
@@ -71,10 +71,24 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (13/13) + 宿主机信箱拒绝 (2/2) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) -> 72/72 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (13/13) + 宿主机信箱拒绝 (2/2) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + 属性测试 (9/9) -> 91/91 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/mailbox.qnt 生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
 npm run verify:model  # 穷举检查协议性质（四个小场景），需要 Java 17
 ```
 
 `test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本（规范 §6.2 第 6 条），改动信箱、停止或崩溃恢复规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。
+
+### 属性测试
+
+`test/*.property.test.ts` 用 [fast-check](https://fast-check.dev) 生成输入，并决定异步事件的先后（`test/support/interleaving.ts`），时间由 `TestClock` 推进。
+
+- 合并门禁用固定种子，结果稳定；`property-explore.yml` 每晚用随机种子多跑 50 倍，寻找新的交错。
+- 失败信息会给出收缩后的最短步骤，以及 `seed` 与 `path`。重放：
+
+```bash
+FC_SEED=<seed> FC_PATH=<path> node --test --test-name-pattern="supervisor 属性" test/connection-supervisor.property.test.ts
+FC_SEED=random FC_RUNS_FACTOR=50 npm run test:properties   # 本地探索
+```
+
+找到的问题修复后，应把最短步骤写成固定场景的回归测试。
