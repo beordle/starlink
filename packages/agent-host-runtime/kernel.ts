@@ -5234,7 +5234,24 @@ export class AgentHostRuntime {
     ];
   }
 
-  stepEffectWorker(laneFilter?: EffectLane, nowMs = Date.now()): OutboxEffectRecord | null {
+  /** 是否有任务已交给引擎、尚未结束。排队中的任务只在本地数据里，换进程后照常继续。 */
+  hasTurnInProgress(): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM run_attempts
+           WHERE status IN ('starting', 'running', 'waiting_interaction', 'cancelling') LIMIT 1`,
+        )
+        .get() !== undefined
+    );
+  }
+
+  /** `startTurns` 为假时不启动新任务，停止与审批照常派发。 */
+  stepEffectWorker(
+    laneFilter?: EffectLane,
+    nowMs = Date.now(),
+    opts: { readonly startTurns: boolean } = { startTurns: true },
+  ): OutboxEffectRecord | null {
     this.assertAuthorityLeaseValid(nowMs);
     const holdRow = this.db
       .prepare("SELECT disaster_recovery_hold FROM sync_state WHERE singleton_id = 1")
@@ -5248,7 +5265,7 @@ export class AgentHostRuntime {
       FROM effect_outbox e
       JOIN run_attempts a ON a.attempt_id = e.run_attempt_id
       JOIN runs r ON r.run_id = a.run_id
-      WHERE e.status = 'queued'
+      WHERE e.status = 'queued'${opts.startTurns ? "" : " AND e.effect_type <> 'provider.turn.start'"}
     `;
     const candidates = (
       laneFilter
@@ -5345,7 +5362,7 @@ export class AgentHostRuntime {
     }
 
     if (retiredInsteadOfStarted) {
-      return this.stepEffectWorker(laneFilter, nowMs);
+      return this.stepEffectWorker(laneFilter, nowMs, opts);
     }
 
     if (effectType === "provider.turn.start") {

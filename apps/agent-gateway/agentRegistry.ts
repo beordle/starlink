@@ -20,6 +20,7 @@ import {
   type LaunchRedeemed,
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
+import type { ControlStore } from "./controlStore.ts";
 
 export type AgentHostMode = "local_hosted" | "cloud_managed";
 
@@ -72,16 +73,18 @@ const rejected = (code: CredentialRejection): ProtocolInvariantError =>
   new ProtocolInvariantError(code, "Agent credential is not active", false);
 
 export class AgentRegistry {
+  private readonly store: ControlStore;
   private readonly db: DatabaseSync;
   private readonly previousLeaseMs: number;
   private onCredentialEnded: (event: CredentialEnded) => void = () => {};
 
   /** `previousLeaseMs`：旧实例去向不明时，它最迟多久后必然停止认领副作用。 */
   constructor(
-    db: DatabaseSync,
+    store: ControlStore,
     opts: { readonly previousLeaseMs?: number } = {},
   ) {
-    this.db = db;
+    this.store = store;
+    this.db = store.db;
     this.previousLeaseMs = opts.previousLeaseMs ?? CREDENTIAL_PROPAGATION_MS + AUTHORITY_LEASE_MS;
   }
 
@@ -152,7 +155,7 @@ export class AgentRegistry {
     assertRoutingIdentifierBounds("agentId", target.agentId);
     assertRoutingIdentifierBounds("accountId", accountId);
     let ended: CredentialEnded | null = null;
-    const agentId = this.tx(() => {
+    const agentId = this.store.writeTx(() => {
       const known = this.alreadyActivated(accountId, credentialId);
       if (known !== null) return known;
       if (target.kind === "new") {
@@ -209,7 +212,7 @@ export class AgentRegistry {
   }): void {
     assertRoutingIdentifierBounds("agentId", input.agentId);
     assertRoutingIdentifierBounds("accountId", input.accountId);
-    this.tx(() => {
+    this.store.writeTx(() => {
       const existing = this.find(input.agentId);
       if (existing) {
         if (existing.accountId === input.accountId && existing.hostMode === "cloud_managed") return;
@@ -236,7 +239,7 @@ export class AgentRegistry {
    */
   createLaunch(agentId: string, request: LaunchRequest, nowMs: number): LaunchCreated {
     let ended: CredentialEnded | null = null;
-    const launch = this.tx(() => {
+    const launch = this.store.writeTx(() => {
       const agent = this.find(agentId);
       if (!agent) {
         throw new ProtocolInvariantError("AGENT_NOT_FOUND", `Agent ${agentId} does not exist`, false);
@@ -323,7 +326,7 @@ export class AgentRegistry {
     readonly nowMs: number;
   }): LaunchRedeemed {
     const { credentialId, nowMs } = input;
-    return this.tx(() => {
+    return this.store.writeTx(() => {
       const launch = this.db
         .prepare(
           `SELECT agent_id, redeemable_at_ms, expires_at_ms, needs_disaster_recovery, redeemed_credential_id
@@ -381,7 +384,7 @@ export class AgentRegistry {
     readonly nextPublicKeyJwk: AgentPublicJwk;
     readonly nowMs: number;
   }): void {
-    const ended = this.tx(() => {
+    const ended = this.store.writeTx(() => {
       const active = this.find(input.agentId)?.activeCredentialId;
       if (active === input.nextCredentialId) return null;
       if (active !== input.currentCredentialId) throw rejected("CREDENTIAL_SUPERSEDED");
@@ -423,7 +426,7 @@ export class AgentRegistry {
     readonly workerBootId: string;
   }): AgentConnectionGrant {
     assertRoutingIdentifierBounds("workerBootId", input.workerBootId);
-    return this.tx(() => {
+    return this.store.writeTx(() => {
       const { agent } = this.requireActiveCredential(input.credentialId);
       const granted = this.db
         .prepare(
@@ -493,9 +496,11 @@ export class AgentRegistry {
 
   setEndpointAllowlist(accountId: string, agentId: string, allowlist: readonly string[]): void {
     this.requireUsable(accountId, agentId);
-    this.db
-      .prepare("UPDATE agent_registry SET endpoint_allowlist_json = ? WHERE agent_id = ?")
-      .run(JSON.stringify(allowlist), agentId);
+    this.store.writeTx(() =>
+      this.db
+        .prepare("UPDATE agent_registry SET endpoint_allowlist_json = ? WHERE agent_id = ?")
+        .run(JSON.stringify(allowlist), agentId),
+    );
   }
 
   /** 重复激活同一公钥时返回它所属的 Agent；已失效或属于别处的公钥不能重新激活。 */
@@ -541,17 +546,5 @@ export class AgentRegistry {
 
   private notifyEnded(event: CredentialEnded | null): void {
     if (event) this.onCredentialEnded(event);
-  }
-
-  private tx<T>(run: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const out = run();
-      this.db.exec("COMMIT");
-      return out;
-    } catch (err) {
-      this.db.exec("ROLLBACK");
-      throw err;
-    }
   }
 }

@@ -16,6 +16,7 @@ import {
 } from "@starlink/gateway-contracts";
 
 import { gatewayRequest } from "./gatewayHttp.ts";
+import { lockHostData } from "./processLock.ts";
 import { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 import { generateHostKey, signWithHostKey, type HostKeyStore } from "./hostKeyStore.ts";
 import { startAgentHostDaemon, type AgentHostDaemonHandle } from "./index.ts";
@@ -34,6 +35,8 @@ export interface CloudHostOptions extends DaemonOptions {
 export interface CloudHostHandle {
   /** 当前正在运行的守护进程；等待授权期间为 `null`。 */
   readonly current: () => AgentHostDaemonHandle | null;
+  /** 见 `AgentHostDaemonHandle.drain`。 */
+  readonly drain: () => Promise<void>;
   /** 做内存快照之前必须调用，完成后才能拍摄；编排方须在拍摄之后才签发下一份授权。 */
   readonly prepareForSnapshot: () => Promise<void>;
   readonly close: () => Promise<void>;
@@ -48,6 +51,16 @@ export async function redeemLaunchGrant(opts: {
   readonly keyStore: HostKeyStore;
   readonly launchGrant: string;
 }): Promise<void> {
+  // 先占用数据再兑换：上一个进程还没退出时，不应让它的凭证失效。
+  const unlockData = lockHostData(opts.dbPath);
+  try {
+    await redeemWithDataLocked(opts);
+  } finally {
+    unlockData();
+  }
+}
+
+async function redeemWithDataLocked(opts: Parameters<typeof redeemLaunchGrant>[0]): Promise<void> {
   const { keyStore } = opts;
   const grantHash = hashOf(opts.launchGrant);
   const saved = keyStore.load();
@@ -156,15 +169,16 @@ export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
     }
   })();
 
+  const requireRunning = (): AgentHostDaemonHandle => {
+    if (!daemon) throw new ProtocolInvariantError("HOST_NOT_READY", "Host is not running yet", true);
+    return daemon;
+  };
+
   return {
     current: () => daemon,
-    prepareForSnapshot: () => {
-      const running = daemon;
-      if (!running) {
-        return Promise.reject(
-          new ProtocolInvariantError("HOST_NOT_READY", "Host is not running yet", true),
-        );
-      }
+    drain: async () => requireRunning().drain(),
+    prepareForSnapshot: async () => {
+      const running = requireRunning();
       snapshotPreparation ??= running.prepareForSnapshot().finally(() => {
         snapshotPreparation = null;
       });

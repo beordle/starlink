@@ -9,7 +9,7 @@
 
 export const AGENT_HOST_SCHEMA_VERSION = 411;
 export const GATEWAY_CONTROL_SCHEMA_VERSION = 413;
-export const CLIENT_REPLICA_SCHEMA_VERSION = 411;
+export const CLIENT_REPLICA_SCHEMA_VERSION = 412;
 
 export const AGENT_HOST_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -294,7 +294,8 @@ CREATE TABLE IF NOT EXISTS local_agent_cursors (
   epoch_rotation_seen  INTEGER NOT NULL DEFAULT 0,
   epoch_observed_at_ms INTEGER NOT NULL DEFAULT 0,
   agent_online         INTEGER NOT NULL DEFAULT 1,
-  upgrade_required     INTEGER NOT NULL DEFAULT 0
+  upgrade_required     INTEGER NOT NULL DEFAULT 0,
+  upgrade_blocked_by   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS local_conversations (

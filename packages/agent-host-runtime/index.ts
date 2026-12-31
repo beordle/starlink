@@ -19,6 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   AGENT_JWS_TYPE,
+  CONTROL_PROTOCOL_VERSION,
   ProtocolInvariantError,
   WS_CLOSE_AGENT_ALREADY_RUNNING,
   WS_CLOSE_CREDENTIAL_REJECTED,
@@ -58,6 +59,7 @@ import {
   type HostKeyStore,
 } from "./hostKeyStore.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
+import { lockHostData } from "./processLock.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
 export { AgentHostRuntime } from "./kernel.ts";
@@ -125,6 +127,11 @@ export interface AgentHostDaemonHandle {
   /** 云端托管的宿主机此刻能否认领新的外部副作用；本机托管只取决于凭证。 */
   readonly canClaimEffects: () => boolean;
   /**
+   * 换下这个进程之前调用（规范 §5.4）：不再启动新任务，等正在执行的任务全部结束。
+   * 期间照常收指令、停止和审批；新任务留在本地队列，由接替的进程启动。不可撤销。
+   */
+  readonly drain: () => Promise<void>;
+  /**
    * 仅云端托管。停止认领副作用、放弃租约、清除密钥并断开连接，之后才能做内存快照。
    * 不可撤销：须以新的启动授权重建守护进程。
    */
@@ -172,6 +179,7 @@ export async function startAgentHostDaemon(opts: {
     req: LocalEndpointHttpRequest,
   ) => Promise<LocalEndpointHttpResponse> | LocalEndpointHttpResponse;
 }): Promise<AgentHostDaemonHandle> {
+  const unlockData = lockHostData(opts.dbPath);
   const db = new DatabaseSync(opts.dbPath);
   if (opts.dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
@@ -198,6 +206,7 @@ export async function startAgentHostDaemon(opts: {
     enrollment = requireEnrollment();
   } catch (err) {
     db.close();
+    unlockData();
     throw err;
   }
   const { agentId, accountId } = enrollment.identity;
@@ -215,6 +224,10 @@ export async function startAgentHostDaemon(opts: {
   let stopping = false;
   let credentialRejected = false;
   let suspended = false;
+  let draining = false;
+  const drained = Promise.withResolvers<void>();
+  // 没有人调用 `drain` 时，关闭不应产生未处理的拒绝。
+  drained.promise.catch(() => {});
   /** 不再重连，也不再认领副作用。 */
   const isIdentityEnded = (): boolean => credentialRejected || suspended;
   const canClaimEffects = (): boolean => !isIdentityEnded() && (!isCloud || lease.isHeld());
@@ -710,7 +723,10 @@ export async function startAgentHostDaemon(opts: {
           Effect.sync(() => {
             const nowMs = Date.now();
             const settled = kernel.settleDeadlines(nowMs, opts.earlyStopGraceMs);
-            const eff = canClaimEffects() ? kernel.stepEffectWorker(undefined, nowMs) : null;
+            const eff = canClaimEffects()
+              ? kernel.stepEffectWorker(undefined, nowMs, { startTurns: !draining })
+              : null;
+            if (draining && !kernel.hasTurnInProgress()) drained.resolve();
             if (eff !== null) {
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
               // (99% idle Agents keep 0 Data WSS; active Runs stream chunks with 0ms cold-dial race,
@@ -946,6 +962,7 @@ export async function startAgentHostDaemon(opts: {
         sendControlFrame({
           type: "SOUTH_HELLO",
           proof,
+          protocolVersion: CONTROL_PROTOCOL_VERSION,
           eventLogId: meta.eventLogId,
           headPts: meta.lastPts,
           hasPendingApprovals: kernel.hasPendingApprovals(),
@@ -1114,6 +1131,12 @@ export async function startAgentHostDaemon(opts: {
             message: "Another process is already running with this machine's credential",
           });
         }
+        if (err.reason === "PROTOCOL_VERSION_TOO_OLD") {
+          opts.onNotice?.({
+            code: err.reason,
+            message: "The gateway no longer supports this version; upgrade the agent host",
+          });
+        }
         if (err.closeCode !== WS_CLOSE_CREDENTIAL_REJECTED || !isCredentialRejection(err.reason)) {
           throw err;
         }
@@ -1179,6 +1202,8 @@ export async function startAgentHostDaemon(opts: {
     } catch {
       // already closed
     }
+    unlockData();
+    drained.reject(new Error("Agent host closed before it was drained"));
   };
 
   try {
@@ -1192,6 +1217,11 @@ export async function startAgentHostDaemon(opts: {
     agentId,
     isCredentialRejected: () => credentialRejected,
     canClaimEffects,
+    drain: () => {
+      draining = true;
+      Queue.offerUnsafe(workerWakeQueue, true);
+      return drained.promise;
+    },
     prepareForSnapshot: async () => {
       if (!isCloud) {
         throw new ProtocolInvariantError(

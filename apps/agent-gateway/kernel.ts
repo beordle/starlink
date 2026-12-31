@@ -34,6 +34,7 @@ import {
   type MailboxRoute,
 } from "@starlink/gateway-contracts";
 import { AgentRegistry } from "./agentRegistry.ts";
+import { ControlStore } from "./controlStore.ts";
 
 export interface ConnectedDeviceSession {
   readonly deviceId: string;
@@ -203,6 +204,7 @@ export class PublishShedder {
  */
 export class StatelessAgentGateway {
   readonly controlDb: DatabaseSync;
+  private readonly store: ControlStore;
   readonly registry: AgentRegistry;
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
@@ -236,10 +238,11 @@ export class StatelessAgentGateway {
     },
   ) {
     this.controlDb = controlDb ?? new DatabaseSync(":memory:");
+    this.store = new ControlStore(this.controlDb);
     this.now = opts?.now ?? Date.now;
     this.laneSlots = opts?.laneSlots ?? DEFAULT_LANE_SLOTS;
     this.initControlSchema();
-    this.registry = new AgentRegistry(this.controlDb, { previousLeaseMs: opts?.previousLeaseMs });
+    this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts?.previousLeaseMs });
   }
 
   private initControlSchema(): void {
@@ -305,16 +308,9 @@ export class StatelessAgentGateway {
     }
   }
 
-  private writeTx<T>(run: () => T): T {
-    this.controlDb.exec("BEGIN IMMEDIATE");
-    try {
-      const out = run();
-      this.controlDb.exec("COMMIT");
-      return out;
-    } catch (err) {
-      this.controlDb.exec("ROLLBACK");
-      throw err;
-    }
+  /** 为假说明更新的网关已迁移控制库：本副本再也写不进去，应当让出全部连接。 */
+  isSchemaCurrent(): boolean {
+    return this.store.isCurrent();
   }
 
   registerMobilePushToken(input: {
@@ -605,7 +601,7 @@ export class StatelessAgentGateway {
 
   /** Agent 不在线：按离线策略把指令写入信箱，等待其上线后领取。 */
   enqueueMailboxCommand(input: SubmitMailboxCommandInput): CommandSubmitResult {
-    const result = this.writeTx((): CommandSubmitResult => {
+    const result = this.store.writeTx((): CommandSubmitResult => {
       const admission = this.admitCommand(input);
       if ("existing" in admission) return admission.existing;
       const { admitted } = admission;
@@ -642,7 +638,7 @@ export class StatelessAgentGateway {
     | { readonly accepted: CommandSubmitResult }
     | { readonly claim: MailboxClaim; readonly entry: ClaimedMailboxEntry } {
     const { command } = input;
-    const registered = this.writeTx(() => {
+    const registered = this.store.writeTx(() => {
       const admission = this.admitCommand(input);
       if ("existing" in admission) return { accepted: admission.existing };
       this.assertCurrentConnection(handle);
@@ -827,7 +823,7 @@ export class StatelessAgentGateway {
     strictClaimMatch: boolean;
     rulesOverrideForTest?: readonly MailboxSettlementTransitionRule[];
   }): { applied: boolean; currentStatus: MailboxLedgerStatus } {
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     try {
       const cur = this.controlDb
         .prepare(
@@ -994,7 +990,7 @@ export class StatelessAgentGateway {
   }
 
   cancelMailboxCommand(accountId: string, agentId: string, clientCommandId: string): boolean {
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     try {
       const row = this.controlDb
         .prepare(
@@ -1057,7 +1053,7 @@ export class StatelessAgentGateway {
     leaseMs: number,
   ): { readonly claim: MailboxClaim; readonly entries: readonly ClaimedMailboxEntry[] } {
     const nowMs = this.now();
-    const { claim, claimedRows } = this.writeTx(() => {
+    const { claim, claimedRows } = this.store.writeTx(() => {
       this.assertCurrentConnection(handle);
       const claim = this.newClaim(handle, nowMs, leaseMs);
       const open = this.openMailboxRows(handle.agentId);
@@ -1137,20 +1133,22 @@ export class StatelessAgentGateway {
     leaseMs: number,
   ): number {
     const leaseExpiresAtMs = this.now() + leaseMs;
-    const { changes } = this.controlDb
-      .prepare(
-        `UPDATE mailbox_commands SET claim_expires_at_ms = ?
-         WHERE agent_id = ? AND mailbox_seq = ? AND status = 'claimed'
-           AND claim_id = ? AND claim_conn_gen = ? AND claim_authority_epoch = ?`,
-      )
-      .run(
-        leaseExpiresAtMs,
-        handle.agentId,
-        mailboxSeq,
-        claim.claimId,
-        claim.connectionGeneration,
-        claim.authorityEpoch,
-      );
+    const { changes } = this.store.writeTx(() =>
+      this.controlDb
+        .prepare(
+          `UPDATE mailbox_commands SET claim_expires_at_ms = ?
+           WHERE agent_id = ? AND mailbox_seq = ? AND status = 'claimed'
+             AND claim_id = ? AND claim_conn_gen = ? AND claim_authority_epoch = ?`,
+        )
+        .run(
+          leaseExpiresAtMs,
+          handle.agentId,
+          mailboxSeq,
+          claim.claimId,
+          claim.connectionGeneration,
+          claim.authorityEpoch,
+        ),
+    );
     if (Number(changes) !== 1) {
       throw new ProtocolInvariantError(
         "STALE_MAILBOX_CLAIM",
@@ -1180,7 +1178,7 @@ export class StatelessAgentGateway {
     targetEventLogId: string | null;
   } {
     const liveHostEventLogId = handle.eventLogId;
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     try {
       this.assertCurrentConnection(handle);
       const upd = this.controlDb
@@ -1482,7 +1480,7 @@ export class StatelessAgentGateway {
     if (!reg || reg.owner_account_id !== accountId) {
       throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Not owner", false);
     }
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     let purgedCount = 0;
     let disconnectRevoked: () => void;
     try {

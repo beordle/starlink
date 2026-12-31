@@ -20,6 +20,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   COMMAND_POLICIES,
+  CONTROL_PROTOCOL_VERSION,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   computeCommandPayloadSha256,
@@ -111,6 +112,7 @@ const requestWsTicket = async (
     body: JSON.stringify({
       deviceId: opts.deviceId,
       platform: opts.platform,
+      protocolVersion: CONTROL_PROTOCOL_VERSION,
     } satisfies IssueWsTicketRequest),
   });
   if (!res.ok) {
