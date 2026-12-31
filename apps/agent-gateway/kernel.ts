@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   GATEWAY_CONTROL_SCHEMA_SQL,
@@ -24,11 +24,15 @@ import {
   type PushSignal,
   type RunStatus,
 } from "@starlink/gateway-contracts/contracts";
-import type {
-  ClientAuthorization,
-  ClientPrincipal,
-  CommandSubmitResult,
-  MailboxCommandOutcomeView,
+import {
+  mailboxPredecessors,
+  targetRunIdOf,
+  type ClientAuthorization,
+  type ClientPrincipal,
+  type CommandSubmitResult,
+  type MailboxCommandOutcomeView,
+  type MailboxLane,
+  type MailboxRoute,
 } from "@starlink/gateway-contracts";
 
 export interface ConnectedDeviceSession {
@@ -95,6 +99,46 @@ interface AdmittedCommand {
   readonly payloadSha256: string;
   readonly commandJson: string;
   readonly commandExpiresAtMs: number;
+}
+
+/** 信箱中尚未结清的一行，只含定序与租约所需的列。 */
+interface OpenMailboxRow extends MailboxRoute {
+  readonly status: "pending" | "claimed" | "dispatched_unconfirmed";
+  readonly connectionGeneration: number;
+  readonly authorityEpoch: number;
+  readonly leaseExpiresAtMs: number;
+}
+
+/** 租约是否仍归当前或更新的连接所有。旧连接的租约立即失效，不必等到期（T60）。 */
+function isLeaseHeld(
+  row: OpenMailboxRow,
+  current: Pick<MailboxClaim, "connectionGeneration" | "authorityEpoch">,
+  nowMs: number,
+): boolean {
+  if (row.leaseExpiresAtMs < nowMs || row.authorityEpoch < current.authorityEpoch) return false;
+  return (
+    row.authorityEpoch > current.authorityEpoch ||
+    row.connectionGeneration >= current.connectionGeneration
+  );
+}
+
+/** 各车道剩余的在途名额。`control` 有专用名额，`ordered` 全部卡住时停止与审批仍能发出。 */
+function freeSlots(
+  open: readonly OpenMailboxRow[],
+  current: Pick<MailboxClaim, "connectionGeneration" | "authorityEpoch">,
+  nowMs: number,
+): Record<MailboxLane, number> {
+  const inFlight = (lane: MailboxLane): number =>
+    open.filter(
+      (row) =>
+        row.status === "claimed" &&
+        COMMAND_POLICIES[row.commandKind].lane === lane &&
+        isLeaseHeld(row, current, nowMs),
+    ).length;
+  return {
+    ordered: Math.max(0, PROTOCOL_LIMITS.MAILBOX_ORDERED_INFLIGHT_MAX - inFlight("ordered")),
+    control: Math.max(0, PROTOCOL_LIMITS.MAILBOX_CONTROL_INFLIGHT_RESERVED - inFlight("control")),
+  };
 }
 
 export interface SystemPushDelivery {
@@ -205,9 +249,29 @@ export class StatelessAgentGateway {
           false,
         );
       }
+      if (existingVersion > 0 && existingVersion < 410) {
+        // 410：定序所需的目标任务单独成列，从仍保留的正文回填；正文已清除的行都已停止派发。
+        this.controlDb.exec(`
+          ALTER TABLE mailbox_commands ADD COLUMN target_run_id TEXT;
+          UPDATE mailbox_commands SET target_run_id = json_extract(command_json, '$.runId')
+           WHERE command_kind IN ('turn.submit', 'turn.interrupt') AND command_json IS NOT NULL;
+        `);
+      }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
       this.controlDb.exec(`PRAGMA user_version = ${GATEWAY_CONTROL_SCHEMA_VERSION}`);
       this.controlDb.exec("COMMIT");
+    } catch (err) {
+      this.controlDb.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  private writeTx<T>(run: () => T): T {
+    this.controlDb.exec("BEGIN IMMEDIATE");
+    try {
+      const out = run();
+      this.controlDb.exec("COMMIT");
+      return out;
     } catch (err) {
       this.controlDb.exec("ROLLBACK");
       throw err;
@@ -525,111 +589,87 @@ export class StatelessAgentGateway {
     };
   }
 
-  /** 在一个写事务内分配 `mailbox_seq` 并登记新行；`claim` 非空时该行直接归属当前连接。 */
+  /** 为新指令分配 `mailbox_seq`，并回收同一 ID 已过保留期的墓碑。必须在写事务内调用。 */
+  private allocateMailboxSeq(input: SubmitMailboxCommandInput, nowMs: number): number {
+    this.ensureAgentRegistered(input.agentId, input.accountId);
+    this.controlDb
+      .prepare(
+        `DELETE FROM mailbox_commands
+         WHERE agent_id = ? AND client_command_id = ? AND tombstone_expires_at_ms < ?
+           AND status IN ('committed', 'cancelled', 'expired', 'rejected', 'indeterminate')`,
+      )
+      .run(input.agentId, input.clientCommandId, nowMs);
+    const { next_seq } = this.controlDb
+      .prepare(
+        "SELECT COALESCE(MAX(mailbox_seq), 0) + 1 AS next_seq FROM mailbox_commands WHERE agent_id = ?",
+      )
+      .get(input.agentId) as { next_seq: number };
+    return Number(next_seq);
+  }
+
+  /** 登记新行；`claim` 非空时该行直接归属当前连接。必须在写事务内调用。 */
   private insertCommand(
     input: SubmitMailboxCommandInput,
     admitted: AdmittedCommand,
     row: {
+      readonly mailboxSeq: number;
       readonly status: MailboxLedgerStatus;
       readonly commandJson: string | null;
-      readonly claim: {
-        readonly claimId: string;
-        readonly connectionGeneration: number;
-        readonly leaseExpiresAtMs: number;
-      } | null;
+      readonly claim: MailboxClaim | null;
     },
-  ): { readonly mailboxSeq: number; readonly authorityEpoch: number } {
-    this.controlDb.exec("BEGIN IMMEDIATE");
-    try {
-      this.ensureAgentRegistered(input.agentId, input.accountId);
-      this.controlDb
-        .prepare(
-          `DELETE FROM mailbox_commands
-           WHERE agent_id = ? AND client_command_id = ? AND tombstone_expires_at_ms < ?
-             AND status IN ('committed', 'cancelled', 'expired', 'rejected', 'indeterminate')`,
-        )
-        .run(input.agentId, input.clientCommandId, admitted.rxNowMs);
-      const { next_seq } = this.controlDb
-        .prepare(
-          "SELECT COALESCE(MAX(mailbox_seq), 0) + 1 AS next_seq FROM mailbox_commands WHERE agent_id = ?",
-        )
-        .get(input.agentId) as { next_seq: number };
-      const { authority_epoch } = this.controlDb
-        .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
-        .get(input.agentId) as { authority_epoch: number };
-      this.controlDb
-        .prepare(
-          `INSERT INTO mailbox_commands
-           (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, payload_sha256, submitted_event_log_id, command_json, status, claim_id, claim_conn_gen, claim_authority_epoch, claim_expires_at_ms, created_at_ms, command_expires_at_ms, tombstone_expires_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          input.agentId,
-          Number(next_seq),
-          input.accountId,
-          input.command.conversationId,
-          input.clientCommandId,
-          input.command.kind,
-          admitted.payloadSha256,
-          input.submittedEventLogId,
-          row.commandJson,
-          row.status,
-          row.claim?.claimId ?? null,
-          row.claim?.connectionGeneration ?? null,
-          row.claim ? Number(authority_epoch) : null,
-          row.claim?.leaseExpiresAtMs ?? null,
-          admitted.rxNowMs,
-          admitted.commandExpiresAtMs,
-          admitted.rxNowMs + PROTOCOL_LIMITS.COMMAND_RECEIPT_RETENTION_MS,
-        );
-      this.controlDb.exec("COMMIT");
-      return { mailboxSeq: Number(next_seq), authorityEpoch: Number(authority_epoch) };
-    } catch (err) {
-      this.controlDb.exec("ROLLBACK");
-      throw err;
-    }
+  ): void {
+    this.controlDb
+      .prepare(
+        `INSERT INTO mailbox_commands
+         (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, target_run_id, payload_sha256, submitted_event_log_id, command_json, status, claim_id, claim_conn_gen, claim_authority_epoch, claim_expires_at_ms, created_at_ms, command_expires_at_ms, tombstone_expires_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.agentId,
+        row.mailboxSeq,
+        input.accountId,
+        input.command.conversationId,
+        input.clientCommandId,
+        input.command.kind,
+        targetRunIdOf(input.command),
+        admitted.payloadSha256,
+        input.submittedEventLogId,
+        row.commandJson,
+        row.status,
+        row.claim?.claimId ?? null,
+        row.claim?.connectionGeneration ?? null,
+        row.claim?.authorityEpoch ?? null,
+        row.claim?.leaseExpiresAtMs ?? null,
+        admitted.rxNowMs,
+        admitted.commandExpiresAtMs,
+        admitted.rxNowMs + PROTOCOL_LIMITS.COMMAND_RECEIPT_RETENTION_MS,
+      );
   }
 
-  /** Agent 不在线：按离线策略把指令写入信箱，等待其上线后领取。 */
-  enqueueMailboxCommand(input: SubmitMailboxCommandInput): CommandSubmitResult {
-    const admission = this.admitCommand(input);
-    if ("existing" in admission) return admission.existing;
-    const { admitted } = admission;
-
-    const { command } = input;
-    if (!COMMAND_POLICIES[command.kind].offlineAllowed) {
-      throw new ProtocolInvariantError(
-        "OFFLINE_COMMAND_KIND_FORBIDDEN",
-        `${command.kind} is disallowed offline by COMMAND_POLICIES`,
-        false,
-      );
-    }
-    if (command.kind === "turn.submit" && command.hasPendingLocalAttachment === true) {
-      const reg = this.controlDb
-        .prepare("SELECT host_mode FROM agent_registry WHERE agent_id = ?")
-        .get(input.agentId) as { host_mode: string } | undefined;
-      if ((reg?.host_mode ?? "local_hosted") === "local_hosted") {
-        throw new ProtocolInvariantError(
-          "OFFLINE_LOCAL_ATTACHMENT_UNSUPPORTED",
-          "Local-Hosted Agent is offline; local attachments cannot enter text mailbox without cloud staging",
-          false,
-        );
-      }
-    }
-    const rule = resolveMailboxTransitionRule("enqueue_offline_pending", {
-      fromStatus: "(new_offline)",
-      offlineAllowed: true,
+  /**
+   * 未立即派发的指令写入信箱。离线入箱与在线等待前序共用这一条路径，区别只在依据的规则。
+   * 必须在写事务内调用。
+   */
+  private insertPending(
+    input: SubmitMailboxCommandInput,
+    admitted: AdmittedCommand,
+    mailboxSeq: number,
+    reason: "enqueue_offline_pending" | "enqueue_online_blocked",
+  ): CommandSubmitResult {
+    const rule = resolveMailboxTransitionRule(reason, {
+      fromStatus: reason === "enqueue_offline_pending" ? "(new_offline)" : "(new_online)",
+      offlineAllowed: COMMAND_POLICIES[input.command.kind].offlineAllowed,
       currentCommandJson: admitted.commandJson,
     });
     if (rule.target === "(deleted)") {
       throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
     }
-    const { mailboxSeq } = this.insertCommand(input, admitted, {
+    this.insertCommand(input, admitted, {
+      mailboxSeq,
       status: rule.target,
       commandJson: rule.nextCommandJson,
       claim: null,
     });
-    this.broadcastMailboxUpdated(input.accountId, input.agentId);
     return {
       delivery: "accepted_by_mailbox",
       mailboxSeq,
@@ -637,51 +677,159 @@ export class StatelessAgentGateway {
     };
   }
 
-  /** Agent 在线：登记指令并直接归属当前连接，由调用方立即派发。 */
-  claimNewMailboxCommand(
+  /** 本地附件还在提交者的设备上，文字信箱无法代为保存。 */
+  private hasUnstagedAttachment(input: SubmitMailboxCommandInput): boolean {
+    const { command } = input;
+    if (command.kind !== "turn.submit" || command.hasPendingLocalAttachment !== true) return false;
+    const reg = this.controlDb
+      .prepare("SELECT host_mode FROM agent_registry WHERE agent_id = ?")
+      .get(input.agentId) as { host_mode: string } | undefined;
+    return (reg?.host_mode ?? "local_hosted") === "local_hosted";
+  }
+
+  /** Agent 不在线：按离线策略把指令写入信箱，等待其上线后领取。 */
+  enqueueMailboxCommand(input: SubmitMailboxCommandInput): CommandSubmitResult {
+    const result = this.writeTx((): CommandSubmitResult => {
+      const admission = this.admitCommand(input);
+      if ("existing" in admission) return admission.existing;
+      const { admitted } = admission;
+      if (!COMMAND_POLICIES[input.command.kind].offlineAllowed) {
+        throw new ProtocolInvariantError(
+          "OFFLINE_COMMAND_KIND_FORBIDDEN",
+          `${input.command.kind} is disallowed offline by COMMAND_POLICIES`,
+          false,
+        );
+      }
+      if (this.hasUnstagedAttachment(input)) {
+        throw new ProtocolInvariantError(
+          "OFFLINE_LOCAL_ATTACHMENT_UNSUPPORTED",
+          "Local-Hosted Agent is offline; local attachments cannot enter text mailbox without cloud staging",
+          false,
+        );
+      }
+      const seq = this.allocateMailboxSeq(input, admitted.rxNowMs);
+      return this.insertPending(input, admitted, seq, "enqueue_offline_pending");
+    });
+    this.broadcastMailboxUpdated(input.accountId, input.agentId);
+    return result;
+  }
+
+  /**
+   * Agent 在线：在同一个写事务内登记并定序。就绪则直接归属当前连接，由调用方立即派发；
+   * 否则入箱等待。不能入箱的指令（审批等）不留任何痕迹，由用户当面重试。
+   */
+  registerOnlineCommand(
     handle: AgentConnectionHandle,
     input: SubmitMailboxCommandInput,
     leaseMs: number,
   ):
-    | { readonly existing: CommandSubmitResult }
+    | { readonly accepted: CommandSubmitResult }
     | { readonly claim: MailboxClaim; readonly entry: ClaimedMailboxEntry } {
     this.assertCurrentConnection(handle);
-    const admission = this.admitCommand(input);
-    if ("existing" in admission) return admission;
-    const { admitted } = admission;
+    const { command } = input;
+    const registered = this.writeTx(() => {
+      const admission = this.admitCommand(input);
+      if ("existing" in admission) return { accepted: admission.existing };
+      const { admitted } = admission;
+      const mailboxSeq = this.allocateMailboxSeq(input, admitted.rxNowMs);
+      const claim = this.newClaim(handle, admitted.rxNowMs, leaseMs);
+      const self: MailboxRoute = {
+        seq: mailboxSeq,
+        conversationId: command.conversationId,
+        commandKind: command.kind,
+        targetRunId: targetRunIdOf(command),
+      };
+      const open = this.openMailboxRows(handle.agentId);
+      const blocked = mailboxPredecessors(self, open).length > 0;
+      const { offlineAllowed, lane } = COMMAND_POLICIES[command.kind];
+      if (blocked || freeSlots(open, claim, admitted.rxNowMs)[lane] === 0) {
+        if (!offlineAllowed || this.hasUnstagedAttachment(input)) {
+          throw blocked
+            ? new ProtocolInvariantError(
+                "MAILBOX_PREDECESSOR_PENDING",
+                `${command.kind} must wait for an earlier command in this conversation to settle`,
+                true,
+              )
+            : new ProtocolInvariantError(
+                "MAILBOX_INFLIGHT_FULL",
+                `Too many ${lane} commands are in flight for this Agent`,
+                true,
+              );
+        }
+        return {
+          accepted: this.insertPending(input, admitted, mailboxSeq, "enqueue_online_blocked"),
+        };
+      }
 
-    const rule = resolveMailboxTransitionRule("preregister_online_claimed", {
-      fromStatus: "(new_online)",
-      offlineAllowed: COMMAND_POLICIES[input.command.kind].offlineAllowed,
-      currentCommandJson: admitted.commandJson,
-    });
-    if (rule.target === "(deleted)") {
-      throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
-    }
-    const lease = {
-      claimId: `online_${input.agentId}_${handle.connectionGeneration}_${admitted.rxNowMs}_${input.clientCommandId}`,
-      connectionGeneration: handle.connectionGeneration,
-      leaseExpiresAtMs: admitted.rxNowMs + leaseMs,
-    };
-    const { mailboxSeq, authorityEpoch } = this.insertCommand(input, admitted, {
-      status: rule.target,
-      commandJson: rule.nextCommandJson,
-      claim: lease,
-    });
-    return {
-      claim: { ...lease, authorityEpoch },
-      entry: {
+      const rule = resolveMailboxTransitionRule("preregister_online_claimed", {
+        fromStatus: "(new_online)",
+        offlineAllowed,
+        currentCommandJson: admitted.commandJson,
+      });
+      if (rule.target === "(deleted)") {
+        throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
+      }
+      this.insertCommand(input, admitted, {
         mailboxSeq,
-        clientCommandId: input.clientCommandId,
-        commandKind: input.command.kind,
-        submittedEventLogId: input.submittedEventLogId,
-        dispatchedEventLogId: null,
-        createdAtMs: admitted.rxNowMs,
-        commandExpiresAtMs: admitted.commandExpiresAtMs,
-        payloadSha256: admitted.payloadSha256,
-        command: input.command,
-      },
+        status: rule.target,
+        commandJson: rule.nextCommandJson,
+        claim,
+      });
+      return {
+        claim,
+        entry: {
+          mailboxSeq,
+          clientCommandId: input.clientCommandId,
+          commandKind: command.kind,
+          submittedEventLogId: input.submittedEventLogId,
+          dispatchedEventLogId: null,
+          createdAtMs: admitted.rxNowMs,
+          commandExpiresAtMs: admitted.commandExpiresAtMs,
+          payloadSha256: admitted.payloadSha256,
+          command,
+        },
+      };
+    });
+    if ("accepted" in registered) {
+      this.broadcastMailboxUpdated(input.accountId, input.agentId);
+    }
+    return registered;
+  }
+
+  /** 必须在写事务内调用，`authorityEpoch` 才与随后写入的行一致。 */
+  private newClaim(handle: AgentConnectionHandle, nowMs: number, leaseMs: number): MailboxClaim {
+    const { authority_epoch } = this.controlDb
+      .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
+      .get(handle.agentId) as { authority_epoch: number };
+    return {
+      claimId: `claim_${randomUUID()}`,
+      connectionGeneration: handle.connectionGeneration,
+      authorityEpoch: Number(authority_epoch),
+      leaseExpiresAtMs: nowMs + leaseMs,
     };
+  }
+
+  /** 尚未结清的指令，按提交顺序。只读路由与租约列，不读正文。 */
+  private openMailboxRows(agentId: string): OpenMailboxRow[] {
+    const rows = this.controlDb
+      .prepare(
+        `SELECT mailbox_seq, conversation_id, command_kind, target_run_id, status,
+                claim_conn_gen, claim_authority_epoch, claim_expires_at_ms
+         FROM mailbox_commands
+         WHERE agent_id = ? AND status IN ('pending', 'claimed', 'dispatched_unconfirmed')
+         ORDER BY mailbox_seq ASC`,
+      )
+      .all(agentId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      seq: Number(r.mailbox_seq),
+      conversationId: String(r.conversation_id),
+      commandKind: String(r.command_kind) as CommandKind,
+      targetRunId: r.target_run_id === null ? null : String(r.target_run_id),
+      status: String(r.status) as OpenMailboxRow["status"],
+      connectionGeneration: Number(r.claim_conn_gen ?? 0),
+      authorityEpoch: Number(r.claim_authority_epoch ?? 0),
+      leaseExpiresAtMs: Number(r.claim_expires_at_ms ?? 0),
+    }));
   }
 
   private assertCurrentConnection(handle: AgentConnectionHandle): void {
@@ -904,7 +1052,8 @@ export class StatelessAgentGateway {
       this.controlDb
         .prepare(
           `UPDATE mailbox_commands
-           SET status = ?, command_json = ?, tombstone_expires_at_ms = MAX(tombstone_expires_at_ms, ?), claim_id = NULL, claim_expires_at_ms = NULL
+           SET status = ?, command_json = ?, tombstone_expires_at_ms = MAX(tombstone_expires_at_ms, ?), claim_id = NULL,
+               claim_expires_at_ms = CASE WHEN ? THEN claim_expires_at_ms END
            WHERE agent_id = ? AND mailbox_seq = ?
              AND status IN ('claimed', 'dispatched_unconfirmed')
              AND claim_id = ? AND claim_conn_gen = ?`,
@@ -913,6 +1062,8 @@ export class StatelessAgentGateway {
           resolved.target,
           resolved.nextCommandJson,
           nextTombstoneExpiresAtMs,
+          // 结果未知的行保留原租约期限：同一连接要等租约到期才再次对账，避免立刻反复重试。
+          resolved.target === "dispatched_unconfirmed" ? 1 : 0,
           input.agentId,
           input.mailboxSeq,
           input.expectedClaim.claimId,
@@ -979,77 +1130,50 @@ export class StatelessAgentGateway {
     return true;
   }
 
+  /**
+   * 认领当前就绪、且各车道仍有名额的指令。未就绪的行不分配租约，仍可撤回。
+   *
+   * 认领只写租约：Host 从不在事务内被查询，`dispatched_event_log_id` 也留到真正发送前才登记，
+   * 因此认领后从未发出的指令不会被误记为“可能已执行”。
+   */
   claimMailboxBatch(
     handle: AgentConnectionHandle,
     leaseMs: number,
   ): { readonly claim: MailboxClaim; readonly entries: readonly ClaimedMailboxEntry[] } {
     this.assertCurrentConnection(handle);
-    const gatewayClaimNowMs = this.now();
-    const reg = this.controlDb
-      .prepare("SELECT authority_epoch FROM agent_registry WHERE agent_id = ?")
-      .get(handle.agentId) as { authority_epoch: number };
-    const claim: MailboxClaim = {
-      claimId: `claim_${handle.agentId}_${handle.connectionGeneration}_${gatewayClaimNowMs}`,
-      connectionGeneration: handle.connectionGeneration,
-      authorityEpoch: Number(reg.authority_epoch),
-      leaseExpiresAtMs: gatewayClaimNowMs + leaseMs,
-    };
-
-    // v4.0 Two-Phase Evidence-Based Claim-and-Settle (`Probe B` & `T52`):
-    // 1. Gateway NEVER queries the Host inside its DB transaction!
-    // 2. Actively in-flight deliveries on the current live `(connectionGeneration, authorityEpoch)` with unexpired `claim_expires_at_ms`
-    //    are NEVER reclaimed or expired mid-flight (`Probe B`)!
-    // 3. Only orphaned `dispatched_unconfirmed` rows or superseded/expired `claimed` rows (including redacted `command_json IS NULL`
-    //    approvals whose prior attempt is provably no longer in flight) are leased under `claim`, then reconciled/consumed outside DB TX
-    //    and settled exclusively via `settleMailboxByClaim`!
-    this.controlDb.exec("BEGIN IMMEDIATE");
-    const claimedRows: Record<string, unknown>[] = [];
-    try {
-      const openRows = this.controlDb
-        .prepare(
-          `SELECT * FROM mailbox_commands
-           WHERE agent_id = ?
-             AND status IN ('pending', 'claimed', 'dispatched_unconfirmed')
-           ORDER BY mailbox_seq ASC`,
-        )
-        .all(handle.agentId) as Record<string, unknown>[];
-
-      for (const r of openRows) {
-        const st = String(r.status);
-        const isReclaimableClaim =
-          st === "dispatched_unconfirmed" ||
-          (st === "claimed" &&
-            (Number(r.claim_expires_at_ms ?? 0) < gatewayClaimNowMs ||
-              Number(r.claim_authority_epoch ?? 0) < claim.authorityEpoch ||
-              (Number(r.claim_authority_epoch ?? 0) === claim.authorityEpoch &&
-                Number(r.claim_conn_gen ?? 0) < handle.connectionGeneration)));
-        if (st === "pending" || isReclaimableClaim) {
-          claimedRows.push(r);
-        } else {
-          // Stop at the first actively-held in-flight claim so concurrent heartbeats or newer `pending` rows NEVER jump ahead!
-          break;
+    const nowMs = this.now();
+    const { claim, claimedRows } = this.writeTx(() => {
+      const claim = this.newClaim(handle, nowMs, leaseMs);
+      const open = this.openMailboxRows(handle.agentId);
+      const slots = freeSlots(open, claim, nowMs);
+      const claimedRows: Record<string, unknown>[] = [];
+      for (const row of open) {
+        const { lane, offlineAllowed } = COMMAND_POLICIES[row.commandKind];
+        if (
+          slots[lane] === 0 ||
+          (row.status !== "pending" && isLeaseHeld(row, claim, nowMs)) ||
+          mailboxPredecessors(row, open).length > 0
+        ) {
+          continue;
         }
-      }
-
-      for (const r of claimedRows) {
+        slots[lane] -= 1;
+        const full = this.controlDb
+          .prepare("SELECT * FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?")
+          .get(handle.agentId, row.seq) as Record<string, unknown>;
         const claimRule = resolveMailboxTransitionRule("claim_open_batch", {
-          fromStatus: String(r.status) as MailboxLedgerStatus,
-          offlineAllowed: COMMAND_POLICIES[String(r.command_kind) as CommandKind].offlineAllowed,
-          currentCommandJson: r.command_json === null ? null : String(r.command_json),
+          fromStatus: row.status,
+          offlineAllowed,
+          currentCommandJson: full.command_json === null ? null : String(full.command_json),
         });
         if (claimRule.target === "(deleted)") {
           throw new ProtocolInvariantError("INVALID_MAILBOX_STATE_TRANSITION", "Unexpected delete");
         }
-        // v4.9 Probe C Fix: Batch lease claim ONLY assigns the `(claimId, connGen, authorityEpoch, leaseExpiresAtMs)` lease
-        // and preserves any prior `dispatched_event_log_id`. First-dispatch epoch is stamped per-entry immediately pre-send
-        // (`beginClaimedMailboxEntryDispatch`) so tail entries never touched before a head transport failure are not tainted!
         this.controlDb
           .prepare(
             `UPDATE mailbox_commands
              SET status = ?, command_json = ?,
                  claim_id = ?, claim_conn_gen = ?, claim_authority_epoch = ?, claim_expires_at_ms = ?
-             WHERE agent_id = ? AND mailbox_seq = ?
-               AND status IN ('pending', 'claimed', 'dispatched_unconfirmed')`,
+             WHERE agent_id = ? AND mailbox_seq = ?`,
           )
           .run(
             claimRule.target,
@@ -1059,14 +1183,12 @@ export class StatelessAgentGateway {
             claim.authorityEpoch,
             claim.leaseExpiresAtMs,
             handle.agentId,
-            Number(r.mailbox_seq),
+            row.seq,
           );
+        claimedRows.push(full);
       }
-      this.controlDb.exec("COMMIT");
-    } catch (err) {
-      this.controlDb.exec("ROLLBACK");
-      throw err;
-    }
+      return { claim, claimedRows };
+    });
 
     if (claimedRows.length > 0) {
       this.broadcastMailboxUpdated(handle.accountId, handle.agentId);
@@ -1089,6 +1211,38 @@ export class StatelessAgentGateway {
           r.command_json === null ? null : (JSON.parse(String(r.command_json)) as MailboxCommand),
       })),
     };
+  }
+
+  /** 对账前延长租约。租约已被别的连接接管时抛出 `STALE_MAILBOX_CLAIM`。返回新的到期时间。 */
+  renewMailboxClaim(
+    handle: AgentConnectionHandle,
+    claim: MailboxClaim,
+    mailboxSeq: number,
+    leaseMs: number,
+  ): number {
+    const leaseExpiresAtMs = this.now() + leaseMs;
+    const { changes } = this.controlDb
+      .prepare(
+        `UPDATE mailbox_commands SET claim_expires_at_ms = ?
+         WHERE agent_id = ? AND mailbox_seq = ? AND status = 'claimed'
+           AND claim_id = ? AND claim_conn_gen = ? AND claim_authority_epoch = ?`,
+      )
+      .run(
+        leaseExpiresAtMs,
+        handle.agentId,
+        mailboxSeq,
+        claim.claimId,
+        claim.connectionGeneration,
+        claim.authorityEpoch,
+      );
+    if (Number(changes) !== 1) {
+      throw new ProtocolInvariantError(
+        "STALE_MAILBOX_CLAIM",
+        `Claim ${claim.claimId} no longer owns mailboxSeq=${mailboxSeq}`,
+        true,
+      );
+    }
+    return leaseExpiresAtMs;
   }
 
   /**

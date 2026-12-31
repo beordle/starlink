@@ -1,13 +1,15 @@
 /**
  * 信箱派发的唯一执行路径。
  *
- * 在线提交与离线排空只在“指令如何被认领”上不同；认领之后的派发、对账与结算都走 `deliver`。
+ * 在线提交与存量派发只在“指令如何被认领”上不同；认领之后的派发、对账与结算都走 `deliver`。
+ * 先后关系由账本在写事务内按会话判定，本模块不加锁：能认领到的指令彼此没有依赖，可以并发派发。
  * 账本（`StatelessAgentGateway`）决定状态能否转移，本模块决定何时与 Host 通信，
  * Host 通过 `HostCommandPort` 接入，因此本模块不知道连接是 WebSocket 还是测试替身。
  */
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import * as Semaphore from "effect/Semaphore";
+import * as FiberSet from "effect/FiberSet";
+import * as Scope from "effect/Scope";
 
 import {
   COMMAND_POLICIES,
@@ -85,6 +87,9 @@ type Delivery =
   | { readonly kind: "unconfirmed"; readonly error: ProtocolInvariantError }
   | { readonly kind: "refused"; readonly error: ProtocolInvariantError };
 
+/** 租约比等待 Host 的时限略长，保证超时后的结算仍在租约内，不会被另一次认领抢走。 */
+const LEASE_MARGIN_MS = 1_000;
+
 const LEASE_EXPIRED = "MAILBOX_CLAIM_LEASE_EXPIRED";
 const TRANSPORT_LOSS_CODES: ReadonlySet<string> = new Set([
   "AGENT_OFFLINE",
@@ -114,30 +119,26 @@ export interface MailboxDispatcher {
   readonly submit: (
     input: SubmitMailboxCommandInput,
   ) => Effect.Effect<CommandSubmitResult, ProtocolInvariantError>;
-  /** 认领并派发该 Agent 的存量指令；遇到结果未知的指令即停止，不越过它。 */
-  readonly drain: (agentId: string) => Effect.Effect<void, ProtocolInvariantError>;
+  /**
+   * 重新计算就绪指令并在后台派发。Agent 上线、或信箱因本模块以外的原因变化（如用户撤回）时调用；
+   * 指令结算与租约到期后会自动触发。
+   */
+  readonly dispatchReady: (agentId: string) => Effect.Effect<void>;
 }
 
-export function makeMailboxDispatcher(opts: {
+export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
   readonly ledger: StatelessAgentGateway;
   readonly hosts: HostCommandPort;
   readonly leaseMs: number;
   readonly now?: () => number;
-}): MailboxDispatcher {
+}): Effect.fn.Return<MailboxDispatcher, never, Scope.Scope> {
   const { ledger, hosts, leaseMs } = opts;
   const now = opts.now ?? Date.now;
   // 有调用方在等待时，对账必须很快给出结论，不能再等一个完整租约。
   const callerReconcileTimeoutMs = Math.max(500, Math.min(2_000, leaseMs * 4));
 
-  const locks = new Map<string, Semaphore.Semaphore>();
-  const withAgentLock = (agentId: string) => {
-    let lock = locks.get(agentId);
-    if (!lock) {
-      lock = Semaphore.makeUnsafe(1);
-      locks.set(agentId, lock);
-    }
-    return lock.withPermits(1);
-  };
+  // 后台派发由本模块持有，Scope 关闭时全部中断；未结算的行保留租约，由下一条连接接管。
+  const background = yield* FiberSet.make<void>();
 
   const withTimeout = <A>(
     effect: Effect.Effect<A, ProtocolInvariantError>,
@@ -163,6 +164,8 @@ export function makeMailboxDispatcher(opts: {
     entry: ClaimedMailboxEntry,
     /** 提交者是否仍在等待应答，即尚未向用户承诺“已受理”。 */
     callerWaiting: boolean,
+    /** 对账前延长租约时，通知持有者新的到期时间。 */
+    onLeaseRenewed: (expiresAtMs: number) => void,
   ): Effect.Effect<Delivery, ProtocolInvariantError> =>
     Effect.gen(function* () {
       const { offlineAllowed } = COMMAND_POLICIES[entry.commandKind];
@@ -197,6 +200,17 @@ export function makeMailboxDispatcher(opts: {
         cause: ProtocolInvariantError | null,
       ): Effect.Effect<Delivery, ProtocolInvariantError> =>
         Effect.gen(function* () {
+          const timeoutMs = callerWaiting ? callerReconcileTimeoutMs : leaseMs;
+          onLeaseRenewed(
+            yield* attempt(() =>
+              ledger.renewMailboxClaim(
+                connection,
+                claim,
+                entry.mailboxSeq,
+                timeoutMs + LEASE_MARGIN_MS,
+              ),
+            ),
+          );
           const exit = yield* Effect.exit(
             withTimeout(
               hosts.reconcile(connection, {
@@ -208,7 +222,7 @@ export function makeMailboxDispatcher(opts: {
                 payloadSha256: entry.payloadSha256,
                 nowMs: now(),
               }),
-              callerWaiting ? callerReconcileTimeoutMs : leaseMs,
+              timeoutMs,
             ),
           );
           if (exit._tag === "Failure") {
@@ -293,45 +307,68 @@ export function makeMailboxDispatcher(opts: {
       return yield* markUnconfirmed(error);
     });
 
-  const drain: MailboxDispatcher["drain"] = (agentId) =>
-    withAgentLock(agentId)(
-      Effect.gen(function* () {
-        const connection = hosts.activeConnection(agentId);
-        if (!connection || ledger.getPendingMailboxCount(agentId) === 0) return;
-        const { claim, entries } = yield* attempt(() =>
-          ledger.claimMailboxBatch(connection, leaseMs),
-        );
-        for (const entry of entries) {
-          const delivery = yield* deliver(connection, claim, entry, false);
-          if (delivery.kind === "unconfirmed") return;
-        }
-      }),
-    );
-
-  const submit: MailboxDispatcher["submit"] = (input) =>
-    Effect.gen(function* () {
-      if (hosts.activeConnection(input.agentId)) {
-        yield* drain(input.agentId);
-      }
-      return yield* withAgentLock(input.agentId)(
-        Effect.gen(function* () {
-          const connection = hosts.activeConnection(input.agentId);
-          if (!connection) {
-            return yield* attempt(() => ledger.enqueueMailboxCommand(input));
-          }
-          const registered = yield* attempt(() =>
-            ledger.claimNewMailboxCommand(connection, input, leaseMs),
-          );
-          if ("existing" in registered) return registered.existing;
-          return yield* toSubmitResult(
-            yield* deliver(connection, registered.claim, registered.entry, true),
+  /** 派发一条已认领的指令，并负责它结束之后的接续：结清则唤醒后序，未知则到租约期满再对账。 */
+  const run = (
+    connection: AgentConnectionHandle,
+    claim: MailboxClaim,
+    entry: ClaimedMailboxEntry,
+    callerWaiting: boolean,
+  ): Effect.Effect<Delivery, ProtocolInvariantError> =>
+    Effect.suspend(() => {
+      let leaseExpiresAtMs = claim.leaseExpiresAtMs;
+      return deliver(connection, claim, entry, callerWaiting, (expiresAtMs) => {
+        leaseExpiresAtMs = expiresAtMs;
+      }).pipe(
+        Effect.onExit((exit) => {
+          const settled = exit._tag === "Success" && exit.value.kind !== "unconfirmed";
+          const next = dispatchReady(connection.agentId);
+          return FiberSet.run(
+            background,
+            settled
+              ? next
+              : Effect.sleep(`${Math.max(0, leaseExpiresAtMs - now() + 1)} millis`).pipe(
+                  Effect.andThen(next),
+                ),
           );
         }),
       );
     });
 
-  return { submit, drain };
-}
+  /** 认领当前就绪的指令并各自并发派发；互不依赖的指令不互相等待。 */
+  const dispatchReady = (agentId: string): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const connection = hosts.activeConnection(agentId);
+      if (!connection || ledger.getPendingMailboxCount(agentId) === 0) return;
+      const { claim, entries } = yield* attempt(() =>
+        ledger.claimMailboxBatch(connection, leaseMs + LEASE_MARGIN_MS),
+      );
+      for (const entry of entries) {
+        yield* FiberSet.run(background, Effect.ignore(run(connection, claim, entry, false)));
+      }
+    }).pipe(
+      // 只有连接刚被取代时会失败；新连接上线时会重新触发。
+      Effect.ignore,
+    );
+
+  const submit: MailboxDispatcher["submit"] = (input) =>
+    Effect.gen(function* () {
+      const connection = hosts.activeConnection(input.agentId);
+      if (!connection) {
+        const accepted = yield* attempt(() => ledger.enqueueMailboxCommand(input));
+        yield* dispatchReady(input.agentId);
+        return accepted;
+      }
+      const registered = yield* attempt(() =>
+        ledger.registerOnlineCommand(connection, input, leaseMs + LEASE_MARGIN_MS),
+      );
+      if ("accepted" in registered) return registered.accepted;
+      return yield* toSubmitResult(
+        yield* run(connection, registered.claim, registered.entry, true),
+      );
+    });
+
+  return { submit, dispatchReady };
+});
 
 function toSubmitResult(
   delivery: Delivery,
