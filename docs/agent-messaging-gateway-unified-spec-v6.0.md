@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.3（在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
+- **文档版本**：v6.4（在 v6.3 之上增加**云端编排，即 vmia 的控制面**（§6.7），只有规范，代码尚未实现。v6.3 在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -24,7 +24,7 @@
 9. [`Starlink-Forward` 多集群反向隧道织网：`1+0` 按需建连、`N/R` 机群防雪崩、四级流控、Redis 回滚免疫、`105s` 优雅摘流与 BYOM 安全规范](#9-南向控制数据双通道反向连接与-agent-endpoint-安全规范)
 10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#35）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
 11. [基于 `Effect v4` 的传输无关 `Layer` 架构、JS 控制面/数据面性能纪律与五层全自动化测试基座](#11-基于-effect-ts-的可替换-layer-架构与五层全自动化测试基座学习-t3code-工程精髓)
-12. [全量协议一致性与故障注入验收矩阵（`T01–T175` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t175与收敛研发优先级)
+12. [全量协议一致性与故障注入验收矩阵（`T01–T186` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t186与收敛研发优先级)
 
 ---
 
@@ -202,6 +202,8 @@ flowchart LR
 | **某账号的信箱此刻由哪个 Cell 写入** | **控制面 SQL `mailbox_ownership(mailbox_epoch, owner_cell_id)`** | 信箱属于账号，不属于集群；Cell 只是持有当前写入权的执行者。切换必须先推进 `mailbox_epoch`，旧 Cell 随即失去写入与派发资格（§6.4） |
 | **账号鉴权、一次性 `wsTicket`、`connectionGeneration`、`AgentAuthorityLease`、`endpoint_allowlist`** | **Cloud Gateway `agent_registry`** | 连接切换不改会话身份；凭据吊销毫秒级下发 `FRM_FIN` 强断双通道连接；网关只管隧道路径白名单 `endpoint_allowlist_json`，与 Agent 本地引擎能力矩阵物理正交 |
 | **Agent 属于哪个账号、哪把密钥有效** | **控制面 `agent_registry(owner_account_id, active_credential_id)`** | 只能由登记流程写入，连接与指令提交不得顺带建行；私钥只在 Host 的 `HostKeyStore` 中，不进 SQLite（§6.6） |
+| **云端 Agent 此刻是否需要运行** | **网关按信箱、`wake_requested_until_ms`、`host_busy` 推导（§6.7）** | 编排方只据此启动或休眠，不另存“应当运行” |
+| **云端 Agent 的哪次启动在哪台机器上** | **编排方 `launches`（§6.7）** | 每台 Agent 至多一条未结束的启动；只有节点确认进程全部退出才算已停止 |
 | **本机已注册引擎实例的驱动类型与能力声明** | **`provider_instances(provider_instance_id, provider_kind, capabilities_json)`** | 按实例归一化存储，避免同一实例下数千条会话冗余拷贝且不一致的 `capabilities_json` |
 | **会话“下一轮新执行”默认发往哪个引擎与会话** | **`conversations(default_provider_instance_id, default_native_thread_ref)`** | 可在跨引擎接力或对话回滚重开 session 时原子换绑，**绝不用于反查历史执行的归属** |
 | **会话后续排队是否因异常事故暂停（`queueHeld`）** | **纯因果推导 `isConversationQueueHeld(convId)`** | **`conversations` 表无 `queue_held` 列**！`isConversationQueueHeld` 与 `resumeConversationQueue` 共用**同一条阻塞事故 SQL 谓词**（`incident_resolved_at_ms IS NULL AND (status IN ('unknown','needs_user_confirmation') OR (status='failed' AND (failure_reason='CRASH_LOOP_ABORTED' OR side_effect_may_have_started=1)))`）；无活跃事故时调用恢复为严格空操作，绝不提前豁免未来崩溃（`T48`） |
@@ -224,6 +226,9 @@ packages/
 └── gateway-testkit/          # 全系统确定性测试基座: TestClock Story DSL / Deferred Calls & Quiescence / Sql & Wire Tracer / oxlint 规则
 
 apps/
+├── agent-orchestrator/       # 云端编排（§6.7，未实现）: 决定哪台 Agent 在哪台机器上运行
+├── agent-node/               # 每台机器一个（§6.7，未实现）: 唯一调用 vmia 的一方
+├── cloudfs-metadata/         # vmia cloudfs 的元数据服务（§6.7，未实现）
 └── agent-gateway/            # 无聊天库轻网关 (Effect Layer 装配): WsTicketAuth / RegistryLease / Mailbox / NorthEdge / SouthEdge / Endpoint / Push
 ```
 
@@ -1384,7 +1389,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 | 哪把密钥有效 | `agent_registry.active_credential_id` | 单一指针天然保证至多一把；`agent_credentials` 只追加历史与失效原因，不另存“是否有效” |
 | 私钥 | Host 的 `HostKeyStore` | **绝不写入 Host SQLite**，否则会随备份、Litestream 与磁盘快照扩散 |
 | 本机是哪台 Agent（`agentId`） | Host SQLite | 由网关生成（128 位随机数），登记成功后写入。身份跟随数据，Host 启动参数不再接受 `agentId` 与 `accountId` |
-| 哪个云端实例应当运行某台 Agent | 云端编排方 | 网关只执行编排方的决定，不自行推断 |
+| 哪个云端实例应当运行某台 Agent | 云端编排方（§6.7） | 网关只执行编排方的决定，不自行推断 |
 
 `credentialId` 取公钥的 JWK 指纹（RFC 7638，SHA-256）。签名算法接受 `EdDSA`（Ed25519，默认）与 `ES256`（便于使用硬件密钥）。
 
@@ -1494,6 +1499,114 @@ Control 与 Data 两条连接使用同一套握手，**取代 v6.0 的 HMAC 拨�
 - 编排方被攻破即等于全部云端 Agent 被攻破，但不影响本机托管的 Agent。
 
 **未采用的方案**：① 继续使用 HMAC 拨号票据：仍需另一种凭证去领票，还要在 Pod 间共享密钥与防重放集合，首次连接还多一次往返；② 长期 Bearer 令牌：网关侧存有可冒用的秘密，且会随日志与备份泄露；③ mTLS：TLS 在边缘终结，证书身份须由边缘转述给网关，信任面更大，还要运营一套 CA；④ 在 App 生成长配对码再粘贴到电脑：手机上看到的码难以输入电脑，且无法核对机器身份；⑤ 云端实例跨启动保留同一密钥：密钥会进入快照，无法区分克隆。
+
+### 6.7 云端编排：vmia 的控制面（v6.4，`T176–T186`）
+**要解决的问题**：§6.6 规定了云端实例怎样取得身份，但没有说谁来创建、休眠、唤醒和销毁实例。实例运行在 vmia 里；vmia 只在一台机器上启动和停止进程，不知道账号、信箱和其他机器。本节定义它上面的控制面。
+
+**原则**：
+- **vmia 保持通用，不认识 starlink**；只有机器上的节点守护进程调用它；
+- **休眠就是停机**：排空后结束进程，状态留在 cloudfs；唤醒就是在任意一台机器上重新启动。不用内存快照；
+- **传状态，不传事件**：各方只交换“现在是什么样、应当是什么样”，丢失、重复或重启之后重新对齐即可，不需要补发；
+- **只有亲眼看到进程全部退出，才能说实例已停止**。
+
+#### 1. 组成与归属
+```text
+App ──▶ 网关 ◀──长轮询── agent-orchestrator ◀──长轮询── agent-node（每台机器一个）──▶ vmia ──▶ 宿主机
+                                                                                    │ cloudfs
+                                                            cloudfs-metadata ◀──────┴──────▶ 对象存储
+```
+
+| 组件 | 位置 | 职责 |
+| --- | --- | --- |
+| `apps/agent-orchestrator` | 本仓库，新增 | 决定哪台 Agent 应当运行、在哪台机器上运行；是网关启动接口（§6.6 第 4 点）的唯一调用方 |
+| `apps/agent-node` | 本仓库，新增 | 每台机器一个。让本机的 vmia 实例与分配结果一致，并报告实际状态。只主动向外连接，不监听端口 |
+| `apps/cloudfs-metadata` | 本仓库，新增 | 实现 vmia 定义的 cloudfs 元数据协议（`63-cloudfs.md` 第 8 节）。每次 `fsync` 都经过它，因此独立部署：编排方停机时，运行中的实例不受影响 |
+| vmia | vmia 仓库 | 运行进程、挂载 cloudfs。不增加与 starlink 有关的概念 |
+
+| 事实 | 唯一所有者 | 说明 |
+| --- | --- | --- |
+| Agent 是否存在、属于谁、是否已解绑 | 网关 `agent_registry` | 编排方不另存一份。用户删除云端 Agent 仍走既有的解绑接口，编排方看到 `revoked` 后清理 |
+| 现在是否需要这台 Agent 运行 | 网关，由下文第 2 点推导 | 编排方不自行判断业务状态 |
+| 是否空闲 | 宿主机 | 只有它知道排队、执行和等待审批的情况 |
+| 哪台机器运行哪次启动 | 编排方 `launches` | 部分唯一索引保证每台 Agent 至多一条未结束的启动 |
+| 实例进程是否还在 | 机器的内核（cgroup） | 节点守护进程只转述，不凭命令的返回值推断 |
+| 会话数据的当前版本、谁能写 | `cloudfs-metadata`（任期与版本） | 旧实例在下一次提交时被拒绝并结束 |
+
+#### 2. 何时唤醒、何时休眠
+网关为编排方提供 `GET /v1/cloud-agents/state`（长轮询，编排方身份，只含它创建的 Agent）。首次返回全量，之后返回有变化的行；游标失效时重新取全量。每行是 `agentId`、`revoked`、`needed`、`idleSinceMs`。
+
+`needed` 为真的条件是以下任意一条：
+1. 信箱中有该 Agent 的未终态指令；
+2. 客户端正在等它，例如打开了本地没有缓存的旧会话。网关把截止时间记入 `wake_requested_until_ms`，默认 `60s`，每 `30s` 至多写一次；
+3. `host_busy = 1`。
+
+**`host_busy` 的写入规则**：指令结算为 `committed` 时，网关在**同一事务**中置 1；宿主机报告空闲时置 0。空闲是指没有执行中、排队中、等待审批的任务，也没有进行中的 Endpoint 流。两种消息走同一条 Control 连接，按发送顺序处理，因此较早的“空闲”不会覆盖较晚的指令；宿主机每次答复指令或重新连上之后，若仍空闲须再报告一次。连接断开时**保留原值**，由此直接得到两个结果：
+- 机器在任务执行中宕机，`needed` 仍为真，编排方自动在别处启动，再按 §5.3 对账；
+- 休眠过程中到达的指令，不论还在信箱里还是已进入本地队列，都会再次触发唤醒。
+
+**休眠**：`needed` 为假且空闲满 `10 分钟`（可配置）后，编排方结束该次启动。节点先请宿主机排空（§5.5），再发 `SIGTERM`，最后等待 cloudfs 提交完成、进程退出。
+
+**接受的代价**：
+- 等待审批的 Agent 不休眠。要让它休眠，须连同引擎子进程一起保存和恢复，而目前的挂起准备（§6.6）会重建守护进程；
+- Agent 自己启动的后台进程（如开发服务器）随休眠结束，唤醒后不会自动恢复。
+
+#### 3. 一次启动
+`launches.state` 只能沿 `assigned → running → stopping → ended` 前进，可以跳过中间状态。`ended` 必须注明 `end_proof`：`exited`（节点确认 cgroup 已空）或 `machine_lost`（联系不上机器）。
+
+1. 编排方选定机器，插入一条 `assigned`；`launchId` 同时用作网关的 `launchId`；
+2. 节点以长轮询 `POST /v1/machines/{machineId}/sync` 上报实际运行的启动，取得**完整的**应有列表。应有而没有的启动，不应有而还在的停掉。节点重启后只凭 cgroup 与应有列表就能接管原来的实例；
+3. 节点准备好镜像与目录后才索取授权。编排方此时调用网关的 `launches`：上一次启动以 `exited` 结束时声明 `terminated`，否则声明 `unknown`（新实例多等 `90s`）。授权只经过编排方，不落库；丢失时以同一 `launchId` 换发；
+4. 节点在独立的 cgroup 中运行 `vmia run`：根文件系统是按摘要固定的只读镜像；`/data` 是 cloudfs，存放宿主机数据库、工作区与 `HOME`；`/run/starlink` 是本次启动专用的 tmpfs，存放授权、宿主机密钥与模型凭据，停止后删除。系统目录的改动不保留，需要的软件应进镜像。
+
+`dataOrigin` 正常情况下一律为 `same_volume`。宿主机数据库使用 `synchronous = FULL`，cloudfs 的 `fsync` 在对象与元数据都提交后才返回，所以宿主机告诉外界的事都已在云端，换机不会倒退。只有人工恢复到旧版本时才写 `restored_backup`。**因此云端宿主机不得降低数据库的同步级别**；工作区里没有 `fsync` 的文件，在机器丢失时可能少最近 `30s` 的改动。
+
+**机器失联**：节点 `60s` 没有同步，编排方把它的启动记为 `machine_lost`，在别处重新启动。旧实例即使仍在运行，也有三道限制：网关拒绝它的旧密钥；租约到期后它不再认领新任务；它的下一次 cloudfs 提交被拒绝。机器恢复后，节点从应有列表得知这些启动已不属于自己，随即停掉。
+
+**停不下来的实例**：不能把 `vmia stop` 的返回值当作已停止。节点先等 `60s`，再以 `cgroup.kill` 强制结束，确认 cgroup 为空后才上报 `exited`。
+
+#### 4. 隔离
+vmia 明确不是安全沙箱，而 Agent 会执行模型生成的代码。因此：
+- **一台机器同一时间只属于一个账号**，由 `machines.account_id` 约束。改给别的账号之前必须重装，不能只是停掉实例；
+- vmia 里的程序能以 `10.0.2.2` 访问机器自己的回环地址，所以机器上不得有依赖“只监听本机”来保护的服务；节点按 cgroup 用防火墙禁止实例访问机器回环、内网与云厂商元数据地址；
+- 对象存储与元数据凭据只由 vmia 在客体之外读取，按会话收窄权限。
+
+不同账号混放须先在 vmia 外面加一层虚拟机隔离，届时放宽的只是这一条约束，其余不变。
+
+#### 5. 创建与删除
+- **创建**：App 以用户令牌（`agent.manage`）调用编排方 `POST /v1/cloud-agents`。编排方先落库，再以该行的编号为 `requestId` 调用网关 `POST /v1/agents`，重试得到同一台。创建后不立即启动，等到有需要时才启动；
+- **删除**：解绑后，编排方结束实例，数据保留 `7 天` 再删除。不提供恢复入口，保留期只供人工挽回误删。
+
+#### 6. 实测依据（2026-12-31）
+单台 4 核 Linux x86-64，vmia `52eae85`，元数据与对象存储用 vmia 测试自带的模拟服务，都在本机，每种只测一次。只用于判断方案是否可行，不是性能承诺。
+
+| 项目 | 结果 |
+| --- | --- |
+| 首次启动到 `HOST_READY` | `6.9s`，期间 cloudfs 提交约 60 次，每次约 `0.1s`，多数来自逐条建表 |
+| 休眠（排空到进程退出） | `0.3s` |
+| 换一台“机器”唤醒（另一个空的本地目录） | `2.0s`，`agentId` 与 `eventLogId` 不变 |
+| 用内存快照唤醒 | `1.0s`，另需 `1.1s` 拍摄与 `100MB` 存储 |
+| 空闲宿主机占用内存 | 约 `380MB`（PSS，不含引擎） |
+| 在 cloudfs 上克隆仓库、提交、复制 `typescript` 包 | 与本地目录接近（如克隆 `457ms` 对 `412ms`） |
+
+内存快照只快约 `1s`，却要多存内存、处理其中的凭据，所以首版不用。
+
+实测还发现要先处理的问题：
+- 宿主机建表应合并为一个事务，以缩短首次启动；
+- vmia：标准输出是 Unix socket 时（Node.js `child_process` 的默认方式），客体里的 Node.js 输出会丢失。节点改用文件接收，不受影响；
+- vmia：存储连不上时，`vmia stop` 返回成功、`vmia ps` 也不再列出，但进程仍在。上文“停不下来的实例”即针对此；
+- 每次数据库提交都要往返一次云端，并阻塞宿主机的事件循环。上线前须在真实对象存储上测出延迟。
+
+#### 7. 落地顺序
+每步先改模型，再改代码；新增 `specs/orchestrator.qnt`，核对“同一 Agent 至多一个实例能执行任务”和“有需要的 Agent 最终会运行”。
+1. **网关与宿主机**：`host_busy`、`wake_requested_until_ms`、`GET /v1/cloud-agents/state`、空闲报告、合并建表；
+2. **`cloudfs-metadata`**：以 vmia 的 cloudfs 测试验收；
+3. **`agent-node`**：在一台机器上启动、停止、接管真实的 vmia 实例；
+4. **`agent-orchestrator`**：打通“向休眠的 Agent 发消息 → 唤醒 → 执行 → 再休眠”；
+5. **上线准备**：创建接口、模型凭据、防火墙、真实对象存储上的延迟测试。
+
+首版机器由人工登记，不自动增减；编排方单副本运行，它停机只影响启动与休眠，不影响已在运行的 Agent。
+
+**未采用的方案**：① 网关直接调用 vmia：网关会因此持有机器凭据，并与运行方式绑定；② 把控制面放进 vmia：vmia 须认识账号、信箱与网关，失去通用性；③ Kubernetes：节点仍须另写 vmia 与 cloudfs 的生命周期，而按需唤醒和“确知已停止”都得在它之外实现；④ 网关推送唤醒事件：丢一次就可能永远不唤醒，仍须补一套对账；⑤ 编排方自行保存“应当运行”：与信箱、宿主机状态形成两份真相。
 
 ---
 
@@ -1918,11 +2031,11 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ---
 
-## 12. 协议一致性验收矩阵（T01–T175）与收敛研发优先级
+## 12. 协议一致性验收矩阵（T01–T186）与收敛研发优先级
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T139–T143`（§6.4）**尚未实现**。
+> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T139–T143`（§6.4）与 `T176–T186`（§6.7）**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |
@@ -2101,6 +2214,17 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T173** | **宿主机或客户端的协议版本低于上一版本，或高于网关** | 分别为不可重试的 `PROTOCOL_VERSION_TOO_OLD` 与可重试的 `PROTOCOL_VERSION_TOO_NEW` |
 | **T174** | **客户端因未知关键事件锁定后，升级到认识该事件的版本** | 重新打开即解锁并从原游标续读；仍不认识则保持锁定 |
 | **T175** | **接力预约满 30 分钟无人处理，宿主机一直在线** | 自动放弃预约，后面排队的任务随即启动 |
+| **T176** | **Agent 休眠时收到指令** | `needed` 变真，编排方启动实例，指令执行一次；期间编排方重启也不漏 |
+| **T177** | **休眠过程中到达新指令（仍在信箱，或已进本地队列）** | 实例停止后立即再次启动，指令不滞留、不重复 |
+| **T178** | **宿主机先报告空闲，随后收下新指令** | `host_busy` 最终为 1，不会被较早的空闲报告覆盖 |
+| **T179** | **任务执行中机器断电** | 在别处以 `unknown` 启动，`90s` 后接入；在途任务按 §5.3 对账，已告知外界的状态不倒退 |
+| **T180** | **机器失联后又恢复，旧实例仍在运行** | 旧实例不能认领新任务，cloudfs 提交被拒绝；节点同步后将其停掉 |
+| **T181** | **停止时对象存储不可用** | 进程退出前不上报 `exited`；超时强制结束后再上报 |
+| **T182** | **节点守护进程或编排方在启动各步骤之间重启** | 接管原有实例，不出现第二个；授权丢失时以同一 `launchId` 换发 |
+| **T183** | **两个编排决定同时为同一 Agent 建立启动** | 唯一索引只允许一条成功 |
+| **T184** | **把一个账号的实例分配到属于另一账号的机器** | 拒绝，直到机器重装并重新登记 |
+| **T185** | **实例访问机器回环、内网或云厂商元数据地址** | 全部被拒绝 |
+| **T186** | **云端 Agent 被解绑** | 实例停止且不再启动，数据保留 7 天后删除 |
 
 ### 12.2 `Effect v4` 真多进程 + `Starlink-Forward` 故障注入与异步对抗实测矩阵（`@starlink/workspace` 实测全绿）
 
@@ -2139,6 +2263,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
   - **P0（已具备完整可执行参考实现，直接迁入正式包接 MySQL/PG + Redis + `uWebSockets.js`）**：`gateway-contracts` + `tunnel-forward`（`1+0` 按需单飞、`N/R` 退避、四级流控、四元组目录、`SOUTH_PUB_ACK`、`105s` 摘流、`ByomSecurityGate`）+ `agent-host-runtime`（14 表 SQLite WAL `EventSink` + `T3EffectAcpProvider` 通用标准 ACP v1/v2 引擎适配）+ `gateway-client-runtime`（Schema `410` `RowStore` + `150ms` 竞速重连）+ `gateway-testkit`（`S0-1..S0-4` + `VF1–VF10` + `B1–B32`）；
     - **P0 增补（v6.1）**：先落地 §6.2 的会话定序与停止/审批快车道（`T134–T138`、`T144`），并让客户端、网关共用同一个 `mailboxPredecessors`；信箱正文静态加密与解密权限收敛（§6.5）；
     - **P0 增补（v6.2）**：落地 §6.6。先做密钥握手与本机配对（`T145–T151`、`T155–T158`），再做云端启动授权（`T152–T154`）。在此之前，网关的南向端口不得暴露到公网；
+    - **P0 增补（v6.4）**：按 §6.7 第 7 点的顺序落地云端编排（`T176–T186`）；
   - **P1（多集群 K8s 与真机弱网验收）**：先落地 §6.4 的信箱归属与切换（`T139–T143`），再开放多集群部署；国内/国际 K8s `Home Cell + Edge` 部署、`tc/netem` 真实丢包限速压测、APNs/FCM 真机锁屏审批推送闭环；
   - **P2（带宽与体验进阶）**：Wire `IdTable` 压缩开启、iOS `ActivityKit` 灵动岛聚合、`Stable Launcher` 自升级独立守护；
   - **P3（远期商业化扩展）**：跨实例共享块存储条件写自动迁移、`Cloud Read-Only Replica` 只读历史漫游副本。
