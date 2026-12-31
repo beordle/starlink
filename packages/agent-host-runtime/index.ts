@@ -834,6 +834,7 @@ export async function startAgentHostDaemon(opts: {
               submittedEventLogId: (p.submittedEventLogId as string | null) ?? null,
               dispatchedEventLogId: (p.dispatchedEventLogId as string | null) ?? undefined,
               expectedHostEventLogId: (p.expectedHostEventLogId as string | null) ?? undefined,
+              targetEventLogId: (p.targetEventLogId as string | null) ?? null,
               commandCreatedAtMs: p.commandCreatedAtMs as number | undefined,
               ttlExpiredAtGateway: Boolean(p.ttlExpiredAtGateway),
               claimNowMs: Number(p.claimNowMs ?? Date.now()),

@@ -2658,6 +2658,8 @@ export class AgentHostRuntime {
     submittedEventLogId: string | null;
     dispatchedEventLogId?: string | null;
     expectedHostEventLogId?: string | null;
+    /** 停止所针对的时间线，由网关按信箱里的提交确定；缺省时以用户的视图为准。 */
+    targetEventLogId?: string | null;
     commandCreatedAtMs?: number;
     ttlExpiredAtGateway?: boolean;
     claimNowMs?: number;
@@ -2868,7 +2870,7 @@ export class AgentHostRuntime {
           conversationId: cmd.conversationId,
           runId: cmd.runId,
           expectedRunAttemptId: cmd.expectedRunAttemptId,
-          expectedEventLogId: input.submittedEventLogId,
+          expectedEventLogId: input.targetEventLogId ?? input.submittedEventLogId,
           requireExplicitEventLogIdIfRotated: true,
           payloadSha256: payloadSha,
           nowMs: effectiveNowMs,

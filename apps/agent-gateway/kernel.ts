@@ -1173,7 +1173,12 @@ export class StatelessAgentGateway {
       authorityEpoch: number;
       mailboxSeq: number;
     },
-  ): { dispatchedEventLogId: string; liveHostEventLogId: string } {
+  ): {
+    dispatchedEventLogId: string;
+    liveHostEventLogId: string;
+    /** 停止所针对的时间线；其他指令为 null。 */
+    targetEventLogId: string | null;
+  } {
     const liveHostEventLogId = handle.eventLogId;
     this.controlDb.exec("BEGIN IMMEDIATE");
     try {
@@ -1206,18 +1211,55 @@ export class StatelessAgentGateway {
       }
       const row = this.controlDb
         .prepare(
-          "SELECT dispatched_event_log_id FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?",
+          `SELECT dispatched_event_log_id, submitted_event_log_id, command_kind
+           FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?`,
         )
-        .get(handle.agentId, input.mailboxSeq) as { dispatched_event_log_id: string };
+        .get(handle.agentId, input.mailboxSeq) as {
+        dispatched_event_log_id: string;
+        submitted_event_log_id: string | null;
+        command_kind: CommandKind;
+      };
+      const targetEventLogId =
+        row.command_kind !== "turn.interrupt"
+          ? null
+          : this.wasTargetSubmittedOn(handle, input.mailboxSeq, liveHostEventLogId)
+            ? liveHostEventLogId
+            : row.submitted_event_log_id;
       this.controlDb.exec("COMMIT");
       return {
         dispatchedEventLogId: row.dispatched_event_log_id,
         liveHostEventLogId,
+        targetEventLogId,
       };
     } catch (err) {
       this.controlDb.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  /**
+   * 停止要停的任务，是否由信箱里排在它之前的提交首次送到这条时间线上。若是，要停的就是当前这个任务，
+   * 不必依赖用户的视图：客户端可能从未同步过，提交也可能在灾备恢复之后才送达（`specs/recovery.qnt`）。
+   */
+  private wasTargetSubmittedOn(
+    handle: AgentConnectionHandle,
+    stopSeq: number,
+    eventLogId: string,
+  ): boolean {
+    return (
+      this.controlDb
+        .prepare(
+          `SELECT 1 FROM mailbox_commands stop
+           JOIN mailbox_commands submit
+             ON submit.agent_id = stop.agent_id
+            AND submit.conversation_id = stop.conversation_id
+            AND submit.target_run_id = stop.target_run_id
+            AND submit.command_kind = 'turn.submit'
+            AND submit.mailbox_seq < stop.mailbox_seq
+           WHERE stop.agent_id = ? AND stop.mailbox_seq = ? AND submit.dispatched_event_log_id = ?`,
+        )
+        .get(handle.agentId, stopSeq, eventLogId) !== undefined
+    );
   }
 
   broadcastMailboxUpdated(accountId: string, agentId: string): void {

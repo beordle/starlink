@@ -34,6 +34,8 @@ export interface ConsumeCommandRequest {
   readonly submittedEventLogId: string | null;
   readonly dispatchedEventLogId: string;
   readonly expectedHostEventLogId: string;
+  /** 停止所针对的时间线；其他指令为 null。 */
+  readonly targetEventLogId: string | null;
   readonly commandCreatedAtMs: number;
   readonly ttlExpiredAtGateway: boolean;
   readonly claimNowMs: number;
@@ -265,6 +267,7 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
             submittedEventLogId: entry.submittedEventLogId,
             dispatchedEventLogId: stamped.dispatchedEventLogId,
             expectedHostEventLogId: stamped.liveHostEventLogId,
+            targetEventLogId: stamped.targetEventLogId,
             commandCreatedAtMs: entry.createdAtMs,
             ttlExpiredAtGateway: offlineAllowed && entry.commandExpiresAtMs < dispatchNowMs,
             claimNowMs: dispatchNowMs,
