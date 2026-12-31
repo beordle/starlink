@@ -4,6 +4,8 @@
  * Usage:
  *   node apps/agent-gateway/bin.ts --db /path/to/gateway.sqlite --port 0 \
  *     --auth-jwks <file | https URL> --auth-issuer <iss> --auth-audience <aud>
+ *     --public-url https://gateway.example [--trust-forwarded-for]
+ * `--public-url` 是宿主机与客户端使用的地址，宿主机的签名以它为受众；缺省只适合本机调试。
  * 三个 `--auth-*` 参数描述签发访问令牌的账号系统，缺一不可：没有它们网关不会启动。
  * Prints `GATEWAY_READY {"port":...,"httpBaseUrl":...,"wsBaseUrl":...}` on stdout when listening.
  */
@@ -29,6 +31,8 @@ const port = Number(getArg("--port", "0"));
 const server = await startLiveGatewayServer({
   dbPath,
   port,
+  publicUrl: getArg("--public-url", "") || undefined,
+  trustForwardedFor: process.argv.includes("--trust-forwarded-for"),
   clientAuthenticator: makeJwtClientAuthenticator({
     jwks: loadJwks(requireArg("--auth-jwks")),
     issuer: requireArg("--auth-issuer"),

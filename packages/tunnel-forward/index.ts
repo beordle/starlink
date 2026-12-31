@@ -2,7 +2,7 @@
  * `@starlink/tunnel-forward` — Multi-Cluster Reverse Tunnel, On-Demand Forward Coalescer,
  * Fleet-Scale Backoff/Admission, Zero-Fiber-Allocation 4-Tier Stream Flow Controller,
  * Redis-Rollback-Immune 4-Tuple Directory, Bidirectional Heartbeat, 105s Pod Drain State Machine,
- * and BYOM Cryptographic Dial-Ticket Gate (`Starlink-Forward` multi-cluster reverse tunnel specification).
+ * and Agent Endpoint Stream Gate (`Starlink-Forward` multi-cluster reverse tunnel specification).
  *
  * ARCHITECTURE RULE:
  * - Control plane (`OnDemandForwardPool`, `TunnelBackoffController`, `BidirectionalHeartbeat`,
@@ -11,7 +11,7 @@
  * - Byte-stream data plane (`FourTierStreamMux.pushChunkSync` & `drainFramesSync`) runs on a
  *   100% synchronous zero-Fiber-allocation `Uint8Array` fast path to eliminate V8/JSC GC jitter!
  */
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -26,7 +26,6 @@ import {
   type ForwardStreamMode,
   type ForwardStreamResetCode,
   type GatewayProcessLease,
-  type SouthboundDialTicketClaims,
   type SouthboundPoolKind,
   type WorkerFourTupleRoute,
 } from "@starlink/gateway-contracts";
@@ -1314,7 +1313,7 @@ export class WorkerActiveConnectionFence {
     readonly initialAuthorityEpoch?: number;
     readonly onRepairActiveRoute?: (activeConnId: string, activeConnSeq: number) => void;
   }) {
-    this.workerBootId = opts.workerBootId ?? `wboot_${randomBytes(6).toString("hex")}`;
+    this.workerBootId = opts.workerBootId ?? `wboot_${randomBytes(16).toString("hex")}`;
     this.currentAuthorityEpoch = opts.initialAuthorityEpoch ?? 1;
     this.onRepairActiveRoute = opts.onRepairActiveRoute;
   }
@@ -1656,115 +1655,11 @@ export class PodDrainStateMachine {
 }
 
 /**
- * BYOM Cryptographic Challenge-Bound Dial Ticket & Sanitized Audit Gate (`Starlink-Forward` §1 & §7 / `VF9`):
- * - Server derives `(accountId, agentId, targetClusterId, pool)` from authenticated credentials.
- * - Single-use `challengeNonce` replay set is independent of rollback-prone route directories.
- * - Blocks cross-tenant `OPEN` and client-supplied internal Pod IPs / arbitrary dial targets BEFORE connecting.
- * - Redacts all tickets, secrets, commands, terminal payloads, and file data from audit logs!
+ * `Agent Endpoint` 开流门禁：禁止跨租户开流、禁止调用方指定内网拨号目标；审计只记元数据，不含密钥与正文。
+ * 南向连接本身的身份由签名握手保证（规范 §6.6），不在这里处理。
  */
 export class ByomSecurityGate {
-  private readonly hmacSecret: Buffer;
-  private readonly consumedChallenges = new Map<string, number>();
   public readonly sanitizedAuditLogs: string[] = [];
-
-  constructor(secretKey: string) {
-    this.hmacSecret = Buffer.from(secretKey, "utf8");
-  }
-
-  issueDialTicket(input: {
-    readonly accountId: string;
-    readonly agentId: string;
-    readonly targetClusterId: string;
-    readonly pool: SouthboundPoolKind;
-    readonly nowMs: number;
-    readonly ttlMs?: number;
-  }): string {
-    const claims: SouthboundDialTicketClaims = {
-      accountId: input.accountId,
-      agentId: input.agentId,
-      targetClusterId: input.targetClusterId,
-      pool: input.pool,
-      challengeNonce: randomBytes(16).toString("hex"),
-      issuedAtMs: input.nowMs,
-      expiresAtMs: input.nowMs + (input.ttlMs ?? 15_000),
-    };
-    const encodedClaims = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
-    const sig = createHmac("sha256", this.hmacSecret).update(encodedClaims, "utf8").digest("base64url");
-    return `vdt_${encodedClaims}.${sig}`;
-  }
-
-  verifyAndConsumeDialTicket(input: {
-    readonly ticket: string;
-    readonly expectedClusterId: string;
-    readonly expectedPool: SouthboundPoolKind;
-    readonly claimedAccountId: string;
-    readonly claimedAgentId: string;
-    readonly nowMs: number;
-  }): SouthboundDialTicketClaims {
-    // Sweep expired challenge nonces:
-    for (const [nonce, exp] of this.consumedChallenges.entries()) {
-      if (input.nowMs > exp) {
-        this.consumedChallenges.delete(nonce);
-      }
-    }
-
-    if (!input.ticket.startsWith("vdt_") || !input.ticket.includes(".")) {
-      this.recordAudit(`REJECT dial_ticket reason=MALFORMED_TICKET agent=${input.claimedAgentId}`);
-      throw new ProtocolInvariantError("DIAL_TICKET_INVALID", "Malformed dial ticket", false);
-    }
-    const [encodedClaims, providedSig] = input.ticket.slice(4).split(".", 2);
-    if (!encodedClaims || !providedSig) {
-      this.recordAudit(`REJECT dial_ticket reason=MALFORMED_PARTS agent=${input.claimedAgentId}`);
-      throw new ProtocolInvariantError("DIAL_TICKET_INVALID", "Malformed dial ticket parts", false);
-    }
-    const expectedSig = createHmac("sha256", this.hmacSecret)
-      .update(encodedClaims, "utf8")
-      .digest("base64url");
-    const a = Buffer.from(providedSig, "utf8");
-    const b = Buffer.from(expectedSig, "utf8");
-    if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) {
-      this.recordAudit(`REJECT dial_ticket reason=BAD_SIGNATURE agent=${input.claimedAgentId}`);
-      throw new ProtocolInvariantError("DIAL_TICKET_BAD_SIGNATURE", "Invalid ticket signature", false);
-    }
-
-    const claims = JSON.parse(
-      Buffer.from(encodedClaims, "base64url").toString("utf8"),
-    ) as SouthboundDialTicketClaims;
-
-    if (input.nowMs > claims.expiresAtMs) {
-      this.recordAudit(`REJECT dial_ticket reason=EXPIRED agent=${claims.agentId}`);
-      throw new ProtocolInvariantError("DIAL_TICKET_EXPIRED", "Dial ticket expired", false);
-    }
-    if (this.consumedChallenges.has(claims.challengeNonce)) {
-      this.recordAudit(`REJECT dial_ticket reason=REPLAYED_CHALLENGE agent=${claims.agentId}`);
-      throw new ProtocolInvariantError(
-        "DIAL_TICKET_REPLAYED",
-        "Dial ticket challenge already consumed",
-        false,
-      );
-    }
-    if (
-      claims.accountId !== input.claimedAccountId ||
-      claims.agentId !== input.claimedAgentId ||
-      claims.targetClusterId !== input.expectedClusterId ||
-      claims.pool !== input.expectedPool
-    ) {
-      this.recordAudit(
-        `REJECT dial_ticket reason=CLAIM_MISMATCH claimedAccount=${input.claimedAccountId} agent=${input.claimedAgentId}`,
-      );
-      throw new ProtocolInvariantError(
-        "DIAL_TICKET_SCOPE_MISMATCH",
-        "Ticket identity/cluster/pool mismatch",
-        false,
-      );
-    }
-
-    this.consumedChallenges.set(claims.challengeNonce, claims.expiresAtMs + 60_000);
-    this.recordAudit(
-      `ACCEPT dial_ticket cluster=${claims.targetClusterId} pool=${claims.pool} account=${claims.accountId} agent=${claims.agentId}`,
-    );
-    return claims;
-  }
 
   authorizeStreamOpen(input: {
     readonly callerAccountId: string;
@@ -1812,7 +1707,9 @@ export class ByomSecurityGate {
     );
   }
 
-  private recordAudit(safeLine: string): void {
+  /** 只接受不含密钥、票据与正文的元数据；仅保留最近若干条，未鉴权的请求不能撑大内存。 */
+  recordAudit(safeLine: string): void {
     this.sanitizedAuditLogs.push(safeLine);
+    if (this.sanitizedAuditLogs.length > 10_000) this.sanitizedAuditLogs.shift();
   }
 }

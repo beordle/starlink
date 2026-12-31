@@ -20,6 +20,7 @@ import {
 } from "@starlink/gateway-contracts";
 import {
   createTestIdentityProvider,
+  registerTestAgent,
   waitForCondition,
   type TestIdentityProvider,
 } from "@starlink/gateway-testkit";
@@ -30,12 +31,8 @@ let gw: LiveGatewayServerHandle;
 before(async () => {
   identity = await createTestIdentityProvider();
   gw = await startLiveGatewayServer({ clientAuthenticator: makeJwtClientAuthenticator(identity) });
-  gw.kernel.configureAgentRegistration({
-    agentId: "ag-1",
-    accountId: "acc-1",
-    hostMode: "local_hosted",
-    capabilities: ["endpoint:/api/"],
-  });
+  registerTestAgent(gw.kernel, { agentId: "ag-1", accountId: "acc-1" });
+  gw.kernel.registry.setEndpointAllowlist("acc-1", "ag-1", ["endpoint:/api/"]);
 });
 after(() => gw.close());
 

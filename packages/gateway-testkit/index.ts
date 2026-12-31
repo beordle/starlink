@@ -15,10 +15,18 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 
 import type { TestIdentityProvider } from "./identity.ts";
 
 export { createTestIdentityProvider, type TestIdentityProvider } from "./identity.ts";
+export {
+  makeMemoryHostKeyStore,
+  openSouthConnection,
+  registerTestAgent,
+  startEnrolledHost,
+  type SouthConnection,
+} from "./enrolledHost.ts";
 
 export function isPidAlive(pid: number): boolean {
   try {
@@ -161,12 +169,57 @@ export interface SpawnedAgentHostProcess {
   readonly stopGracefully: () => Promise<void>;
 }
 
+/** 用真实的 `enroll` 子命令配对，并以 `accountId` 的身份在“App”一侧批准。返回 `agentId`。 */
+export async function enrollAgentHostOsProcess(opts: {
+  readonly hostBinPath: string;
+  readonly dbPath: string;
+  readonly gatewayUrl: string;
+  readonly accountId: string;
+  readonly identity: Pick<TestIdentityProvider, "issue">;
+}): Promise<string> {
+  const proc = spawn(process.execPath, [
+    "--no-warnings",
+    opts.hostBinPath,
+    "enroll",
+    "--gateway",
+    opts.gatewayUrl,
+    "--db",
+    opts.dbPath,
+    "--key-file",
+    hostKeyFile(opts.dbPath),
+    "--expect-account",
+    opts.accountId,
+    "--poll-interval-ms",
+    "50",
+  ]);
+  let stderr = "";
+  proc.stderr.on("data", (d) => (stderr += String(d)));
+  for await (const line of createInterface({ input: proc.stdout })) {
+    if (line.startsWith("ENROLL_PENDING ")) {
+      const { userCode } = JSON.parse(line.slice("ENROLL_PENDING ".length)) as { userCode: string };
+      const res = await fetch(
+        `${opts.gatewayUrl}/v1/agent-enrollments/by-code/${userCode}/approve`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${await opts.identity.issue(opts.accountId)}` },
+        },
+      );
+      if (!res.ok) throw new Error(`Approve failed: ${res.status} ${await res.text()}`);
+    }
+    if (line.startsWith("ENROLLED ")) {
+      return (JSON.parse(line.slice("ENROLLED ".length)) as { agentId: string }).agentId;
+    }
+  }
+  throw new Error(`Enrollment failed: ${stderr}`);
+}
+
+const hostKeyFile = (dbPath: string): string => `${dbPath}.key.json`;
+
+/** `dbPath` 必须已由 `enrollAgentHostOsProcess` 登记。 */
 export async function spawnAgentHostOsProcess(opts: {
   readonly hostBinPath: string;
-  readonly agentId: string;
-  readonly accountId: string;
   readonly dbPath: string;
-  readonly gatewayWsBaseUrl: string;
+  readonly gatewayUrl: string;
   readonly workspaceDir: string;
   readonly acpCommand?: string;
   readonly acpArgs?: readonly string[];
@@ -175,14 +228,12 @@ export async function spawnAgentHostOsProcess(opts: {
   const args = [
     "--no-warnings",
     opts.hostBinPath,
-    "--agent-id",
-    opts.agentId,
-    "--account-id",
-    opts.accountId,
     "--db",
     opts.dbPath,
-    "--gateway-ws",
-    opts.gatewayWsBaseUrl,
+    "--key-file",
+    hostKeyFile(opts.dbPath),
+    "--gateway",
+    opts.gatewayUrl,
     "--workspace",
     opts.workspaceDir,
   ];

@@ -310,6 +310,23 @@ export class AgentHostRuntime {
     }
   }
 
+  /** 记下网关授予的写者代次；更小的代次说明对方的记录比本机旧，不能接受。 */
+  adoptAuthorityEpoch(authorityEpoch: number): void {
+    const { fenced } = this.db
+      .prepare("SELECT min_fenced_authority_epoch AS fenced FROM sync_state WHERE singleton_id = 1")
+      .get() as { fenced: number };
+    if (authorityEpoch < Number(fenced)) {
+      throw new ProtocolInvariantError(
+        "AUTHORITY_LEASE_FENCED",
+        `Gateway granted epoch ${authorityEpoch}, but this host already holds ${fenced}`,
+        true,
+      );
+    }
+    this.db
+      .prepare("UPDATE sync_state SET min_fenced_authority_epoch = ? WHERE singleton_id = 1")
+      .run(authorityEpoch);
+  }
+
   setListeners(listeners: AgentHostListeners): void {
     this.listeners = listeners;
   }
@@ -496,6 +513,7 @@ export class AgentHostRuntime {
     this.initSchemaOnDb(clone);
     const tables = [
       "sync_state",
+      "host_identity",
       "provider_instances",
       "conversations",
       "runs",

@@ -18,8 +18,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
 import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
-import { startAgentHostDaemon } from "@starlink/agent-host-runtime";
-import { createTestIdentityProvider } from "@starlink/gateway-testkit";
+import { createTestIdentityProvider, registerTestAgent, startEnrolledHost } from "@starlink/gateway-testkit";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 import {
   BidirectionalHeartbeatMonitor,
@@ -608,75 +607,11 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     assert.deepEqual(p3.newlyInterrupted, [{ streamId: 102, requestId: "req-long-hang" }]);
   });
 
-  it("VF9: Forged/replayed dial ticket, cross-tenant OPEN, arbitrary Pod IP blocked, and ZERO secrets/payloads in audit logs", () => {
-    const secret = "TOP_SECRET_HMAC_KEY_NEVER_LOG_ME";
-    const gate = new ByomSecurityGate(secret);
+  it("VF9: Cross-tenant OPEN and arbitrary Pod IP blocked, with ZERO secrets/payloads in audit logs", () => {
+    const gate = new ByomSecurityGate();
 
-    const ticket = gate.issueDialTicket({
-      accountId: "acc-alice",
-      agentId: "ag-byom-1",
-      targetClusterId: "cell-eu-1",
-      pool: "forward",
-      nowMs: 10_000,
-      ttlMs: 15_000,
-    });
-
-    // 1. Wrong pool (`control` instead of `forward`) -> `DIAL_TICKET_SCOPE_MISMATCH`:
-    assert.throws(
-      () =>
-        gate.verifyAndConsumeDialTicket({
-          ticket,
-          expectedClusterId: "cell-eu-1",
-          expectedPool: "control",
-          claimedAccountId: "acc-alice",
-          claimedAgentId: "ag-byom-1",
-          nowMs: 11_000,
-        }),
-      (e: unknown) => e instanceof ProtocolInvariantError && e.code === "DIAL_TICKET_SCOPE_MISMATCH",
-    );
-
-    // 2. First valid consumption succeeds:
-    const claims = gate.verifyAndConsumeDialTicket({
-      ticket,
-      expectedClusterId: "cell-eu-1",
-      expectedPool: "forward",
-      claimedAccountId: "acc-alice",
-      claimedAgentId: "ag-byom-1",
-      nowMs: 12_000,
-    });
-    assert.equal(claims.accountId, "acc-alice");
-
-    // 3. Replay of the exact same ticket MUST fail with `DIAL_TICKET_REPLAYED`:
-    assert.throws(
-      () =>
-        gate.verifyAndConsumeDialTicket({
-          ticket,
-          expectedClusterId: "cell-eu-1",
-          expectedPool: "forward",
-          claimedAccountId: "acc-alice",
-          claimedAgentId: "ag-byom-1",
-          nowMs: 12_500,
-        }),
-      (e: unknown) => e instanceof ProtocolInvariantError && e.code === "DIAL_TICKET_REPLAYED",
-    );
-
-    // 4. Forged signature -> `DIAL_TICKET_BAD_SIGNATURE`:
-    assert.throws(
-      () =>
-        gate.verifyAndConsumeDialTicket({
-          ticket: `${ticket.slice(0, -4)}XXXX`,
-          expectedClusterId: "cell-eu-1",
-          expectedPool: "forward",
-          claimedAccountId: "acc-alice",
-          claimedAgentId: "ag-byom-1",
-          nowMs: 12_500,
-        }),
-      (e: unknown) => e instanceof ProtocolInvariantError && e.code === "DIAL_TICKET_BAD_SIGNATURE",
-    );
-
-    // 5. Cross-tenant `OPEN` & client-specified internal Pod IP -> blocked immediately:
+    // 1. Cross-tenant `OPEN` & client-specified internal Pod IP -> blocked immediately:
     const sensitivePayload = {
-      rawTicket: ticket,
       commandBody: "SECRET_COMMAND_RM_RF",
       terminalInput: "export AWS_SECRET_ACCESS_KEY=xyz123",
       fileChunk: "PRIVATE_RSA_KEY_DATA",
@@ -708,11 +643,9 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         e instanceof ProtocolInvariantError && e.code === "ARBITRARY_TARGET_FORBIDDEN",
     );
 
-    // 6. Audit logs MUST record allow/deny metadata while containing ZERO secrets, tickets, or payloads!
+    // 2. Audit logs MUST record allow/deny metadata while containing ZERO secrets, tickets, or payloads!
     const combinedAudit = gate.sanitizedAuditLogs.join("\n");
-    assert.ok(gate.sanitizedAuditLogs.length >= 5);
-    assert.equal(combinedAudit.includes(secret), false);
-    assert.equal(combinedAudit.includes(ticket), false);
+    assert.ok(gate.sanitizedAuditLogs.length >= 2);
     assert.equal(combinedAudit.includes("SECRET_COMMAND_RM_RF"), false);
     assert.equal(combinedAudit.includes("AWS_SECRET_ACCESS_KEY"), false);
     assert.equal(combinedAudit.includes("PRIVATE_RSA_KEY_DATA"), false);
@@ -725,39 +658,25 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
       clientAuthenticator: makeJwtClientAuthenticator(identity),
       clusterId: "cell-live-1",
       gatewayId: "gw-live-1",
-      requireDialTickets: true,
       forwardIdleCloseMs: 220,
       southHeartbeatIntervalMs: 70,
     });
-    gw.kernel.configureAgentRegistration({
-      agentId: "ag-forward",
-      accountId: "acc-1",
-      hostMode: "cloud_managed",
-      capabilities: ["endpoint:/api/"],
-    });
+    registerTestAgent(gw.kernel, { agentId: "ag-forward", accountId: "acc-1" });
+    gw.kernel.registry.setEndpointAllowlist("acc-1", "ag-forward", ["endpoint:/api/"]);
     gw.kernel.registerMobilePushToken({
       accountId: "acc-1",
       deviceId: "iphone-16",
       platform: "ios",
     });
 
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-forward",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       onDemandDataTunnel: true,
       forwardIdleCloseMs: 220,
       reconnectDelayMs: 60,
-      controlDialTicketProvider: () =>
-        gw.securityGate.issueDialTicket({
-          accountId: "acc-1",
-          agentId: "ag-forward",
-          targetClusterId: "cell-live-1",
-          pool: "control",
-          nowMs: Date.now(),
-        }),
       customProvider: {
         startTurn: () => {},
         interruptTurn: () => {},

@@ -4,11 +4,13 @@
  * ARCHITECTURAL RED LINE:
  * ZERO imports from `effect` or `ws` are permitted anywhere in `packages/gateway-contracts`.
  */
+export * from "./agentAuth.ts";
 export * from "./clientAuth.ts";
 export * from "./contracts.ts";
 export * from "./mailboxOrdering.ts";
 export * from "./schema.ts";
 
+import type { SouthboundPoolKind } from "./agentAuth.ts";
 import type {
   ChatListSortTuple,
   ConversationFolder,
@@ -276,8 +278,6 @@ export type NorthboundDownlinkFrame =
 
 // ---------------- Multi-Cluster Starlink-Forward Routing & Ticket Contracts ----------------
 
-export type SouthboundPoolKind = "control" | "forward";
-
 export interface GatewayProcessLease {
   readonly clusterId: string;
   readonly gatewayId: string;
@@ -300,16 +300,6 @@ export interface WorkerFourTupleRoute {
   readonly registeredAtMs: number;
 }
 
-export interface SouthboundDialTicketClaims {
-  readonly accountId: string;
-  readonly agentId: string;
-  readonly targetClusterId: string;
-  readonly pool: SouthboundPoolKind;
-  readonly challengeNonce: string;
-  readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
-}
-
 export interface BackoffServerHint {
   readonly retryAfterHeader?: string | number;
   readonly responseDateHeaderMs?: number;
@@ -319,17 +309,29 @@ export interface BackoffServerHint {
 
 // ---------------- Southbound Control WSS (Gateway <-> Agent Host) ----------------
 
+/** 两种南向连接建立后网关发出的第一帧。 */
+export interface SouthboundChallengeFrame {
+  readonly type: "SOUTH_CHALLENGE";
+  readonly nonce: string;
+}
+
+/** 推送信号不带归属：网关按连接的身份补上。 */
+export type SouthboundPushSignal = Omit<PushSignal, "accountId" | "agentId">;
+
 export type SouthboundControlHostToGatewayFrame =
   | {
       readonly type: "SOUTH_HELLO";
-      readonly agentId: string;
-      readonly accountId: string;
+      /** 对 `SOUTH_CHALLENGE.nonce` 的签名；身份只从这里得出，之后的帧不再携带。 */
+      readonly proof: string;
       readonly eventLogId: string;
       readonly headPts: number;
       readonly hasPendingApprovals: boolean;
-      readonly dialTicket?: string;
-      readonly workerBootId?: string;
       readonly workerConnSeq?: number;
+    }
+  | {
+      /** 以新密钥签名的轮换请求。 */
+      readonly type: "SOUTH_CREDENTIAL_ROTATE";
+      readonly proof: string;
     }
   | {
       readonly type: "SOUTH_PONG";
@@ -338,8 +340,6 @@ export type SouthboundControlHostToGatewayFrame =
     }
   | {
       readonly type: "SOUTH_COMMITTED_BATCH";
-      readonly agentId: string;
-      readonly accountId: string;
       readonly eventLogId: string;
       readonly prevPts: number;
       readonly batch: PtsCommitBatch;
@@ -347,9 +347,7 @@ export type SouthboundControlHostToGatewayFrame =
     }
   | {
       readonly type: "SOUTH_PUSH_SIGNALS";
-      readonly agentId: string;
-      readonly accountId: string;
-      readonly signals: readonly PushSignal[];
+      readonly signals: readonly SouthboundPushSignal[];
     }
   | {
       readonly type: "SOUTH_RPC_RES";
@@ -367,9 +365,15 @@ export type SouthboundControlHostToGatewayFrame =
     };
 
 export type SouthboundControlGatewayToHostFrame =
+  | SouthboundChallengeFrame
+  | {
+      readonly type: "SOUTH_CREDENTIAL_ROTATED";
+      readonly credentialId: string;
+    }
   | {
       readonly type: "SOUTH_WELCOME";
       readonly connectionGeneration: number;
+      readonly authorityEpoch: number;
       readonly serverNowMs: number;
       readonly gatewayId?: string;
       readonly bootId?: string;
@@ -391,7 +395,6 @@ export type SouthboundControlGatewayToHostFrame =
       readonly requestId: string;
       readonly targetClusterId: string;
       readonly deadlineMs: number;
-      readonly dialTicket?: string;
     }
   | {
       readonly type: "SOUTH_DRAIN";
@@ -431,12 +434,10 @@ export type ForwardStreamResetCode =
   | "UPSTREAM_ERROR";
 
 export type SouthboundDataFrame =
+  | SouthboundChallengeFrame
   | {
       readonly type: "DATA_HELLO";
-      readonly agentId: string;
-      readonly accountId: string;
-      readonly dialTicket?: string;
-      readonly workerBootId?: string;
+      readonly proof: string;
       readonly workerConnSeq?: number;
       readonly requestId?: string;
     }
@@ -449,8 +450,6 @@ export type SouthboundDataFrame =
     }
   | {
       readonly type: "DATA_OUTPUT_CHUNK";
-      readonly agentId: string;
-      readonly accountId: string;
       readonly conversationId: string;
       readonly runId: string;
       readonly mode: "delta" | "replace" | "reset";
@@ -474,8 +473,6 @@ export type SouthboundDataFrame =
       readonly type: "FWD_STREAM_OPEN";
       readonly streamId: number;
       readonly requestId: string;
-      readonly accountId: string;
-      readonly agentId: string;
       readonly mode: ForwardStreamMode;
       readonly expectedWorkerConnSeq?: number;
       readonly authorityEpoch?: number;

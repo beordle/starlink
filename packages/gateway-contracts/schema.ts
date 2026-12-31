@@ -1,5 +1,5 @@
 /**
- * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `409` for Host/Gateway and `410` for Client).
+ * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `410` for Host/Client and `411` for Gateway).
  *
  * Every runtime (`AgentHostRuntime`, `StatelessAgentGateway`, `GatewayClientRuntime`) executes these
  * exact DDL strings directly inside a forward-only `PRAGMA user_version` guarded transaction (refusing
@@ -7,8 +7,8 @@
  * verbatim into `agent-messaging-gateway-unified-spec.md` (§5.1, §6.1, §7.1) (`T77` / Probe A).
  */
 
-export const AGENT_HOST_SCHEMA_VERSION = 409;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 410;
+export const AGENT_HOST_SCHEMA_VERSION = 410;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 411;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 410;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS sync_state (
   last_pts                   INTEGER NOT NULL,
   min_retained_pts           INTEGER NOT NULL,
   published_pts              INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_identity (
+  singleton_id           INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+  agent_id               TEXT NOT NULL,
+  account_id             TEXT NOT NULL,
+  needs_disaster_recovery INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS provider_instances (
@@ -218,7 +225,19 @@ CREATE TABLE IF NOT EXISTS agent_registry (
   allocated_gen_ceiling   INTEGER NOT NULL DEFAULT 0,
   authority_epoch         INTEGER NOT NULL DEFAULT 0,
   lease_holder_id         TEXT,
-  lease_expires_at_ms     INTEGER NOT NULL DEFAULT 0
+  active_credential_id    TEXT,
+  display_name            TEXT
+);
+
+CREATE TABLE IF NOT EXISTS agent_credentials (
+  credential_id  TEXT PRIMARY KEY,
+  agent_id       TEXT NOT NULL,
+  public_key_jwk TEXT NOT NULL,
+  origin         TEXT NOT NULL CHECK (origin IN ('pairing', 'rotation')),
+  created_at_ms  INTEGER NOT NULL,
+  ended_at_ms    INTEGER,
+  end_reason     TEXT CHECK (end_reason IN ('superseded', 'revoked')),
+  CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS mailbox_commands (

@@ -18,14 +18,23 @@ import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  AGENT_JWS_TYPE,
   ProtocolInvariantError,
+  WS_CLOSE_AGENT_ALREADY_RUNNING,
+  WS_CLOSE_CREDENTIAL_REJECTED,
+  gatewayAudience,
+  isCredentialRejection,
   type ChatListSortTuple,
   type ConversationFolder,
   type ExpectedRecoveryScope,
   type MailboxCommand,
   type SouthboundControlGatewayToHostFrame,
   type SouthboundControlHostToGatewayFrame,
+  type RotationProofClaims,
+  type SouthProofClaims,
+  type SouthboundChallengeFrame,
   type SouthboundDataFrame,
+  type SouthboundPoolKind,
   type WireErrorPayload,
 } from "@starlink/gateway-contracts";
 import {
@@ -33,10 +42,34 @@ import {
   TunnelBackoffController,
   WorkerActiveConnectionFence,
 } from "@starlink/tunnel-forward";
+import {
+  clearDisasterRecoveryFlag,
+  prepareHostDatabase,
+  readHostIdentity,
+} from "./hostIdentity.ts";
+import {
+  defaultKeyFilePath,
+  generateHostKey,
+  makeFileHostKeyStore,
+  signWithHostKey,
+  type HostKey,
+  type HostKeyStore,
+} from "./hostKeyStore.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
 export { AgentHostRuntime } from "./kernel.ts";
+export { enrollHost, type EnrollmentPrompt } from "./enroll.ts";
+export {
+  defaultKeyFilePath,
+  generateHostKey,
+  makeFileHostKeyStore,
+  signWithHostKey,
+  type HostKey,
+  type HostKeys,
+  type HostKeyStore,
+} from "./hostKeyStore.ts";
+export { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 export { AcpLifecycleNormalizer } from "./acpNormalizer.ts";
 export { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
@@ -65,7 +98,24 @@ function toWireError(err: unknown): WireErrorPayload {
   };
 }
 
+/** 网关对握手的拒绝。`credential` 类说明这把密钥已无效，其余都可以退避重试。 */
+class SouthConnectionClosed extends Error {
+  readonly closeCode: number;
+  readonly reason: string;
+  constructor(pool: SouthboundPoolKind, closeCode: number, reason: string) {
+    super(`Southbound ${pool} closed before welcome (${closeCode} ${reason})`);
+    this.closeCode = closeCode;
+    this.reason = reason;
+  }
+}
+
+const HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_KEY_MAX_AGE_MS = 90 * 24 * 60 * 60_000;
+
 export interface AgentHostDaemonHandle {
+  readonly agentId: string;
+  /** 凭证被网关判定无效后为真：已停止重连和认领副作用，需要重新配对。 */
+  readonly isCredentialRejected: () => boolean;
   readonly kernel: AgentHostRuntime;
   readonly acpProvider: T3EffectAcpProvider | null;
   readonly workerFence: WorkerActiveConnectionFence;
@@ -81,10 +131,14 @@ export interface AgentHostDaemonHandle {
 }
 
 export async function startAgentHostDaemon(opts: {
-  readonly agentId: string;
-  readonly accountId: string;
   readonly dbPath: string;
-  readonly gatewayWsBaseUrl: string;
+  /** 网关对外地址（http/https）；签名以它为受众，因此必须与网关自己的 `publicUrl` 一致。 */
+  readonly gatewayUrl: string;
+  readonly keyStore?: HostKeyStore;
+  /** 密钥使用多久后自动轮换。 */
+  readonly keyMaxAgeMs?: number;
+  /** 需要提示用户的南向状态，例如凭证失效或同一凭证已在别处运行。 */
+  readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
   readonly workspaceDir: string;
   readonly acpCommand?: string;
   readonly acpArgs?: readonly string[];
@@ -97,7 +151,6 @@ export async function startAgentHostDaemon(opts: {
   readonly acpInitTimeoutMs?: number;
   readonly onDemandDataTunnel?: boolean;
   readonly forwardIdleCloseMs?: number;
-  readonly controlDialTicketProvider?: () => string | undefined;
   readonly localEndpointHandler?: (
     req: LocalEndpointHttpRequest,
   ) => Promise<LocalEndpointHttpResponse> | LocalEndpointHttpResponse;
@@ -107,6 +160,33 @@ export async function startAgentHostDaemon(opts: {
     db.exec("PRAGMA journal_mode = WAL;");
   }
 
+  const keyStore = opts.keyStore ?? makeFileHostKeyStore(defaultKeyFilePath(opts.dbPath));
+  const audience = gatewayAudience(opts.gatewayUrl);
+  const gatewayWsBaseUrl = audience.replace(/^http/, "ws");
+  const requireEnrollment = () => {
+    prepareHostDatabase(db);
+    const identity = readHostIdentity(db);
+    const key = keyStore.load().active;
+    if (!identity || !key) {
+      throw new ProtocolInvariantError(
+        "HOST_NOT_ENROLLED",
+        "This machine is not paired with an account; run the enroll command first",
+        false,
+      );
+    }
+    return { identity, key };
+  };
+  let enrollment: ReturnType<typeof requireEnrollment>;
+  try {
+    enrollment = requireEnrollment();
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  const { agentId, accountId } = enrollment.identity;
+  /** 当前 Control 连接使用的密钥；Data 连接与之相同。 */
+  let sessionKey: HostKey = enrollment.key;
+
   const onDemandDataTunnel = opts.onDemandDataTunnel ?? true;
   const forwardIdleCloseMs = opts.forwardIdleCloseMs ?? 60_000;
 
@@ -114,7 +194,7 @@ export async function startAgentHostDaemon(opts: {
   const hostLock = Semaphore.makeUnsafe(1);
   const workerWakeQueue = await runtime.runPromise(Queue.unbounded<boolean>());
   let stopping = false;
-  let terminalAuthRevoked = false;
+  let credentialRejected = false;
 
   const workerFence = new WorkerActiveConnectionFence({});
   const controlBackoff = new TunnelBackoffController({
@@ -140,6 +220,29 @@ export async function startAgentHostDaemon(opts: {
       aborted: boolean;
     }
   >();
+
+  const southUrl = (path: "control" | "data"): string =>
+    `${gatewayWsBaseUrl}/southbound/${path}?agentId=${encodeURIComponent(agentId)}`;
+
+  const signSouthProof = (key: HostKey, pool: SouthboundPoolKind, nonce: string): Promise<string> =>
+    signWithHostKey(key, AGENT_JWS_TYPE.southProof, "kid", {
+      aud: audience,
+      pool,
+      nonce,
+      agentId,
+      workerBootId: workerFence.workerBootId,
+    } satisfies SouthProofClaims);
+
+  /** 停止重连与认领副作用；本地数据和已在运行的任务不受影响。 */
+  const stopForRejectedCredential = (reason: string): void => {
+    if (credentialRejected) return;
+    credentialRejected = true;
+    pendingDataFrames.length = 0;
+    opts.onNotice?.({
+      code: reason,
+      message: "Gateway no longer accepts this machine's credential; pair it again to continue",
+    });
+  };
 
   const sendControlFrame = (frame: SouthboundControlHostToGatewayFrame): void => {
     if (controlWs && controlWs.readyState === controlWs.OPEN) {
@@ -334,11 +437,10 @@ export async function startAgentHostDaemon(opts: {
   };
 
   const ensureDataWsConnected = (dialOpts?: {
-    readonly dialTicket?: string;
     readonly requestId?: string;
   }): Promise<WebSocket> => {
-    if (stopping || terminalAuthRevoked) {
-      return Promise.reject(new Error("Host stopping or revoked"));
+    if (stopping || credentialRejected) {
+      return Promise.reject(new Error("Host stopping or credential rejected"));
     }
     if (dataWs && dataWs.readyState === dataWs.OPEN && dataWsWelcomed) {
       scheduleDataIdleClose();
@@ -350,16 +452,33 @@ export async function startAgentHostDaemon(opts: {
 
     dataDialCount += 1;
     const dialPromise = new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(`${opts.gatewayWsBaseUrl}/southbound/data`);
+      const ws = new WebSocket(southUrl("data"), { handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
       let welcomed = false;
       const candidateSeq = workerFence.current.activeConnSeq + 1;
+      const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
+      handshakeTimer.unref?.();
+
+      const answerChallenge = async (nonce: string): Promise<void> => {
+        const hello: SouthboundDataFrame = {
+          type: "DATA_HELLO",
+          proof: await signSouthProof(sessionKey, "forward", nonce),
+          workerConnSeq: candidateSeq,
+          requestId: dialOpts?.requestId,
+        };
+        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(hello));
+      };
 
       ws.on("message", (raw) => {
         if (!welcomed) {
           try {
-            const first = JSON.parse(String(raw)) as SouthboundDataFrame;
+            const first = JSON.parse(String(raw)) as SouthboundDataFrame | SouthboundChallengeFrame;
+            if (first.type === "SOUTH_CHALLENGE") {
+              void answerChallenge(first.nonce).catch(() => ws.terminate());
+              return;
+            }
             if (first.type === "DATA_WELCOME") {
               welcomed = true;
+              clearTimeout(handshakeTimer);
               currentDataConnId = first.connId;
               workerFence.activateNewConnectionSync(first.connId);
               dataWs = ws;
@@ -379,30 +498,15 @@ export async function startAgentHostDaemon(opts: {
         handleDataMessage(ws, raw);
       });
 
-      ws.once("open", () => {
-        const hello: SouthboundDataFrame = {
-          type: "DATA_HELLO",
-          agentId: opts.agentId,
-          accountId: opts.accountId,
-          dialTicket: dialOpts?.dialTicket,
-          workerBootId: workerFence.workerBootId,
-          workerConnSeq: candidateSeq,
-          requestId: dialOpts?.requestId,
-        };
-        ws.send(JSON.stringify(hello));
-      });
-
       ws.once("error", (err) => {
         if (!welcomed) {
           reject(err);
         }
       });
 
-      ws.on("close", (code) => {
-        if (code === 1008) {
-          terminalAuthRevoked = true;
-          pendingDataFrames.length = 0;
-        }
+      // 凭证是否失效只由 Control 连接判断：轮换期间 Data 连接可能恰好用了刚被取代的密钥。
+      ws.on("close", (code, reason) => {
+        clearTimeout(handshakeTimer);
         if (dataWs === ws) {
           dataWs = null;
           dataWsWelcomed = false;
@@ -414,7 +518,7 @@ export async function startAgentHostDaemon(opts: {
         activeInboundHttpStreams.clear();
         clearDataIdleTimer();
         if (!welcomed) {
-          reject(new Error(`Southbound data closed before DATA_WELCOME (${code})`));
+          reject(new SouthConnectionClosed("forward", code, String(reason)));
         }
       });
     }).finally(() => {
@@ -426,7 +530,7 @@ export async function startAgentHostDaemon(opts: {
   };
 
   const sendDataFrame = (frame: SouthboundDataFrame): void => {
-    if (stopping || terminalAuthRevoked) return;
+    if (stopping || credentialRejected) return;
     if (dataWs && dataWs.readyState === dataWs.OPEN && dataWsWelcomed) {
       dataWs.send(JSON.stringify(frame));
       scheduleDataIdleClose();
@@ -481,8 +585,6 @@ export async function startAgentHostDaemon(opts: {
           onStreamOutput: (ev) => {
             sendDataFrame({
               type: "DATA_OUTPUT_CHUNK",
-              agentId: opts.agentId,
-              accountId: opts.accountId,
               conversationId: ev.conversationId,
               runId: ev.runId,
               mode: ev.mode,
@@ -496,10 +598,10 @@ export async function startAgentHostDaemon(opts: {
   // (existing persisted DBs retain their stored `sync_state.event_log_id`), AND enable `deferPublicationAck: true`
   // so `published_pts` and `push_outbox.dispatched` advance ONLY upon Gateway `SOUTH_PUB_ACK`!
   const kernel = new AgentHostRuntime({
-    agentId: opts.agentId,
-    accountId: opts.accountId,
+    agentId,
+    accountId,
     db,
-    eventLogId: opts.initialEventLogId ?? `elog_${opts.agentId}_${randomUUID()}`,
+    eventLogId: opts.initialEventLogId ?? `elog_${agentId}_${randomUUID()}`,
     defaultProviderInstanceId: "inst_acp_local",
     provider: activeProvider,
     deferPublicationAck: true,
@@ -512,21 +614,21 @@ export async function startAgentHostDaemon(opts: {
   kernelRef = kernel;
 
   // 1. Run crash recovery (`recoverAfterProcessLoss`) BEFORE connecting Southbound sockets!
+  if (enrollment.identity.needsDisasterRecovery) {
+    kernel.bootstrapFromAsyncDisasterBackup(`elog_${agentId}_${randomUUID()}`, Date.now());
+    clearDisasterRecoveryFlag(db);
+  }
   kernel.recoverAfterProcessLoss(Date.now());
 
   // 2. Define real-time `EventSink` committed batch & push listeners (`B32` + `SOUTH_PUB_ACK` Fix):
   const liveListeners = {
     onCommittedBatch: ({
-      agentId,
-      accountId,
       eventLogId,
       prevPts,
       batch,
     }: Parameters<NonNullable<Parameters<AgentHostRuntime["setListeners"]>[0]["onCommittedBatch"]>>[0]) => {
       sendControlFrame({
         type: "SOUTH_COMMITTED_BATCH",
-        agentId,
-        accountId,
         eventLogId,
         prevPts,
         batch,
@@ -534,14 +636,14 @@ export async function startAgentHostDaemon(opts: {
       });
       Queue.offerUnsafe(workerWakeQueue, true);
     },
-    onPushSignal: (
-      sig: Parameters<NonNullable<Parameters<AgentHostRuntime["setListeners"]>[0]["onPushSignal"]>>[0],
-    ) => {
+    onPushSignal: ({
+      agentId: _agentId,
+      accountId: _accountId,
+      ...signal
+    }: Parameters<NonNullable<Parameters<AgentHostRuntime["setListeners"]>[0]["onPushSignal"]>>[0]) => {
       sendControlFrame({
         type: "SOUTH_PUSH_SIGNALS",
-        agentId: opts.agentId,
-        accountId: opts.accountId,
-        signals: [sig],
+        signals: [signal],
       });
     },
   };
@@ -565,7 +667,7 @@ export async function startAgentHostDaemon(opts: {
           Effect.sync(() => {
             const nowMs = Date.now();
             const reaped = kernel.enforceEarlyStopGraceTimeout(nowMs, opts.earlyStopGraceMs);
-            const eff = kernel.stepEffectWorker(undefined, nowMs);
+            const eff = credentialRejected ? null : kernel.stepEffectWorker(undefined, nowMs);
             if (eff !== null) {
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
               // (99% idle Agents keep 0 Data WSS; active Runs stream chunks with 0ms cold-dial race,
@@ -650,7 +752,7 @@ export async function startAgentHostDaemon(opts: {
 
           case "host.getRunPromptDetail":
             result = kernel.getRunPromptDetail({
-              principalId: String(p.principalId ?? opts.accountId),
+              principalId: String(p.principalId ?? accountId),
               conversationId: String(p.conversationId),
               runId: String(p.runId),
             });
@@ -733,7 +835,30 @@ export async function startAgentHostDaemon(opts: {
       .catch(() => {});
   };
 
-  const connectControlOnce = async (): Promise<void> => {
+  /**
+   * 轮换：先持久化新私钥，再提交公钥，确认后转正。任何一步中断，下次连接都会从持久化的状态继续。
+   * 一条连接上至多尝试一次。
+   */
+  const rotateKey = async (ws: WebSocket, nonce: string): Promise<void> => {
+    const next = await generateHostKey(Date.now());
+    keyStore.update({ pendingRotation: next });
+    const proof = await signWithHostKey(next, AGENT_JWS_TYPE.rotation, "jwk", {
+      aud: audience,
+      nonce,
+      agentId,
+    } satisfies RotationProofClaims);
+    if (controlWs === ws) sendControlFrame({ type: "SOUTH_CREDENTIAL_ROTATE", proof });
+  };
+
+  const adoptKey = (key: HostKey): void => {
+    sessionKey = key;
+    const saved = keyStore.load();
+    if (saved.active?.credentialId !== key.credentialId || saved.pendingRotation !== null) {
+      keyStore.update({ active: key, pendingRotation: null });
+    }
+  };
+
+  const connectControlOnce = async (key: HostKey): Promise<void> => {
     const myGen = ++connectGeneration;
     kernel.setListeners({});
     kernel.resetInFlightPublicationsOnDisconnect();
@@ -750,24 +875,55 @@ export async function startAgentHostDaemon(opts: {
       }
     }
 
-    if (!onDemandDataTunnel) {
-      await ensureDataWsConnected();
-    }
-
     const openedControlWs = await new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(`${opts.gatewayWsBaseUrl}/southbound/control`);
+      const ws = new WebSocket(southUrl("control"), { handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
       let welcomed = false;
+      let handshakeNonce = "";
+      let rotationStarted = false;
+      const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
+      handshakeTimer.unref?.();
+
+      const answerChallenge = async (nonce: string): Promise<void> => {
+        handshakeNonce = nonce;
+        const proof = await signSouthProof(key, "control", nonce);
+        if (ws.readyState !== ws.OPEN) return;
+        controlWs = ws;
+        const meta = kernel.syncMeta;
+        sendControlFrame({
+          type: "SOUTH_HELLO",
+          proof,
+          eventLogId: meta.eventLogId,
+          headPts: meta.lastPts,
+          hasPendingApprovals: kernel.hasPendingApprovals(),
+          workerConnSeq: myGen,
+        });
+      };
 
       ws.on("message", (raw) => {
-        let frame: SouthboundControlGatewayToHostFrame;
+        let frame: SouthboundControlGatewayToHostFrame | SouthboundChallengeFrame;
         try {
-          frame = JSON.parse(String(raw)) as SouthboundControlGatewayToHostFrame;
+          frame = JSON.parse(String(raw)) as typeof frame;
         } catch {
+          return;
+        }
+        if (frame.type === "SOUTH_CHALLENGE") {
+          if (handshakeNonce === "") {
+            void answerChallenge(frame.nonce).catch(() => ws.terminate());
+          }
           return;
         }
         if (frame.type === "SOUTH_WELCOME") {
           if (!welcomed) {
+            try {
+              kernel.adoptAuthorityEpoch(frame.authorityEpoch);
+              adoptKey(key);
+            } catch (err) {
+              reject(err);
+              ws.terminate();
+              return;
+            }
             welcomed = true;
+            clearTimeout(handshakeTimer);
             controlBackoff.markReady(Date.now());
             void runtime
               .runPromise(
@@ -793,6 +949,19 @@ export async function startAgentHostDaemon(opts: {
             nonce: frame.nonce,
             headPts: kernel.syncMeta.lastPts,
           });
+          const keyAgeMs = Date.now() - sessionKey.createdAtMs;
+          if (!rotationStarted && keyAgeMs >= (opts.keyMaxAgeMs ?? DEFAULT_KEY_MAX_AGE_MS)) {
+            rotationStarted = true;
+            void rotateKey(ws, handshakeNonce).catch((err: unknown) =>
+              opts.onNotice?.({ code: "KEY_ROTATION_FAILED", message: String(err) }),
+            );
+          }
+          return;
+        }
+
+        if (frame.type === "SOUTH_CREDENTIAL_ROTATED") {
+          const { pendingRotation } = keyStore.load();
+          if (pendingRotation?.credentialId === frame.credentialId) adoptKey(pendingRotation);
           return;
         }
 
@@ -813,10 +982,7 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "ENSURE_FORWARD_TUNNEL") {
-          void ensureDataWsConnected({
-            dialTicket: frame.dialTicket,
-            requestId: frame.requestId,
-          }).catch(() => {});
+          void ensureDataWsConnected({ requestId: frame.requestId }).catch(() => {});
           return;
         }
 
@@ -834,42 +1000,29 @@ export async function startAgentHostDaemon(opts: {
         }
       });
 
-      ws.once("open", () => {
-        controlWs = ws;
-        const meta = kernel.syncMeta;
-        const hello: SouthboundControlHostToGatewayFrame = {
-          type: "SOUTH_HELLO",
-          agentId: opts.agentId,
-          accountId: opts.accountId,
-          eventLogId: meta.eventLogId,
-          headPts: meta.lastPts,
-          hasPendingApprovals: kernel.hasPendingApprovals(),
-          dialTicket: opts.controlDialTicketProvider?.(),
-          workerBootId: workerFence.workerBootId,
-          workerConnSeq: myGen,
-        };
-        ws.send(JSON.stringify(hello));
-      });
-      ws.once("close", (code) => {
+      ws.once("close", (code, reason) => {
+        clearTimeout(handshakeTimer);
         if (controlWs === ws) {
           kernel.setListeners({});
           kernel.resetInFlightPublicationsOnDisconnect();
         }
-        if (code === 1008) {
-          terminalAuthRevoked = true;
-        }
         if (!welcomed) {
-          reject(new Error(`Southbound control closed before SOUTH_WELCOME (${code})`));
+          reject(new SouthConnectionClosed("control", code, String(reason)));
         }
       });
       ws.once("error", reject);
     });
     openedControlWs.on("error", () => {});
-    openedControlWs.on("close", (code) => {
-      if (code === 1008) {
-        terminalAuthRevoked = true;
+    openedControlWs.on("close", (code, reason) => {
+      if (code === WS_CLOSE_CREDENTIAL_REJECTED) {
+        // 轮换中被取代的可能只是旧密钥，留给下一次握手判断。
+        const superseded = String(reason) !== "CREDENTIAL_REVOKED";
+        if (!(superseded && keyStore.load().pendingRotation)) {
+          stopForRejectedCredential(String(reason));
+          return;
+        }
       }
-      if (!stopping && !terminalAuthRevoked && myGen === connectGeneration) {
+      if (!stopping && myGen === connectGeneration) {
         controlBackoff.onRetryableFailure(Date.now());
         Queue.offerUnsafe(reconnectWakeQueue, true);
       }
@@ -877,14 +1030,47 @@ export async function startAgentHostDaemon(opts: {
     controlWs = openedControlWs;
   };
 
-  await connectControlOnce();
+  /**
+   * 建立 Control 连接。轮换可能在任意时刻中断，此时新旧两把密钥都可能是有效的那一把：
+   * 先试新的，再试旧的；旧的若在此期间恰好被取代，再试一次新的。都被拒绝才算凭证失效。
+   */
+  const connectControl = async (): Promise<void> => {
+    const { active, pendingRotation } = keyStore.load();
+    const candidates = [pendingRotation, active ?? sessionKey, pendingRotation].filter(
+      (key) => key !== null,
+    );
+    for (const [i, key] of candidates.entries()) {
+      try {
+        await connectControlOnce(key);
+        break;
+      } catch (err) {
+        if (!(err instanceof SouthConnectionClosed)) throw err;
+        if (err.closeCode === WS_CLOSE_AGENT_ALREADY_RUNNING) {
+          opts.onNotice?.({
+            code: err.reason,
+            message: "Another process is already running with this machine's credential",
+          });
+        }
+        if (err.closeCode !== WS_CLOSE_CREDENTIAL_REJECTED || !isCredentialRejection(err.reason)) {
+          throw err;
+        }
+        if (err.reason === "CREDENTIAL_REVOKED" || i === candidates.length - 1) {
+          stopForRejectedCredential(err.reason);
+          throw err;
+        }
+      }
+    }
+    if (!onDemandDataTunnel) {
+      await ensureDataWsConnected();
+    }
+  };
 
   const reconnectDelayMs = opts.reconnectDelayMs ?? 300;
   const reconnectLoopEffect = Effect.gen(function* () {
-    while (!stopping && !terminalAuthRevoked) {
+    while (!stopping && !credentialRejected) {
       const wake = yield* Queue.take(reconnectWakeQueue);
-      if (!wake || stopping || terminalAuthRevoked) break;
-      while (!stopping && !terminalAuthRevoked) {
+      if (!wake || stopping || credentialRejected) break;
+      while (!stopping && !credentialRejected) {
         const ctrlAlive = controlWs !== null && controlWs.readyState === controlWs.OPEN;
         const dataNeed = !onDemandDataTunnel;
         const dataAlive = !dataNeed || (dataWs !== null && dataWs.readyState === dataWs.OPEN);
@@ -894,16 +1080,17 @@ export async function startAgentHostDaemon(opts: {
           Math.min(2_000, controlBackoff.remainingCooldownMs(Date.now())),
         );
         yield* Effect.sleep(`${waitMs} millis`);
-        if (stopping || terminalAuthRevoked) break;
+        if (stopping || credentialRejected) break;
         const reconnExit = yield* Effect.exit(
           Effect.tryPromise({
-            try: () => connectControlOnce(),
+            try: () => connectControl(),
             catch: (e) => e,
           }),
         );
         if (reconnExit._tag === "Success") {
           break;
         }
+        controlBackoff.onRetryableFailure(Date.now());
       }
     }
   });
@@ -912,7 +1099,36 @@ export async function startAgentHostDaemon(opts: {
   // Trigger one initial worker pass in case startup recovery queued or promoted work:
   Queue.offerUnsafe(workerWakeQueue, true);
 
+  const close = async (): Promise<void> => {
+    stopping = true;
+    clearDataIdleTimer();
+    Queue.offerUnsafe(workerWakeQueue, false);
+    Queue.offerUnsafe(reconnectWakeQueue, false);
+    await runtime.runPromise(Fiber.interrupt(workerFiber));
+    await runtime.runPromise(Fiber.interrupt(reconnectFiber));
+    if (acpProvider) {
+      await acpProvider.shutdown();
+    }
+    controlWs?.close();
+    dataWs?.close();
+    await runtime.dispose();
+    try {
+      db.close();
+    } catch {
+      // already closed
+    }
+  };
+
+  try {
+    await connectControl();
+  } catch (err) {
+    await close();
+    throw err;
+  }
+
   return {
+    agentId,
+    isCredentialRejected: () => credentialRejected,
     kernel,
     acpProvider,
     workerFence,
@@ -924,8 +1140,6 @@ export async function startAgentHostDaemon(opts: {
       for (let i = 0; i < chunkCount; i++) {
         sendDataFrame({
           type: "DATA_OUTPUT_CHUNK",
-          agentId: opts.agentId,
-          accountId: opts.accountId,
           conversationId,
           runId,
           mode: "delta",
@@ -933,24 +1147,6 @@ export async function startAgentHostDaemon(opts: {
         });
       }
     },
-    close: async () => {
-      stopping = true;
-      clearDataIdleTimer();
-      Queue.offerUnsafe(workerWakeQueue, false);
-      Queue.offerUnsafe(reconnectWakeQueue, false);
-      await runtime.runPromise(Fiber.interrupt(workerFiber));
-      await runtime.runPromise(Fiber.interrupt(reconnectFiber));
-      if (acpProvider) {
-        await acpProvider.shutdown();
-      }
-      controlWs?.close();
-      dataWs?.close();
-      await runtime.dispose();
-      try {
-        db.close();
-      } catch {
-        // already closed
-      }
-    },
+    close,
   };
 }

@@ -877,7 +877,7 @@ export interface PushSignal {
   readonly conversationId: string;
   readonly convSeq: number;
   readonly pts: number;
-  readonly priority: "high_approval" | "high_failure" | "normal_completion";
+  readonly priority: "high_approval" | "high_failure" | "normal_completion" | "security_notice";
   readonly summary: string;
   readonly eventUpdatedAtMs?: number;
 }

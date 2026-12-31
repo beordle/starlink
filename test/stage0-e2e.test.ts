@@ -37,6 +37,7 @@ import {
 import {
   createTestIdentityProvider,
   isPidAlive,
+  enrollAgentHostOsProcess,
   spawnAgentHostOsProcess,
   spawnGatewayOsProcess,
   waitForCondition,
@@ -69,12 +70,17 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
     identity,
     dbPath: path.join(tmpRoot, "gateway.sqlite"),
   });
+  const agentId = await enrollAgentHostOsProcess({
+    hostBinPath: HOST_BIN,
+    dbPath: path.join(tmpRoot, "host.sqlite"),
+    gatewayUrl: gwProc.httpBaseUrl,
+    accountId: "acc-t3",
+    identity,
+  });
   const hostProc = await spawnAgentHostOsProcess({
     hostBinPath: HOST_BIN,
-    agentId: "ag-t3-peer",
-    accountId: "acc-t3",
     dbPath: path.join(tmpRoot, "host.sqlite"),
-    gatewayWsBaseUrl: gwProc.wsBaseUrl,
+    gatewayUrl: gwProc.httpBaseUrl,
     workspaceDir: tmpRoot,
     acpCommand: process.execPath,
     acpArgs: ["--no-warnings", T3_VERBATIM_MOCK_PEER],
@@ -91,7 +97,7 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
   try {
     await phoneSdk.connect();
     await phoneSdk.submitMailboxCommand({
-      agentId: "ag-t3-peer",
+      agentId,
       clientCommandId: "mk-cv-t3",
       command: {
         kind: "conversation.create",
@@ -103,7 +109,7 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
       },
     });
     await phoneSdk.submitMailboxCommand({
-      agentId: "ag-t3-peer",
+      agentId,
       clientCommandId: "turn-t3-1",
       command: {
         kind: "turn.submit",
@@ -120,12 +126,12 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
     const itemsWithCard = await waitForCondition(
       "t3code acp-mock-peer 'Read project files' permission card",
       async () => {
-        await phoneSdk.syncAgent("ag-t3-peer");
+        await phoneSdk.syncAgent(agentId);
         const conv = phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-t3");
         if (!conv || conv.maxConvSeq < 3) return [];
-        return await phoneSdk.loadTimelineRange("ag-t3-peer", "cv-t3", 1, conv.maxConvSeq);
+        return await phoneSdk.loadTimelineRange(agentId, "cv-t3", 1, conv.maxConvSeq);
       },
       (items) =>
         items.some(
@@ -140,9 +146,9 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
     const card = itemsWithCard.find(
       (it) => it.payload.kind === "interaction_card" && it.payload.state === "pending",
     )!;
-    const rendered = phoneSdk.bindApprovalTarget("ag-t3-peer", "cv-t3", card.convSeq);
+    const rendered = phoneSdk.bindApprovalTarget(agentId, "cv-t3", card.convSeq);
     await phoneSdk.approveCard({
-      agentId: "ag-t3-peer",
+      agentId,
       conversationId: "cv-t3",
       convSeq: card.convSeq,
       optionId: "allow",
@@ -154,11 +160,11 @@ test("S0-2: 3-Process E2E against t3code's verbatim unmodified `acp-mock-peer.ts
     await waitForCondition(
       "t3code acp-mock-peer completes ACP v2 prompt",
       async () => {
-        await phoneSdk.syncAgent("ag-t3-peer");
+        await phoneSdk.syncAgent(agentId);
         const conv = phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-t3")!;
-        return await phoneSdk.loadTimelineRange("ag-t3-peer", "cv-t3", 1, conv.maxConvSeq);
+        return await phoneSdk.loadTimelineRange(agentId, "cv-t3", 1, conv.maxConvSeq);
       },
       (items) =>
         items.some(
@@ -214,6 +220,13 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     dbDir: webDbDir,
   });
 
+  const agentId = await enrollAgentHostOsProcess({
+    hostBinPath: HOST_BIN,
+    dbPath: hostDbPath,
+    gatewayUrl: gwProc.httpBaseUrl,
+    accountId: "acc-starlink-1",
+    identity,
+  });
   let hostProc1: Awaited<ReturnType<typeof spawnAgentHostOsProcess>> | null = null;
   let hostProc2: Awaited<ReturnType<typeof spawnAgentHostOsProcess>> | null = null;
 
@@ -257,7 +270,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     await webSdk.connect();
 
     await phoneSdk.submitMailboxCommand({
-      agentId: "ag-macbook",
+      agentId,
       clientCommandId: "cmd-create-cv",
       command: {
         kind: "conversation.create",
@@ -269,7 +282,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
       },
     });
     await phoneSdk.submitMailboxCommand({
-      agentId: "ag-macbook",
+      agentId,
       clientCommandId: "cmd-turn-1",
       command: {
         kind: "turn.submit",
@@ -282,7 +295,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
       },
     });
     await phoneSdk.submitMailboxCommand({
-      agentId: "ag-macbook",
+      agentId,
       clientCommandId: "cmd-withdraw-me",
       command: {
         kind: "turn.submit",
@@ -295,11 +308,11 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
       },
     });
 
-    const pendingOnWeb = await webSdk.listPendingMailbox("ag-macbook");
+    const pendingOnWeb = await webSdk.listPendingMailbox(agentId);
     assert.equal(pendingOnWeb.filter((e) => e.status === "pending").length, 3);
-    assert.equal(await webSdk.cancelPendingMailbox("ag-macbook", "cmd-withdraw-me"), true);
+    assert.equal(await webSdk.cancelPendingMailbox(agentId, "cmd-withdraw-me"), true);
     const retryWithdrawn = await phoneSdk.submitMailboxCommand({
-      agentId: "ag-macbook",
+      agentId,
       clientCommandId: "cmd-withdraw-me",
       command: {
         kind: "turn.submit",
@@ -316,10 +329,8 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     // 3. Boot Host Process #1 spawning `t3StatefulAcpPeer.ts` (`effect-acp` `AcpAgent.layerStdio`)!
     hostProc1 = await spawnAgentHostOsProcess({
       hostBinPath: HOST_BIN,
-      agentId: "ag-macbook",
-      accountId: "acc-starlink-1",
       dbPath: hostDbPath,
-      gatewayWsBaseUrl: gwProc.wsBaseUrl,
+      gatewayUrl: gwProc.httpBaseUrl,
       workspaceDir: agentWorkspaceDir,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", T3_STATEFUL_ACP_PEER],
@@ -328,12 +339,12 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     const itemsWithPendingCard = await waitForCondition(
       "effect-acp pending approval card on Phone #1",
       async () => {
-        await phoneSdk.syncAgent("ag-macbook");
+        await phoneSdk.syncAgent(agentId);
         const conv = phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-steel");
         if (!conv || conv.maxConvSeq < 3) return [];
-        return await phoneSdk.loadTimelineRange("ag-macbook", "cv-steel", 1, conv.maxConvSeq);
+        return await phoneSdk.loadTimelineRange(agentId, "cv-steel", 1, conv.maxConvSeq);
       },
       (items) =>
         items.some(
@@ -346,12 +357,12 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
       (it) => it.payload.kind === "interaction_card" && it.payload.state === "pending",
     )!;
     const renderedTarget = phoneSdk.bindApprovalTarget(
-      "ag-macbook",
+      agentId,
       "cv-steel",
       pendingCard.convSeq,
     );
     await phoneSdk.approveCard({
-      agentId: "ag-macbook",
+      agentId,
       conversationId: "cv-steel",
       convSeq: pendingCard.convSeq,
       optionId: "allow_once",
@@ -362,11 +373,11 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     const completedTimeline = await waitForCondition(
       "run-1 completion via effect-acp",
       async () => {
-        await phoneSdk.syncAgent("ag-macbook");
+        await phoneSdk.syncAgent(agentId);
         const conv = phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-steel")!;
-        return await phoneSdk.loadTimelineRange("ag-macbook", "cv-steel", 1, conv.maxConvSeq);
+        return await phoneSdk.loadTimelineRange(agentId, "cv-steel", 1, conv.maxConvSeq);
       },
       (items) =>
         items.some(
@@ -385,12 +396,12 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
       ),
     );
 
-    await webSdk.syncAgent("ag-macbook");
+    await webSdk.syncAgent(agentId);
     const webConv = webSdk
       .getSnapshot()
       .conversations.find((c) => c.conversationId === "cv-steel")!;
     const webItems = await webSdk.loadTimelineRange(
-      "ag-macbook",
+      agentId,
       "cv-steel",
       1,
       webConv.maxConvSeq,
@@ -400,7 +411,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     // 4. Dual-WebSocket Head-of-Line Isolation (`512KiB` Data WSS flood vs Control RPC):
     hostProc1.sendStdinCommand("FLOOD_DATA cv-steel run-flood 16 32768");
     const t0 = performance.now();
-    await phoneSdk.listPendingMailbox("ag-macbook");
+    await phoneSdk.listPendingMailbox(agentId);
     assert.ok(performance.now() - t0 < 250);
     await waitForCondition(
       "512KiB Data WSS delivery",
@@ -411,7 +422,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
 
     // 5. Hard `kill -9` (`SIGKILL`) mid-approval -> offline Turn #3 -> Restart `recoverAfterProcessLoss` -> `session/resume`:
     await phoneSdk.submitMailboxCommand({
-      agentId: "ag-macbook",
+      agentId,
       clientCommandId: "cmd-turn-2-crash",
       command: {
         kind: "turn.submit",
@@ -427,11 +438,11 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     await waitForCondition(
       "run-2 enters waiting_interaction before SIGKILL",
       async () => {
-        await phoneSdk.syncAgent("ag-macbook");
+        await phoneSdk.syncAgent(agentId);
         const conv = phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-steel")!;
-        return await phoneSdk.loadTimelineRange("ag-macbook", "cv-steel", 1, conv.maxConvSeq);
+        return await phoneSdk.loadTimelineRange(agentId, "cv-steel", 1, conv.maxConvSeq);
       },
       (items) =>
         items.some(
@@ -450,7 +461,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
 
     // Offline Turn #3 queued while Host is dead:
     const offlineSub = await phoneSdk.submitMailboxCommand({
-      agentId: "ag-macbook",
+      agentId,
       clientCommandId: "cmd-turn-3-resume",
       command: {
         kind: "turn.submit",
@@ -467,10 +478,8 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     // Respawn Host #2B on the same `host.sqlite` WAL & `agentWorkspaceDir`:
     hostProc2 = await spawnAgentHostOsProcess({
       hostBinPath: HOST_BIN,
-      agentId: "ag-macbook",
-      accountId: "acc-starlink-1",
       dbPath: hostDbPath,
-      gatewayWsBaseUrl: gwProc.wsBaseUrl,
+      gatewayUrl: gwProc.httpBaseUrl,
       workspaceDir: agentWorkspaceDir,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", T3_STATEFUL_ACP_PEER],
@@ -479,7 +488,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     const heldConv = await waitForCondition(
       "queueHeld=true after SIGKILL recovery",
       async () => {
-        await phoneSdk.syncAgent("ag-macbook");
+        await phoneSdk.syncAgent(agentId);
         return phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-steel");
@@ -489,10 +498,10 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     );
     assert.equal(heldConv?.queueHeld, true);
 
-    const scope = await phoneSdk.fetchRecoveryScope("ag-macbook", "cv-steel");
+    const scope = await phoneSdk.fetchRecoveryScope(agentId, "cv-steel");
     assert.deepEqual(scope.blockingAttemptIds, ["run-2:att1"]);
     await phoneSdk.resumeHeldQueue({
-      agentId: "ag-macbook",
+      agentId,
       conversationId: "cv-steel",
       commandId: "cmd-resume-held",
       expectedRecovery: scope,
@@ -501,11 +510,11 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
     const finalItems = await waitForCondition(
       "run-3 completes via effect-acp session/resume",
       async () => {
-        await phoneSdk.syncAgent("ag-macbook");
+        await phoneSdk.syncAgent(agentId);
         const conv = phoneSdk
           .getSnapshot()
           .conversations.find((c) => c.conversationId === "cv-steel")!;
-        return await phoneSdk.loadTimelineRange("ag-macbook", "cv-steel", 1, conv.maxConvSeq);
+        return await phoneSdk.loadTimelineRange(agentId, "cv-steel", 1, conv.maxConvSeq);
       },
       (items) =>
         items.some(

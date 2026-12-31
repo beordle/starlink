@@ -5,12 +5,13 @@
  * 10s one-time `wsTicket` `GETDEL`) with:
  * - `POST /v1/ws-tickets` (Bearer access token) -> issues short-lived single-use `wsTicket`
  * - `WS /northbound?ticket=...` -> Client multiplexed RPCs + real-time `NOTIFY_DATA` / `MAILBOX_UPDATED`
+ * - `/v1/agent-enrollments*`, `DELETE /v1/agents/{agentId}` -> 宿主机配对与解绑（规范 §6.6）
  * - `WS /southbound/control` -> Agent Control WSS (per-conversation Mailbox ordering, online approvals,
  *   disconnect -> `dispatched_unconfirmed` reconciliation)
  * - `WS /southbound/data` -> Physically isolated Agent Data WSS (`OUTPUT_STREAM_FRAME` bypass streaming,
  *   zero head-of-line blocking against Control WSS!)
  */
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { URL } from "node:url";
@@ -25,13 +26,14 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Scope from "effect/Scope";
 
 import {
+  AGENT_JWS_TYPE,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   WS_CLOSE_AUTH_EXPIRED,
   assertRoutingIdentifierBounds,
   assertScope,
+  gatewayAudience,
   requiredScopeForRpc,
-  type AgentAuthorityLease,
   type AuthRefreshResult,
   type ClientPrincipal,
   type ClientScope,
@@ -56,6 +58,10 @@ import {
   PodMemoryBudget,
   TunnelBackoffController,
 } from "@starlink/tunnel-forward";
+import { EnrollmentService } from "./agentEnrollment.ts";
+import { makeAgentHttpApi } from "./agentHttpApi.ts";
+import type { CredentialEnded } from "./agentRegistry.ts";
+import { invalidProof, verifySelfSignedJws } from "./agentSignatures.ts";
 import { authHttpStatus, authenticateBearer, type ClientAuthenticator } from "./clientAuth.ts";
 import {
   StatelessAgentGateway,
@@ -63,13 +69,26 @@ import {
   type ConnectedDeviceSession,
 } from "./kernel.ts";
 import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
+import { SourceRateLimiter } from "./sourceRateLimiter.ts";
+import { closeSouthSocket, startSouthHandshake, type SouthIdentity } from "./southHandshake.ts";
 
 /** `setTimeout` 的上限，超过会立即触发。 */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/** 凭证失效事件可能丢失（例如发生在别的 Pod）；定期复核保证最迟这么久断开。 */
+const CREDENTIAL_RECHECK_MS = 30_000;
+/** 判断持有同一凭证的旧进程是否仍在运行时，等待其应答的时间。 */
+const TAKEOVER_PROBE_MS = 2_000;
+const MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE = 600;
+
 interface RemoteAgentControlSession {
   readonly agentId: string;
   readonly accountId: string;
+  /** 连接内轮换密钥时更新。 */
+  credentialId: string;
+  /** 本连接握手时下发的 `nonce`，轮换新密钥时复用。 */
+  readonly handshakeNonce: string;
+  readonly livenessProbes: Map<string, () => void>;
   readonly connId: string;
   readonly workerBootId: string;
   readonly workerConnSeq: number;
@@ -113,6 +132,9 @@ interface PendingGatewayHttpEndpointStream {
   >;
 }
 
+type SouthHello = Extract<SouthboundControlHostToGatewayFrame, { type: "SOUTH_HELLO" }>;
+type DataHello = Extract<SouthboundDataFrame, { type: "DATA_HELLO" }>;
+
 function toWireError(err: unknown): WireErrorPayload {
   if (err instanceof ProtocolInvariantError) {
     return { code: err.code, message: err.message, retryable: err.retryable };
@@ -136,7 +158,6 @@ export interface LiveGatewayServerHandle {
   readonly securityGate: ByomSecurityGate;
   readonly podDrain: PodDrainStateMachine;
   readonly initiatePodDrain: (nowMs?: number) => ReturnType<PodDrainStateMachine["initiateDrain"]>;
-  readonly acquireLeaseForAgent: (accountId: string, agentId: string) => AgentAuthorityLease;
   readonly revokeAgent: (
     accountId: string,
     agentId: string,
@@ -158,9 +179,12 @@ export async function startLiveGatewayServer(opts: {
   readonly clusterId?: string;
   readonly gatewayId?: string;
   readonly bootId?: string;
-  /** 南向拨号票据的签名密钥；多副本部署必须显式配置同一个值，缺省为本进程随机生成。 */
-  readonly dialSecret?: string;
-  readonly requireDialTickets?: boolean;
+  /** 宿主机配置的网关地址，即签名的受众。缺省为本机监听地址，只适合本机调试。 */
+  readonly publicUrl?: string;
+  /** 仅当前面有可信代理时开启：以它追加的最后一项 `X-Forwarded-For` 作为来源地址。 */
+  readonly trustForwardedFor?: boolean;
+  readonly cellRoutingChar?: string;
+  readonly credentialRecheckMs?: number;
   readonly southHeartbeatIntervalMs?: number;
   readonly forwardIdleCloseMs?: number;
   readonly endpointDialBudgetMs?: number;
@@ -169,7 +193,6 @@ export async function startLiveGatewayServer(opts: {
   const clusterId = opts.clusterId ?? "cell-local-1";
   const gatewayId = opts.gatewayId ?? "gw-1";
   const gatewayBootId = opts.bootId ?? `gboot_${randomUUID()}`;
-  const requireDialTickets = opts.requireDialTickets ?? false;
   const southHeartbeatIntervalMs = opts.southHeartbeatIntervalMs ?? 20_000;
   const forwardIdleCloseMs = opts.forwardIdleCloseMs ?? 60_000;
   const endpointDialBudgetMs = opts.endpointDialBudgetMs ?? 5_000;
@@ -180,7 +203,7 @@ export async function startLiveGatewayServer(opts: {
   }
   const kernel = new StatelessAgentGateway(db);
   const directory = new MultiClusterDirectory();
-  const securityGate = new ByomSecurityGate(opts.dialSecret ?? randomBytes(32).toString("hex"));
+  const securityGate = new ByomSecurityGate();
   const podDrain = new PodDrainStateMachine();
   const podMemoryBudget = new PodMemoryBudget();
 
@@ -197,7 +220,7 @@ export async function startLiveGatewayServer(opts: {
   const runtime = ManagedRuntime.make(Layer.empty);
 
   const controlSessions = new Map<string, RemoteAgentControlSession>();
-  const dataSocketsByAgent = new Map<string, Set<WebSocket>>();
+  const dataSocketsByAgent = new Map<string, Map<WebSocket, { credentialId: string }>>();
   const activeForwardHandleByAgent = new Map<string, ActiveForwardTunnelHandle>();
   const pendingForwardDialByAgent = new Map<
     string,
@@ -242,13 +265,6 @@ export async function startLiveGatewayServer(opts: {
               ProtocolInvariantError
             >();
             pendingForwardDialByAgent.set(agentId, waitDef);
-            const dialTicket = securityGate.issueDialTicket({
-              accountId: ctrl.accountId,
-              agentId,
-              targetClusterId: clusterId,
-              pool: "forward",
-              nowMs: Date.now(),
-            });
             const reqId = `fwd_dial_${agentId}_${attemptEpoch}`;
             if (ctrl.ws.readyState === ctrl.ws.OPEN) {
               ctrl.ws.send(
@@ -258,7 +274,6 @@ export async function startLiveGatewayServer(opts: {
                   requestId: reqId,
                   targetClusterId: clusterId,
                   deadlineMs: Date.now() + endpointDialBudgetMs,
-                  dialTicket,
                 } satisfies SouthboundControlGatewayToHostFrame),
               );
             }
@@ -289,51 +304,102 @@ export async function startLiveGatewayServer(opts: {
     return pool;
   };
 
-  // B10 Fix: Immediately terminate all live Southbound Control & Data WebSockets, fail pending RPCs,
-  // and abort any in-flight Endpoint HTTP streams whenever `kernel.revokeAgentCredential` is invoked!
-  kernel.setOnAgentRevoked((revokedAgentId) => {
-    const ctrl = controlSessions.get(revokedAgentId);
-    if (ctrl) {
-      controlSessions.delete(revokedAgentId);
-      if (ctrl.heartbeatTimer) {
-        clearInterval(ctrl.heartbeatTimer);
-        ctrl.heartbeatTimer = null;
-      }
-      ctrl.handle.active = false;
-      for (const d of ctrl.pendingRpcs.values()) {
-        Effect.runSync(
-          Deferred.fail(
-            d,
-            new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent credential revoked", false),
-          ),
-        );
-      }
-      ctrl.pendingRpcs.clear();
-      ctrl.ws.close(1008, "CREDENTIAL_REVOKED");
+  const failPendingRpcs = (
+    session: RemoteAgentControlSession,
+    err: ProtocolInvariantError,
+  ): void => {
+    for (const d of session.pendingRpcs.values()) {
+      Effect.runSync(Deferred.fail(d, err));
     }
-    for (const [sid, st] of [...pendingEndpointStreams.entries()]) {
-      if (st.agentId === revokedAgentId) {
-        pendingEndpointStreams.delete(sid);
-        Effect.runSync(
-          Deferred.fail(
-            st.doneDeferred,
-            new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent credential revoked", false),
-          ),
-        );
-      }
+    session.pendingRpcs.clear();
+  };
+
+  const retireControlSession = (
+    session: RemoteAgentControlSession,
+    err: ProtocolInvariantError,
+  ): void => {
+    if (session.heartbeatTimer) {
+      clearInterval(session.heartbeatTimer);
+      session.heartbeatTimer = null;
     }
-    const fwdHandle = activeForwardHandleByAgent.get(revokedAgentId);
-    if (fwdHandle) {
-      activeForwardHandleByAgent.delete(revokedAgentId);
+    session.handle.active = false;
+    failPendingRpcs(session, err);
+  };
+
+  /** 凭证失效后立即断开仍在使用它的两种连接，并中止在途的 Endpoint 流（B10）。 */
+  const disconnectCredential = ({ agentId, credentialId, reason }: CredentialEnded): void => {
+    const err = new ProtocolInvariantError(reason, "Agent credential is no longer valid", false);
+    const ctrl = controlSessions.get(agentId);
+    if (ctrl?.credentialId === credentialId) {
+      controlSessions.delete(agentId);
+      retireControlSession(ctrl, err);
+      kernel.disconnectAgent(agentId, ctrl.handle.connectionGeneration);
+      closeSouthSocket(ctrl.ws, err);
     }
-    const dataSet = dataSocketsByAgent.get(revokedAgentId);
-    if (dataSet) {
-      dataSocketsByAgent.delete(revokedAgentId);
-      for (const dws of dataSet) {
-        dws.close(1008, "CREDENTIAL_REVOKED");
+    const sockets = dataSocketsByAgent.get(agentId);
+    for (const [ws, binding] of sockets ?? []) {
+      if (binding.credentialId !== credentialId) continue;
+      sockets!.delete(ws);
+      if (activeForwardHandleByAgent.get(agentId)?.ws === ws) {
+        activeForwardHandleByAgent.delete(agentId);
+        for (const [sid, st] of [...pendingEndpointStreams.entries()]) {
+          if (st.agentId === agentId) {
+            pendingEndpointStreams.delete(sid);
+            Effect.runSync(Deferred.fail(st.doneDeferred, err));
+          }
+        }
       }
+      closeSouthSocket(ws, err);
+    }
+    securityGate.recordAudit(`DISCONNECT agent=${agentId} credential=${credentialId} reason=${reason}`);
+  };
+  kernel.registry.setOnCredentialEnded((ended) => {
+    if (ended.rotatedTo === undefined) {
+      disconnectCredential(ended);
+      return;
+    }
+    const bindings = [
+      controlSessions.get(ended.agentId),
+      ...(dataSocketsByAgent.get(ended.agentId)?.values() ?? []),
+    ];
+    for (const binding of bindings) {
+      if (binding?.credentialId === ended.credentialId) binding.credentialId = ended.rotatedTo;
     }
   });
+
+  const recheckCredentials = (): void => {
+    const inUse = new Map<string, string>();
+    for (const s of controlSessions.values()) inUse.set(s.credentialId, s.agentId);
+    for (const [agentId, sockets] of dataSocketsByAgent) {
+      for (const { credentialId } of sockets.values()) inUse.set(credentialId, agentId);
+    }
+    for (const [credentialId, agentId] of inUse) {
+      try {
+        kernel.registry.requireActiveCredential(credentialId);
+      } catch (err) {
+        // 控制面暂不可用时保留连接，下次再查。
+        if (!(err instanceof ProtocolInvariantError)) return;
+        disconnectCredential({
+          agentId,
+          credentialId,
+          reason: err.code as CredentialEnded["reason"],
+        });
+      }
+    }
+  };
+  const recheckTimer = setInterval(recheckCredentials, opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS);
+  recheckTimer.unref?.();
+
+  const southUpgrades = new SourceRateLimiter({
+    limit: MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE,
+    windowMs: 60_000,
+  });
+  const sourceAddress = (req: http.IncomingMessage): string => {
+    const forwarded = opts.trustForwardedFor
+      ? String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1)?.trim()
+      : undefined;
+    return forwarded || (req.socket.remoteAddress ?? "unknown");
+  };
 
   const sendJson = (ws: WebSocket, frame: unknown): void => {
     if (ws.readyState === ws.OPEN) {
@@ -626,8 +692,6 @@ export async function startLiveGatewayServer(opts: {
             type: "FWD_STREAM_OPEN",
             streamId,
             requestId,
-            accountId: precheck.ownerAccountId,
-            agentId: precheck.agentId,
             mode: "endpoint_http",
             expectedWorkerConnSeq: handle.workerConnSeq,
             remainingBudgetMs: endpointDialBudgetMs,
@@ -801,6 +865,33 @@ export async function startLiveGatewayServer(opts: {
     });
   };
 
+  /** 监听成功后确定；在此之前不会有请求到达。 */
+  let audience = "";
+  const agentApi = makeAgentHttpApi({
+    enrollments: new EnrollmentService({
+      registry: kernel.registry,
+      cellRoutingChar: opts.cellRoutingChar,
+    }),
+    audience: () => audience,
+    sourceAddress,
+    withPrincipal,
+    unbindAgent: (accountId, agentId) => void kernel.revokeAgentCredential(accountId, agentId),
+    onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
+      kernel.onPushSignals([
+        {
+          pushId: `enrolled:${credentialId}`,
+          accountId,
+          agentId,
+          conversationId: "",
+          convSeq: 0,
+          pts: 0,
+          priority: "security_notice",
+          summary: `新机器已接入：${displayName}`,
+        },
+      ]),
+    audit: (line) => securityGate.recordAudit(line),
+  });
+
   const httpServer = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
@@ -826,9 +917,510 @@ export async function startLiveGatewayServer(opts: {
       return;
     }
 
+    if (agentApi(req, res, reqUrl.pathname)) return;
+
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Not Found" }));
   });
+
+  /** 同一凭证的旧进程若仍在运行，则保留旧连接；没有应答才由新进程接管。 */
+  const assertNoOtherProcessRunning = async (identity: SouthIdentity): Promise<void> => {
+    for (;;) {
+      const current = controlSessions.get(identity.agentId);
+      if (
+        !current ||
+        current.workerBootId === identity.workerBootId ||
+        current.ws.readyState !== current.ws.OPEN
+      ) {
+        return;
+      }
+      const nonce = `probe_${randomUUID()}`;
+      const alive = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), TAKEOVER_PROBE_MS);
+        current.livenessProbes.set(nonce, () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+        sendJson(current.ws, {
+          type: "SOUTH_PING",
+          nonce,
+          serverNowMs: Date.now(),
+        } satisfies SouthboundControlGatewayToHostFrame);
+      });
+      current.livenessProbes.delete(nonce);
+      if (alive) {
+        throw new ProtocolInvariantError(
+          "AGENT_ALREADY_RUNNING",
+          "Another process is running with the same credential",
+          true,
+        );
+      }
+      // 等待期间可能又有别的进程接管，须对新的持有者重新判断。
+      if (controlSessions.get(identity.agentId) === current) return;
+    }
+  };
+
+  const rotateSessionCredential = async (
+    session: RemoteAgentControlSession,
+    proof: string,
+  ): Promise<void> => {
+    const next = await verifySelfSignedJws(proof, { type: AGENT_JWS_TYPE.rotation, audience });
+    if (
+      next.payload["nonce"] !== session.handshakeNonce ||
+      next.payload["agentId"] !== session.agentId
+    ) {
+      throw invalidProof();
+    }
+    // 连接已被取代时放弃：宿主机会在新连接上重新决定使用哪把密钥。
+    if (controlSessions.get(session.agentId) !== session || session.ws.readyState !== session.ws.OPEN) {
+      return;
+    }
+    kernel.registry.rotateCredential({
+      agentId: session.agentId,
+      currentCredentialId: session.credentialId,
+      nextCredentialId: next.credentialId,
+      nextPublicKeyJwk: next.publicKeyJwk,
+      nowMs: Date.now(),
+    });
+    securityGate.recordAudit(`ACCEPT rotate agent=${session.agentId} credential=${next.credentialId}`);
+    sendJson(session.ws, {
+      type: "SOUTH_CREDENTIAL_ROTATED",
+      credentialId: next.credentialId,
+    } satisfies SouthboundControlGatewayToHostFrame);
+  };
+
+  const openControlSession = async (
+    ws: WebSocket,
+    identity: SouthIdentity,
+    hello: SouthHello,
+    handshakeNonce: string,
+  ): Promise<void> => {
+    await assertNoOtherProcessRunning(identity);
+    if (ws.readyState !== ws.OPEN) return;
+    const { agentId, accountId, workerBootId } = identity;
+    const { authorityEpoch } = kernel.registry.acquireLease(identity);
+    const handle: AgentConnectionHandle = kernel.connectAgent({
+      agentId,
+      accountId,
+      eventLogId: hello.eventLogId,
+      headPts: hello.headPts,
+      hasPendingApprovals: hello.hasPendingApprovals,
+    });
+
+    const prev = controlSessions.get(agentId);
+    if (prev && prev.ws !== ws) {
+      retireControlSession(
+        prev,
+        new ProtocolInvariantError(
+          "AGENT_TRANSPORT_INTERRUPTED",
+          "Superseded by newer southbound connection",
+          true,
+        ),
+      );
+      prev.ws.close();
+    }
+
+    const connId = `sctrl_${++nextSouthConnSeq}`;
+    const workerConnSeq = hello.workerConnSeq ?? handle.connectionGeneration;
+
+    directory.registerWorkerRoute({
+      clusterId,
+      pool: "control",
+      accountId,
+      agentId,
+      gatewayId,
+      bootId: gatewayBootId,
+      connId,
+      workerBootId,
+      workerConnSeq,
+      registeredAtMs: Date.now(),
+    });
+    podDrain.registerConnection(connId, agentId);
+
+    const heartbeat = new BidirectionalHeartbeatMonitor({
+      periodBaseMs: southHeartbeatIntervalMs,
+    });
+    const hbTimer =
+      southHeartbeatIntervalMs > 0
+        ? setInterval(() => {
+            if (ws.readyState !== ws.OPEN) return;
+            if (blackholedSouthControlAgents.has(agentId)) {
+              // Simulated half-open TCP blackhole (`VF10`): probe fires into blackhole & counts missed Pong!
+              const step = heartbeat.stepProbeTick();
+              if (step.status === "dead_half_open") {
+                ws.terminate();
+              }
+              return;
+            }
+            const step = heartbeat.stepProbeTick();
+            if (step.status === "dead_half_open") {
+              ws.terminate();
+              return;
+            }
+            sendJson(ws, {
+              type: "SOUTH_PING",
+              nonce: step.nonce,
+              serverNowMs: Date.now(),
+            } satisfies SouthboundControlGatewayToHostFrame);
+          }, southHeartbeatIntervalMs)
+        : null;
+    hbTimer?.unref?.();
+
+    const session: RemoteAgentControlSession = {
+      agentId,
+      accountId,
+      credentialId: identity.credentialId,
+      handshakeNonce,
+      livenessProbes: new Map(),
+      connId,
+      workerBootId,
+      workerConnSeq,
+      ws,
+      handle,
+      heartbeat,
+      heartbeatTimer: hbTimer,
+      pendingRpcs: new Map(),
+    };
+    controlSessions.set(agentId, session);
+
+    ws.on("message", (raw) => {
+      let frame: SouthboundControlHostToGatewayFrame;
+      try {
+        frame = JSON.parse(String(raw)) as SouthboundControlHostToGatewayFrame;
+      } catch {
+        ws.close(1007, "MALFORMED_JSON");
+        return;
+      }
+      if (!frame || typeof frame !== "object" || !("type" in frame)) {
+        ws.close(1007, "INVALID_FRAME");
+        return;
+      }
+
+      if (blackholedSouthControlAgents.has(session.agentId)) {
+        // Simulated half-open TCP blackhole (`VF10`): packets sent by Host never reach Gateway application layer!
+        return;
+      }
+
+      if (frame.type === "SOUTH_PONG") {
+        // ZERO Redis writes on heartbeat Pong (`Starlink-Forward` §5 / `VF6`)!
+        session.livenessProbes.get(frame.nonce)?.();
+        session.heartbeat.receivePong(frame.nonce);
+        return;
+      }
+
+      if (frame.type === "SOUTH_CREDENTIAL_ROTATE") {
+        void rotateSessionCredential(session, frame.proof).catch((err) =>
+          closeSouthSocket(ws, err),
+        );
+        return;
+      }
+
+      if (frame.type === "SOUTH_COMMITTED_BATCH") {
+        kernel.onCommittedBatch({
+          agentId: session.agentId,
+          accountId: session.accountId,
+          connectionGeneration: session.handle.connectionGeneration,
+          eventLogId: frame.eventLogId,
+          prevPts: frame.prevPts,
+          batch: frame.batch,
+          hasPendingApprovals: frame.hasPendingApprovals,
+        });
+        sendJson(ws, {
+          type: "SOUTH_PUB_ACK",
+          ackedPts: frame.batch.pts,
+        } satisfies SouthboundControlGatewayToHostFrame);
+        return;
+      }
+
+      if (frame.type === "SOUTH_PUSH_SIGNALS") {
+        if (!Array.isArray(frame.signals)) {
+          ws.close(1008, "INVALID_FRAME");
+          return;
+        }
+        // 归属由连接决定，帧里自报的一律覆盖（B17）。
+        kernel.onPushSignals(frame.signals.map((signal) => ({ ...signal, agentId, accountId })));
+        sendJson(ws, {
+          type: "SOUTH_PUB_ACK",
+          ackedPushIds: frame.signals.map((s) => s.pushId),
+        } satisfies SouthboundControlGatewayToHostFrame);
+        return;
+      }
+
+      if (frame.type === "SOUTH_RPC_RES") {
+        const pending = session.pendingRpcs.get(frame.rpcId);
+        if (!pending) return;
+        session.pendingRpcs.delete(frame.rpcId);
+        const updater = (
+          session.handle as AgentConnectionHandle & {
+            __updateSyncMeta?: (logId: string, pts: number) => void;
+          }
+        ).__updateSyncMeta;
+        updater?.(frame.hostEventLogId, session.handle.headPts);
+
+        if (frame.ok) {
+          Effect.runSync(
+            Deferred.succeed(pending, {
+              hostEventLogId: frame.hostEventLogId,
+              result: frame.result,
+            }),
+          );
+        } else {
+          Effect.runSync(
+            Deferred.fail(
+              pending,
+              new ProtocolInvariantError(
+                frame.error.code,
+                frame.error.message,
+                frame.error.retryable,
+              ),
+            ),
+          );
+        }
+      }
+    });
+
+    ws.on("close", () => {
+      retireControlSession(
+        session,
+        new ProtocolInvariantError(
+          "AGENT_TRANSPORT_INTERRUPTED",
+          `Agent ${agentId} southbound control socket closed mid-RPC`,
+          true,
+        ),
+      );
+      directory.unregisterWorkerRouteCas({
+        pool: "control",
+        agentId,
+        expectedGatewayId: gatewayId,
+        expectedBootId: gatewayBootId,
+        expectedConnId: connId,
+      });
+      if (controlSessions.get(agentId) === session) {
+        controlSessions.delete(agentId);
+      }
+      kernel.disconnectAgent(agentId, handle.connectionGeneration);
+    });
+
+    const welcome: SouthboundControlGatewayToHostFrame = {
+      type: "SOUTH_WELCOME",
+      connectionGeneration: handle.connectionGeneration,
+      authorityEpoch,
+      serverNowMs: Date.now(),
+      gatewayId,
+      bootId: gatewayBootId,
+      connId,
+    };
+    sendJson(ws, welcome);
+
+    void runtime.runPromise(dispatcher.dispatchReady(agentId)).catch(() => {});
+  };
+
+  const openDataTunnel = (ws: WebSocket, identity: SouthIdentity, hello: DataHello): void => {
+    const { agentId, accountId, credentialId, workerBootId } = identity;
+    kernel.registry.requireLeaseHolder(credentialId, workerBootId);
+
+    const dataConnId = `sfwd_${++nextSouthConnSeq}`;
+    const workerConnSeq = hello.workerConnSeq ?? 1;
+    const fwdHandle: ActiveForwardTunnelHandle = {
+      agentId,
+      accountId,
+      connId: dataConnId,
+      workerBootId,
+      workerConnSeq,
+      ws,
+      mux: new FourTierStreamMux({ podBudget: podMemoryBudget }),
+    };
+    activeForwardHandleByAgent.set(agentId, fwdHandle);
+    directory.registerWorkerRoute({
+      clusterId,
+      pool: "forward",
+      accountId,
+      agentId,
+      gatewayId,
+      bootId: gatewayBootId,
+      connId: dataConnId,
+      workerBootId,
+      workerConnSeq,
+      registeredAtMs: Date.now(),
+    });
+    podDrain.registerConnection(dataConnId, agentId);
+
+    let dset = dataSocketsByAgent.get(agentId);
+    if (!dset) {
+      dset = new Map();
+      dataSocketsByAgent.set(agentId, dset);
+    }
+    dset.set(ws, { credentialId: identity.credentialId });
+
+    sendJson(ws, {
+      type: "DATA_WELCOME",
+      connId: dataConnId,
+      gatewayId,
+      bootId: gatewayBootId,
+      serverNowMs: Date.now(),
+    } satisfies SouthboundDataFrame);
+
+    const waiter = pendingForwardDialByAgent.get(agentId);
+    if (waiter) {
+      pendingForwardDialByAgent.delete(agentId);
+      Effect.runSync(Deferred.succeed(waiter, fwdHandle));
+    }
+
+    ws.once("close", () => {
+      dset?.delete(ws);
+      directory.unregisterWorkerRouteCas({
+        pool: "forward",
+        agentId,
+        expectedGatewayId: gatewayId,
+        expectedBootId: gatewayBootId,
+        expectedConnId: dataConnId,
+      });
+      if (activeForwardHandleByAgent.get(agentId) === fwdHandle) {
+        activeForwardHandleByAgent.delete(agentId);
+      }
+      const pool = forwardPoolsByAgent.get(agentId);
+      if (pool) {
+        void runtime
+          .runPromise(pool.invalidateBrokenTunnel(fwdHandle, Date.now()))
+          .catch(() => {});
+      }
+      // Zero auto-replay on transport break (`Starlink-Forward` §4 / `VF4`):
+      const brokenOutcomes = fwdHandle.mux.abortEntireTunnelOnTransportBreakSync();
+      for (const b of brokenOutcomes) {
+        const pendingSt = pendingEndpointStreams.get(b.streamId);
+        if (pendingSt) {
+          pendingEndpointStreams.delete(b.streamId);
+          Effect.runSync(
+            Deferred.fail(
+              pendingSt.doneDeferred,
+              new ProtocolInvariantError(
+                b.status,
+                `Forward tunnel broke (${b.status}, autoReplayed=${b.autoReplayed})`,
+                false,
+              ),
+            ),
+          );
+        }
+      }
+      // Also fail any streams waiting for response on this agent whose mux already drained request bytes:
+      for (const [sid, st] of [...pendingEndpointStreams.entries()]) {
+        if (st.agentId === agentId) {
+          pendingEndpointStreams.delete(sid);
+          Effect.runSync(
+            Deferred.fail(
+              st.doneDeferred,
+              new ProtocolInvariantError(
+                "STREAM_INTERRUPTED",
+                "Forward tunnel closed mid-response; zero auto-replay enforced",
+                false,
+              ),
+            ),
+          );
+        }
+      }
+    });
+
+    ws.on("message", (raw) => {
+      let frame: SouthboundDataFrame;
+      try {
+        frame = JSON.parse(String(raw)) as SouthboundDataFrame;
+      } catch {
+        ws.close(1007, "MALFORMED_JSON");
+        return;
+      }
+      if (!frame || typeof frame !== "object" || !("type" in frame)) {
+        ws.close(1007, "INVALID_FRAME");
+        return;
+      }
+
+      if (frame.type === "FWD_PONG") {
+        return;
+      }
+
+      if (frame.type === "FWD_STREAM_OPEN_OK") {
+        const st = pendingEndpointStreams.get(frame.streamId);
+        if (!st || st.agentId !== agentId) return;
+        st.openConfirmed = true;
+        st.httpStatus = frame.httpStatus ?? 200;
+        st.contentType = frame.contentType ?? "application/octet-stream";
+        st.headers = frame.headers ?? {};
+        fwdHandle.mux.confirmOpenOkSync(frame.streamId, Date.now());
+        return;
+      }
+
+      if (frame.type === "FWD_STREAM_OPEN_ERR") {
+        const st = pendingEndpointStreams.get(frame.streamId);
+        if (!st || st.agentId !== agentId) return;
+        pendingEndpointStreams.delete(frame.streamId);
+        Effect.runSync(
+          Deferred.fail(
+            st.doneDeferred,
+            new ProtocolInvariantError(
+              frame.code,
+              frame.message,
+              frame.code === "STALE_ROUTE",
+            ),
+          ),
+        );
+        return;
+      }
+
+      if (frame.type === "FWD_STREAM_DATA") {
+        const st = pendingEndpointStreams.get(frame.streamId);
+        if (!st || st.agentId !== agentId) return;
+        st.responseChunks.push(Buffer.from(frame.payloadBase64, "base64"));
+        return;
+      }
+
+      if (frame.type === "FWD_STREAM_EOF") {
+        const st = pendingEndpointStreams.get(frame.streamId);
+        if (!st || st.agentId !== agentId) return;
+        pendingEndpointStreams.delete(frame.streamId);
+        Effect.runSync(
+          Deferred.succeed(st.doneDeferred, {
+            status: st.httpStatus,
+            contentType: st.contentType,
+            headers: st.headers,
+            body: Buffer.concat(st.responseChunks),
+          }),
+        );
+        return;
+      }
+
+      if (frame.type === "FWD_STREAM_RST") {
+        const st = pendingEndpointStreams.get(frame.streamId);
+        if (!st || st.agentId !== agentId) return;
+        pendingEndpointStreams.delete(frame.streamId);
+        Effect.runSync(
+          Deferred.fail(
+            st.doneDeferred,
+            new ProtocolInvariantError(frame.code, frame.message, false),
+          ),
+        );
+        return;
+      }
+
+      if (frame.type === "DATA_OUTPUT_CHUNK") {
+        // 只有仍持有 Control 连接的 Agent 才能输出（B8、B10）。
+        if (!controlSessions.get(agentId)?.handle.active) return;
+        const targets = northboundSocketsByAccount.get(accountId);
+        if (!targets) return;
+        const outFrame: NorthboundDownlinkFrame = {
+          type: "OUTPUT_STREAM_FRAME",
+          agentId,
+          conversationId: frame.conversationId,
+          runId: frame.runId,
+          mode: frame.mode,
+          chunk: frame.chunk,
+        };
+        for (const clientWs of targets) {
+          if (!blackholedNorthboundSockets.has(clientWs)) {
+            sendJson(clientWs, outFrame);
+          }
+        }
+      }
+    });
+  };
 
   httpServer.on("upgrade", (req, socket, head) => {
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -1177,6 +1769,17 @@ export async function startLiveGatewayServer(opts: {
       return;
     }
 
+    if (
+      reqUrl.pathname.startsWith("/southbound/") &&
+      !southUpgrades.tryAcquire(sourceAddress(req), Date.now())
+    ) {
+      socket.write(
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",
+      );
+      socket.destroy();
+      return;
+    }
+
     if (reqUrl.pathname === "/southbound/control") {
       if (podDrain.isDraining) {
         podDrain.registerConnection(`draining_rej_${++nextSouthConnSeq}`, "draining");
@@ -1189,281 +1792,17 @@ export async function startLiveGatewayServer(opts: {
 
       wssSouthControl.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
-        let activeSession: RemoteAgentControlSession | null = null;
-
-        ws.on("message", (raw) => {
-          let frame: SouthboundControlHostToGatewayFrame;
-          try {
-            frame = JSON.parse(String(raw)) as SouthboundControlHostToGatewayFrame;
-          } catch {
-            ws.close(1007, "MALFORMED_JSON");
-            return;
-          }
-          if (!frame || typeof frame !== "object" || !("type" in frame)) {
-            ws.close(1007, "INVALID_FRAME");
-            return;
-          }
-
-          if (frame.type === "SOUTH_HELLO") {
-            if (requireDialTickets || frame.dialTicket !== undefined) {
-              try {
-                securityGate.verifyAndConsumeDialTicket({
-                  ticket: frame.dialTicket ?? "",
-                  expectedClusterId: clusterId,
-                  expectedPool: "control",
-                  claimedAccountId: frame.accountId,
-                  claimedAgentId: frame.agentId,
-                  nowMs: Date.now(),
-                });
-              } catch (err) {
-                const code =
-                  err instanceof ProtocolInvariantError ? err.code : "DIAL_TICKET_INVALID";
-                ws.close(1008, code);
-                return;
-              }
-            }
-
-            let handle: AgentConnectionHandle;
-            try {
-              handle = kernel.connectAgent({
-                agentId: frame.agentId,
-                accountId: frame.accountId,
-                eventLogId: frame.eventLogId,
-                headPts: frame.headPts,
-                hasPendingApprovals: frame.hasPendingApprovals,
-              });
-            } catch (err) {
-              const code = err instanceof ProtocolInvariantError ? err.code : "SOUTH_AUTH_FAILED";
-              ws.close(1008, code);
-              return;
-            }
-
-            const prev = controlSessions.get(frame.agentId);
-            if (prev && prev.ws !== ws) {
-              if (prev.heartbeatTimer) {
-                clearInterval(prev.heartbeatTimer);
-                prev.heartbeatTimer = null;
-              }
-              for (const d of prev.pendingRpcs.values()) {
-                Effect.runSync(
-                  Deferred.fail(
-                    d,
-                    new ProtocolInvariantError(
-                      "AGENT_TRANSPORT_INTERRUPTED",
-                      "Superseded by newer southbound connection",
-                      true,
-                    ),
-                  ),
-                );
-              }
-              prev.pendingRpcs.clear();
-              prev.ws.close();
-            }
-
-            const connId = `sctrl_${++nextSouthConnSeq}`;
-            const workerBootId = frame.workerBootId ?? `wboot_${frame.agentId}`;
-            const workerConnSeq = frame.workerConnSeq ?? handle.connectionGeneration;
-
-            directory.registerWorkerRoute({
-              clusterId,
-              pool: "control",
-              accountId: frame.accountId,
-              agentId: frame.agentId,
-              gatewayId,
-              bootId: gatewayBootId,
-              connId,
-              workerBootId,
-              workerConnSeq,
-              registeredAtMs: Date.now(),
-            });
-            podDrain.registerConnection(connId, frame.agentId);
-
-            const heartbeat = new BidirectionalHeartbeatMonitor({
-              periodBaseMs: southHeartbeatIntervalMs,
-            });
-            const hbTimer =
-              southHeartbeatIntervalMs > 0
-                ? setInterval(() => {
-                    if (ws.readyState !== ws.OPEN) return;
-                    if (blackholedSouthControlAgents.has(frame.agentId)) {
-                      // Simulated half-open TCP blackhole (`VF10`): probe fires into blackhole & counts missed Pong!
-                      const step = heartbeat.stepProbeTick();
-                      if (step.status === "dead_half_open") {
-                        ws.terminate();
-                      }
-                      return;
-                    }
-                    const step = heartbeat.stepProbeTick();
-                    if (step.status === "dead_half_open") {
-                      ws.terminate();
-                      return;
-                    }
-                    sendJson(ws, {
-                      type: "SOUTH_PING",
-                      nonce: step.nonce,
-                      serverNowMs: Date.now(),
-                    } satisfies SouthboundControlGatewayToHostFrame);
-                  }, southHeartbeatIntervalMs)
-                : null;
-            hbTimer?.unref?.();
-
-            activeSession = {
-              agentId: frame.agentId,
-              accountId: frame.accountId,
-              connId,
-              workerBootId,
-              workerConnSeq,
-              ws,
-              handle,
-              heartbeat,
-              heartbeatTimer: hbTimer,
-              pendingRpcs: new Map(),
-            };
-            controlSessions.set(frame.agentId, activeSession);
-
-            const welcome: SouthboundControlGatewayToHostFrame = {
-              type: "SOUTH_WELCOME",
-              connectionGeneration: handle.connectionGeneration,
-              serverNowMs: Date.now(),
-              gatewayId,
-              bootId: gatewayBootId,
-              connId,
-            };
-            sendJson(ws, welcome);
-
-            void runtime.runPromise(dispatcher.dispatchReady(frame.agentId)).catch(() => {});
-            return;
-          }
-
-          if (!activeSession) return;
-          const boundSouthSession = activeSession;
-
-          if (blackholedSouthControlAgents.has(boundSouthSession.agentId)) {
-            // Simulated half-open TCP blackhole (`VF10`): packets sent by Host never reach Gateway application layer!
-            return;
-          }
-
-          if (frame.type === "SOUTH_PONG") {
-            // ZERO Redis writes on heartbeat Pong (`Starlink-Forward` §5 / `VF6`)!
-            boundSouthSession.heartbeat.receivePong(frame.nonce);
-            return;
-          }
-
-          if (frame.type === "SOUTH_COMMITTED_BATCH") {
-            // B17 Fix: Enforce strict Southbound session-identity binding (`ag-evil` can NEVER forge batches for `ag-victim`)!
-            if (
-              frame.agentId !== boundSouthSession.agentId ||
-              frame.accountId !== boundSouthSession.accountId
-            ) {
-              ws.close(1008, "AUTH_FORBIDDEN");
-              return;
-            }
-            kernel.onCommittedBatch({
-              agentId: boundSouthSession.agentId,
-              accountId: boundSouthSession.accountId,
-              connectionGeneration: boundSouthSession.handle.connectionGeneration,
-              eventLogId: frame.eventLogId,
-              prevPts: frame.prevPts,
-              batch: frame.batch,
-              hasPendingApprovals: frame.hasPendingApprovals,
-            });
-            sendJson(ws, {
-              type: "SOUTH_PUB_ACK",
-              ackedPts: frame.batch.pts,
-            } satisfies SouthboundControlGatewayToHostFrame);
-            return;
-          }
-
-          if (frame.type === "SOUTH_PUSH_SIGNALS") {
-            // B17 Fix: Enforce strict Southbound session-identity binding on every PushSignal!
-            if (
-              frame.agentId !== boundSouthSession.agentId ||
-              frame.accountId !== boundSouthSession.accountId ||
-              !Array.isArray(frame.signals) ||
-              frame.signals.some(
-                (sig) =>
-                  sig.agentId !== boundSouthSession.agentId ||
-                  sig.accountId !== boundSouthSession.accountId,
-              )
-            ) {
-              ws.close(1008, "AUTH_FORBIDDEN");
-              return;
-            }
-            kernel.onPushSignals(frame.signals);
-            sendJson(ws, {
-              type: "SOUTH_PUB_ACK",
-              ackedPushIds: frame.signals.map((s) => s.pushId),
-            } satisfies SouthboundControlGatewayToHostFrame);
-            return;
-          }
-
-          if (frame.type === "SOUTH_RPC_RES") {
-            const pending = activeSession.pendingRpcs.get(frame.rpcId);
-            if (!pending) return;
-            activeSession.pendingRpcs.delete(frame.rpcId);
-            const updater = (
-              activeSession.handle as AgentConnectionHandle & {
-                __updateSyncMeta?: (logId: string, pts: number) => void;
-              }
-            ).__updateSyncMeta;
-            updater?.(frame.hostEventLogId, activeSession.handle.headPts);
-
-            if (frame.ok) {
-              Effect.runSync(
-                Deferred.succeed(pending, {
-                  hostEventLogId: frame.hostEventLogId,
-                  result: frame.result,
-                }),
-              );
-            } else {
-              Effect.runSync(
-                Deferred.fail(
-                  pending,
-                  new ProtocolInvariantError(
-                    frame.error.code,
-                    frame.error.message,
-                    frame.error.retryable,
-                  ),
-                ),
-              );
-            }
-          }
-        });
-
-        ws.on("close", () => {
-          if (!activeSession) return;
-          const closedSession = activeSession;
-          if (closedSession.heartbeatTimer) {
-            clearInterval(closedSession.heartbeatTimer);
-            closedSession.heartbeatTimer = null;
-          }
-          for (const d of closedSession.pendingRpcs.values()) {
-            Effect.runSync(
-              Deferred.fail(
-                d,
-                new ProtocolInvariantError(
-                  "AGENT_TRANSPORT_INTERRUPTED",
-                  `Agent ${closedSession.agentId} southbound control socket closed mid-RPC`,
-                  true,
-                ),
-              ),
-            );
-          }
-          closedSession.pendingRpcs.clear();
-          directory.unregisterWorkerRouteCas({
-            pool: "control",
-            agentId: closedSession.agentId,
-            expectedGatewayId: gatewayId,
-            expectedBootId: gatewayBootId,
-            expectedConnId: closedSession.connId,
-          });
-          if (controlSessions.get(closedSession.agentId) === closedSession) {
-            controlSessions.delete(closedSession.agentId);
-          }
-          kernel.disconnectAgent(
-            closedSession.agentId,
-            closedSession.handle.connectionGeneration,
-          );
+        startSouthHandshake<SouthHello>(ws, {
+          registry: kernel.registry,
+          pool: "control",
+          helloType: "SOUTH_HELLO",
+          audience,
+          routedAgentId: reqUrl.searchParams.get("agentId"),
+          onAccepted: (identity, hello, nonce) => openControlSession(ws, identity, hello, nonce),
+          onRejected: (reason) =>
+            securityGate.recordAudit(
+              `REJECT south_handshake pool=control reason=${reason} source=${sourceAddress(req)}`,
+            ),
         });
       });
       return;
@@ -1481,266 +1820,17 @@ export async function startLiveGatewayServer(opts: {
 
       wssSouthData.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
-        let authorizedDataAgent: {
-          readonly agentId: string;
-          readonly accountId: string;
-          readonly connId: string;
-          readonly handle: ActiveForwardTunnelHandle;
-        } | null = null;
-
-        ws.on("message", (raw) => {
-          let frame: SouthboundDataFrame;
-          try {
-            frame = JSON.parse(String(raw)) as SouthboundDataFrame;
-          } catch {
-            ws.close(1007, "MALFORMED_JSON");
-            return;
-          }
-          if (!frame || typeof frame !== "object" || !("type" in frame)) {
-            ws.close(1007, "INVALID_FRAME");
-            return;
-          }
-
-          if (frame.type === "DATA_HELLO") {
-            const ownerRow = kernel.controlDb
-              .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
-              .get(frame.agentId) as { owner_account_id: string; revoked: number } | undefined;
-            if (
-              ownerRow &&
-              (ownerRow.owner_account_id !== frame.accountId || Number(ownerRow.revoked) === 1)
-            ) {
-              ws.close(1008, "AUTH_FORBIDDEN");
-              return;
-            }
-            if (requireDialTickets || frame.dialTicket !== undefined) {
-              try {
-                securityGate.verifyAndConsumeDialTicket({
-                  ticket: frame.dialTicket ?? "",
-                  expectedClusterId: clusterId,
-                  expectedPool: "forward",
-                  claimedAccountId: frame.accountId,
-                  claimedAgentId: frame.agentId,
-                  nowMs: Date.now(),
-                });
-              } catch (err) {
-                const code =
-                  err instanceof ProtocolInvariantError ? err.code : "DIAL_TICKET_INVALID";
-                ws.close(1008, code);
-                return;
-              }
-            }
-
-            const dataConnId = `sfwd_${++nextSouthConnSeq}`;
-            const workerBootId = frame.workerBootId ?? `wboot_${frame.agentId}`;
-            const workerConnSeq = frame.workerConnSeq ?? 1;
-            const fwdHandle: ActiveForwardTunnelHandle = {
-              agentId: frame.agentId,
-              accountId: frame.accountId,
-              connId: dataConnId,
-              workerBootId,
-              workerConnSeq,
-              ws,
-              mux: new FourTierStreamMux({ podBudget: podMemoryBudget }),
-            };
-            authorizedDataAgent = {
-              agentId: frame.agentId,
-              accountId: frame.accountId,
-              connId: dataConnId,
-              handle: fwdHandle,
-            };
-            activeForwardHandleByAgent.set(frame.agentId, fwdHandle);
-            directory.registerWorkerRoute({
-              clusterId,
-              pool: "forward",
-              accountId: frame.accountId,
-              agentId: frame.agentId,
-              gatewayId,
-              bootId: gatewayBootId,
-              connId: dataConnId,
-              workerBootId,
-              workerConnSeq,
-              registeredAtMs: Date.now(),
-            });
-            podDrain.registerConnection(dataConnId, frame.agentId);
-
-            let dset = dataSocketsByAgent.get(frame.agentId);
-            if (!dset) {
-              dset = new Set();
-              dataSocketsByAgent.set(frame.agentId, dset);
-            }
-            dset.add(ws);
-
-            sendJson(ws, {
-              type: "DATA_WELCOME",
-              connId: dataConnId,
-              gatewayId,
-              bootId: gatewayBootId,
-              serverNowMs: Date.now(),
-            } satisfies SouthboundDataFrame);
-
-            const waiter = pendingForwardDialByAgent.get(frame.agentId);
-            if (waiter) {
-              pendingForwardDialByAgent.delete(frame.agentId);
-              Effect.runSync(Deferred.succeed(waiter, fwdHandle));
-            }
-
-            ws.once("close", () => {
-              dset?.delete(ws);
-              directory.unregisterWorkerRouteCas({
-                pool: "forward",
-                agentId: frame.agentId,
-                expectedGatewayId: gatewayId,
-                expectedBootId: gatewayBootId,
-                expectedConnId: dataConnId,
-              });
-              if (activeForwardHandleByAgent.get(frame.agentId) === fwdHandle) {
-                activeForwardHandleByAgent.delete(frame.agentId);
-              }
-              const pool = forwardPoolsByAgent.get(frame.agentId);
-              if (pool) {
-                void runtime
-                  .runPromise(pool.invalidateBrokenTunnel(fwdHandle, Date.now()))
-                  .catch(() => {});
-              }
-              // Zero auto-replay on transport break (`Starlink-Forward` §4 / `VF4`):
-              const brokenOutcomes = fwdHandle.mux.abortEntireTunnelOnTransportBreakSync();
-              for (const b of brokenOutcomes) {
-                const pendingSt = pendingEndpointStreams.get(b.streamId);
-                if (pendingSt) {
-                  pendingEndpointStreams.delete(b.streamId);
-                  Effect.runSync(
-                    Deferred.fail(
-                      pendingSt.doneDeferred,
-                      new ProtocolInvariantError(
-                        b.status,
-                        `Forward tunnel broke (${b.status}, autoReplayed=${b.autoReplayed})`,
-                        false,
-                      ),
-                    ),
-                  );
-                }
-              }
-              // Also fail any streams waiting for response on this agent whose mux already drained request bytes:
-              for (const [sid, st] of [...pendingEndpointStreams.entries()]) {
-                if (st.agentId === frame.agentId) {
-                  pendingEndpointStreams.delete(sid);
-                  Effect.runSync(
-                    Deferred.fail(
-                      st.doneDeferred,
-                      new ProtocolInvariantError(
-                        "STREAM_INTERRUPTED",
-                        "Forward tunnel closed mid-response; zero auto-replay enforced",
-                        false,
-                      ),
-                    ),
-                  );
-                }
-              }
-            });
-            return;
-          }
-
-          if (!authorizedDataAgent) {
-            ws.close(1008, "AUTH_FORBIDDEN");
-            return;
-          }
-
-          if (frame.type === "FWD_PONG") {
-            return;
-          }
-
-          if (frame.type === "FWD_STREAM_OPEN_OK") {
-            const st = pendingEndpointStreams.get(frame.streamId);
-            if (!st || st.agentId !== authorizedDataAgent.agentId) return;
-            st.openConfirmed = true;
-            st.httpStatus = frame.httpStatus ?? 200;
-            st.contentType = frame.contentType ?? "application/octet-stream";
-            st.headers = frame.headers ?? {};
-            authorizedDataAgent.handle.mux.confirmOpenOkSync(frame.streamId, Date.now());
-            return;
-          }
-
-          if (frame.type === "FWD_STREAM_OPEN_ERR") {
-            const st = pendingEndpointStreams.get(frame.streamId);
-            if (!st || st.agentId !== authorizedDataAgent.agentId) return;
-            pendingEndpointStreams.delete(frame.streamId);
-            Effect.runSync(
-              Deferred.fail(
-                st.doneDeferred,
-                new ProtocolInvariantError(
-                  frame.code,
-                  frame.message,
-                  frame.code === "STALE_ROUTE",
-                ),
-              ),
-            );
-            return;
-          }
-
-          if (frame.type === "FWD_STREAM_DATA") {
-            const st = pendingEndpointStreams.get(frame.streamId);
-            if (!st || st.agentId !== authorizedDataAgent.agentId) return;
-            st.responseChunks.push(Buffer.from(frame.payloadBase64, "base64"));
-            return;
-          }
-
-          if (frame.type === "FWD_STREAM_EOF") {
-            const st = pendingEndpointStreams.get(frame.streamId);
-            if (!st || st.agentId !== authorizedDataAgent.agentId) return;
-            pendingEndpointStreams.delete(frame.streamId);
-            Effect.runSync(
-              Deferred.succeed(st.doneDeferred, {
-                status: st.httpStatus,
-                contentType: st.contentType,
-                headers: st.headers,
-                body: Buffer.concat(st.responseChunks),
-              }),
-            );
-            return;
-          }
-
-          if (frame.type === "FWD_STREAM_RST") {
-            const st = pendingEndpointStreams.get(frame.streamId);
-            if (!st || st.agentId !== authorizedDataAgent.agentId) return;
-            pendingEndpointStreams.delete(frame.streamId);
-            Effect.runSync(
-              Deferred.fail(
-                st.doneDeferred,
-                new ProtocolInvariantError(frame.code, frame.message, false),
-              ),
-            );
-            return;
-          }
-
-          if (frame.type === "DATA_OUTPUT_CHUNK") {
-            // B8 & B10 Fix: Verify Data WSS sender authenticated via `DATA_HELLO`, matches active non-revoked Control session owner!
-            const activeCtrl = controlSessions.get(frame.agentId);
-            if (
-              authorizedDataAgent.agentId !== frame.agentId ||
-              authorizedDataAgent.accountId !== frame.accountId ||
-              !activeCtrl ||
-              !activeCtrl.handle.active ||
-              activeCtrl.accountId !== frame.accountId
-            ) {
-              ws.close(1008, "AUTH_FORBIDDEN");
-              return;
-            }
-            const targets = northboundSocketsByAccount.get(frame.accountId);
-            if (!targets) return;
-            const outFrame: NorthboundDownlinkFrame = {
-              type: "OUTPUT_STREAM_FRAME",
-              agentId: frame.agentId,
-              conversationId: frame.conversationId,
-              runId: frame.runId,
-              mode: frame.mode,
-              chunk: frame.chunk,
-            };
-            for (const clientWs of targets) {
-              if (!blackholedNorthboundSockets.has(clientWs)) {
-                sendJson(clientWs, outFrame);
-              }
-            }
-          }
+        startSouthHandshake<DataHello>(ws, {
+          registry: kernel.registry,
+          pool: "forward",
+          helloType: "DATA_HELLO",
+          audience,
+          routedAgentId: reqUrl.searchParams.get("agentId"),
+          onAccepted: (identity, hello) => openDataTunnel(ws, identity, hello),
+          onRejected: (reason) =>
+            securityGate.recordAudit(
+              `REJECT south_handshake pool=forward reason=${reason} source=${sourceAddress(req)}`,
+            ),
         });
       });
       return;
@@ -1756,6 +1846,8 @@ export async function startLiveGatewayServer(opts: {
       resolve(addr.port);
     });
   });
+
+  audience = gatewayAudience(opts.publicUrl ?? `http://127.0.0.1:${port}`);
 
   return {
     port,
@@ -1800,14 +1892,6 @@ export async function startLiveGatewayServer(opts: {
       }
       return res;
     },
-    acquireLeaseForAgent: (accountId, agentId) =>
-      kernel.acquireAuthorityLease({
-        accountId,
-        agentId,
-        holderInstanceId: `inst_${agentId}`,
-        nowMs: Date.now(),
-        ttlMs: 60_000,
-      }),
     revokeAgent: (accountId, agentId) => kernel.revokeAgentCredential(accountId, agentId),
     terminateNorthboundSocketsForAccountForTest: (accountId) => {
       const set = northboundSocketsByAccount.get(accountId);
@@ -1850,6 +1934,7 @@ export async function startLiveGatewayServer(opts: {
     debugSouthControlClients: () => wssSouthControl.clients,
     debugSouthDataClients: () => wssSouthData.clients,
     close: async () => {
+      clearInterval(recheckTimer);
       for (const ctrl of controlSessions.values()) {
         if (ctrl.heartbeatTimer) {
           clearInterval(ctrl.heartbeatTimer);
