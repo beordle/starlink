@@ -59,6 +59,8 @@ export async function replayModel<W extends World, Spec>(
   opts: {
     /** specs/ 下的文件名。 */
     readonly spec: string;
+    /** `init` 里 `nondet` 的变量名，它的值交给 `boot`。 */
+    readonly initPick?: string;
     readonly boot: (scenario: any) => W | Promise<W>;
     readonly actions: Record<string, ModelAction<W>>;
     /** 与 `World.view` 投影成同一形状再比较。 */
@@ -66,6 +68,7 @@ export async function replayModel<W extends World, Spec>(
     readonly maxSteps?: number;
   },
 ): Promise<void> {
+  const { initPick = "scenario" } = opts;
   let history: string[] = [];
   const performed = new Set<string>();
   let world: W | null = null;
@@ -75,7 +78,7 @@ export async function replayModel<W extends World, Spec>(
   ) => ({ picks: Object.fromEntries(picks.map((pick) => [pick, anyPick])), handler });
   const driver = (): SimpleDriver<unknown> => ({
     actions: {
-      init: define(["scenario"], async ({ scenario }) => {
+      init: define([initPick], async ({ [initPick]: scenario }) => {
         history = [];
         await world?.close();
         world = await opts.boot(scenario);

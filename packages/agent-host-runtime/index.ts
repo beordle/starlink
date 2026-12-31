@@ -65,6 +65,7 @@ import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 export { AgentHostRuntime } from "./kernel.ts";
 export { enrollHost, type EnrollmentPrompt } from "./enroll.ts";
 export { AuthorityLease } from "./authorityLease.ts";
+export { lockHostData } from "./processLock.ts";
 export { redeemLaunchGrant, runCloudHost, type CloudHostHandle } from "./cloudHost.ts";
 export {
   NO_KEYS,

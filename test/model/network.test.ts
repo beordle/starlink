@@ -230,9 +230,25 @@ class World {
 
   recheck(name: string): void {
     const pod = this.pods.get(name)!;
+    const isServing = pod.ledger.isSchemaCurrent();
     for (const [agentId, { handle }] of [...pod.sessions]) {
-      if (!pod.ledger.registry.isCurrentConnection(handle)) pod.closeSession(agentId);
+      if (!isServing || !pod.ledger.registry.isCurrentConnection(handle)) pod.closeSession(agentId);
     }
+  }
+
+  /** 让这个副本成为旧版本：控制库的结构已比它认识的更新。 */
+  supersede(name: string): void {
+    const { ledger } = this.pods.get(name)!;
+    Reflect.set(Reflect.get(ledger, "store") as object, "schemaVersion", 0);
+  }
+
+  async submitToSuperseded(pod: string, commandId: string): Promise<void> {
+    const exit = await this.submit(pod, commandId);
+    assert.ok(exit?._tag === "Failure");
+    const err = Cause.squash(exit.cause);
+    assert.ok(err instanceof ProtocolInvariantError);
+    // 已解绑的 Agent 在写入之前就被拒绝。
+    assert.ok(["GATEWAY_SUPERSEDED", "AUTH_FORBIDDEN", "AGENT_NOT_REGISTERED"].includes(err.code), err.code);
   }
 
   async podCrash(name: string): Promise<void> {
@@ -364,6 +380,11 @@ test("多客户端 × 多副本 × 多 Agent：模型的操作序列在真实实
       Submit: { picks: ["pod", "c"], run: async (w, { pod, c }) => void (await w.submit(pod, c)) },
       Resubmit: { picks: ["pod", "c"], run: async (w, { pod, c }) => void (await w.submit(pod, c)) },
       Intrude: { picks: ["pod", "c"], run: (w, { pod, c }) => w.intrude(pod, c) },
+      SubmitToSuperseded: {
+        picks: ["pod", "c"],
+        run: (w, { pod, c }) => w.submitToSuperseded(pod, c),
+      },
+      Upgrade: { picks: ["pod"], run: (w, { pod }) => w.supersede(pod) },
       Cancel: { picks: ["pod", "c"], run: (w, { pod, c }) => w.cancel(pod, c) },
       Connect: { picks: ["agent", "pod"], run: (w, { agent, pod }) => w.connect(agent, pod) },
       HostLosesConnection: { picks: ["agent"], run: (w, { agent }) => w.hostLosesConnection(agent) },

@@ -4,6 +4,8 @@
 /// 副本之间只共享控制面数据库。每个副本各自记着“哪条连接归我”，这份记忆可能已经过期：Agent 已经连到
 /// 别的副本，或凭证已在别的副本上被吊销。模型检查的就是副本凭过期记忆行事时会不会出错。
 ///
+/// 滚动升级也在这里：新版本迁移控制库之后，旧副本仍在运行、仍握着连接，但不得再写入（规范 §5.4）。
+///
 /// 单个副本内部的超时、名额、审批与任务执行由 mailbox.qnt 描述；启动授权与租约时长由 launch.qnt 描述。
 /// 未建模：副本间直接转发（代码未实现）、密钥轮换、Forward 隧道。
 module network {
@@ -19,6 +21,7 @@ module network {
     connects: int,
     credentialChanges: int,
     crashes: int,
+    upgrades: int,
   }
 
   /// 控制面里的一台 Agent。credential 是当前有效的凭证编号，0 表示没有。
@@ -62,12 +65,17 @@ module network {
     connects: int,
     credentialChanges: int,
     crashes: int,
+    upgrades: int,
+    // 更新的版本已迁移控制库，这些副本再也写不进去
+    superseded: Set[str],
     // 只用于陈述性质的历史
     executions: str -> int,
     userCancelled: Set[str],
     everRevoked: Set[str],
     // 曾被发往已被取代的连接、或已失效凭证的指令。
     misdirected: Set[str],
+    // 被取代之后仍写入了控制库的副本。
+    intruded: Set[str],
   }
 
   pure val PODS = Set("p1", "p2")
@@ -85,7 +93,7 @@ module network {
         "submit1" -> { agent: "a1", waitsFor: Set() },
         "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
       ),
-      agents: Set("a1"), connects: 4, credentialChanges: 0, crashes: 1,
+      agents: Set("a1"), connects: 4, credentialChanges: 0, crashes: 1, upgrades: 0,
     },
     // 从一个副本吊销，连接却在另一个副本上；随后重新配对
     "revoked" -> {
@@ -93,7 +101,7 @@ module network {
         "submit1" -> { agent: "a1", waitsFor: Set("submit3") },
         "submit3" -> { agent: "a1", waitsFor: Set("submit1") }
       ),
-      agents: Set("a1"), connects: 3, credentialChanges: 2, crashes: 0,
+      agents: Set("a1"), connects: 3, credentialChanges: 2, crashes: 0, upgrades: 0,
     },
     // 吊销或迁移一台 Agent，不影响另一台
     "neighbours" -> {
@@ -101,7 +109,15 @@ module network {
         "submit1" -> { agent: "a1", waitsFor: Set() },
         "submit2" -> { agent: "a2", waitsFor: Set() }
       ),
-      agents: Set("a1", "a2"), connects: 3, credentialChanges: 1, crashes: 0,
+      agents: Set("a1", "a2"), connects: 3, credentialChanges: 1, crashes: 0, upgrades: 0,
+    },
+    // 滚动升级：一个副本先换成新版本并迁移控制库，另一个还没退出
+    "upgrade" -> {
+      commands: Map(
+        "submit1" -> { agent: "a1", waitsFor: Set() },
+        "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
+      ),
+      agents: Set("a1"), connects: 3, credentialChanges: 0, crashes: 0, upgrades: 1,
     },
     // 以上全部混在一起；状态太多，只用于随机模拟和重放
     "busy" -> {
@@ -112,7 +128,7 @@ module network {
         "stop2" -> { agent: "a2", waitsFor: Set("submit2") },
         "submit3" -> { agent: "a1", waitsFor: Set("submit1") }
       ),
-      agents: Set("a1", "a2"), connects: 12, credentialChanges: 4, crashes: 3,
+      agents: Set("a1", "a2"), connects: 12, credentialChanges: 4, crashes: 3, upgrades: 1,
     }
   )
 
@@ -120,6 +136,11 @@ module network {
 
   pure def agentOf(s: State, c: str): str = s.scenario.commands.get(c).agent
   pure def isUnsettled(row: Row): bool = Set("pending", "claimed", "unconfirmed").contains(row.status)
+
+  pure def mayWrite(s: State, pod: str): bool = not(s.superseded.contains(pod))
+
+  pure def write(s: State, pod: str): State =
+    if (mayWrite(s, pod)) s else { ...s, intruded: s.intruded.union(Set(pod)) }
 
   /// 唯一的判据在数据库里：代次是最新的，凭证也没有更换过。副本的记忆只能用来省一次查询。
   pure def isCurrent(s: State, agent: str, generation: int): bool =
@@ -139,7 +160,7 @@ module network {
     val agent = agentOf(s, c)
     val session = s.sessions.get((pod, agent))
     val row = s.rows.get(c)
-    { ...s,
+    { ...write(s, pod),
       rows: s.rows.set(c, { ...row, status: "claimed", claimedBy: session.generation }),
       calls: s.calls.set((pod, c),
         { op: if (row.body) "consume" else "reconcile", generation: session.generation, reply: "" }),
@@ -176,13 +197,13 @@ module network {
   pure def callsOn(s: State, pod: str, agent: str): List[str] =
     s.mailbox.select(c => agentOf(s, c) == agent and s.calls.get((pod, c)).op != "none")
 
-  /// 副本得知连接已断：在途指令结果未知。认领已归别的连接时不动那一行。
+  /// 副本得知连接已断：在途指令结果未知。认领已归别的连接、或副本已被取代时不动那一行。
   pure def closeSession(s: State, pod: str, agent: str): State = {
     val left = callsOn(s, pod, agent).foldl(s, (acc, c) => {
       val waited = s.calls.get((pod, c))
       val row = s.rows.get(c)
       val dropped = abandon(acc, pod, c)
-      if (row.status == "claimed" and row.claimedBy == waited.generation)
+      if (mayWrite(s, pod) and row.status == "claimed" and row.claimedBy == waited.generation)
         { ...dropped, rows: dropped.rows.set(c, { ...row, status: "unconfirmed" }) }
       else dropped
     })
@@ -218,7 +239,7 @@ module network {
     // 认领已归别的连接时，迟来的结果不作数。
     val settled =
       if (row.status == "claimed" and row.claimedBy == waited.generation)
-        { ...answered, rows: s.rows.set(c, { ...NO_ROW, status: status }) }
+        { ...write(answered, pod), rows: s.rows.set(c, { ...NO_ROW, status: status }) }
       else answered
     dispatchReady(settled, pod, agentOf(s, c))
   }
@@ -297,10 +318,13 @@ module network {
       connects: chosen.connects,
       credentialChanges: chosen.credentialChanges,
       crashes: chosen.crashes,
+      upgrades: chosen.upgrades,
+      superseded: Set(),
       executions: ids.mapBy(_ => 0),
       userCancelled: Set(),
       everRevoked: Set(),
       misdirected: Set(),
+      intruded: Set(),
     }
   }
 
@@ -320,6 +344,7 @@ module network {
     nondet pod = PODS.oneOf()
     nondet c = s.rows.keys().oneOf()
     all {
+      mayWrite(s, pod),
       s.registry.get(agentOf(s, c)).credential > 0,
       s.rows.get(c).status == "absent",
       s' = submit(s, pod, c),
@@ -331,6 +356,7 @@ module network {
     nondet pod = PODS.oneOf()
     nondet c = s.rows.keys().oneOf()
     all {
+      mayWrite(s, pod),
       s.registry.get(agentOf(s, c)).credential > 0,
       s.rows.get(c).status != "absent",
       s' = s,
@@ -341,6 +367,13 @@ module network {
   action Intrude = {
     nondet pod = PODS.oneOf()
     nondet c = s.rows.keys().oneOf()
+    all { mayWrite(s, pod), s.rows.get(c).status == "absent", s' = s }
+  }
+
+  /// 客户端还连着已被取代的副本：提交被拒绝，换到新副本重试即可。
+  action SubmitToSuperseded = {
+    nondet pod = s.superseded.oneOf()
+    nondet c = s.rows.keys().oneOf()
     all { s.rows.get(c).status == "absent", s' = s }
   }
 
@@ -348,6 +381,7 @@ module network {
     nondet pod = PODS.oneOf()
     nondet c = s.rows.keys().oneOf()
     all {
+      mayWrite(s, pod),
       s.rows.get(c).status == "pending",
       s' = dispatchReady({ ...s,
         rows: s.rows.set(c, { ...NO_ROW, status: "cancelled" }),
@@ -360,6 +394,7 @@ module network {
     nondet agent = s.hosts.keys().oneOf()
     nondet pod = PODS.oneOf()
     all {
+      mayWrite(s, pod),
       s.connects > 0,
       s.registry.get(agent).credential > 0,
       s.hosts.get(agent).credential == s.registry.get(agent).credential,
@@ -389,21 +424,31 @@ module network {
     }
   }
 
-  /// 周期复核：断开凭证已失效、或已被别的副本取代的连接。
+  /// 周期复核：断开凭证已失效、或已被别的副本取代的连接；自己已被更新的版本取代时让出全部连接。
   action Recheck = {
     nondet pod = PODS.oneOf()
     val stale = s.hosts.keys().filter(agent => {
       val generation = s.sessions.get((pod, agent)).generation
-      generation > 0 and not(isCurrent(s, agent, generation))
+      generation > 0 and (not(mayWrite(s, pod)) or not(isCurrent(s, agent, generation)))
     })
     all { stale != Set(), s' = stale.fold(s, (acc, agent) => disconnect(acc, pod, agent)) }
   }
 
-  /// 副本进程崩溃：没有人善后，账本原样留下。
+  /// 新版本在某个副本上启动并迁移了控制库；另一个副本从此写不进去，在途的调用却还没有结束。
+  action Upgrade = {
+    nondet pod = PODS.oneOf()
+    all {
+      s.upgrades > 0,
+      s' = { ...s, superseded: s.superseded.union(Set(pod)), upgrades: s.upgrades - 1 },
+    }
+  }
+
+  /// 副本进程崩溃：没有人善后，账本原样留下。被取代的副本崩溃后不会再启动，与断开全部连接相同，不另建模。
   action PodCrash = {
     nondet pod = PODS.oneOf()
     val left = s.mailbox.foldl(s, (acc, c) => abandon(acc, pod, c))
     all {
+      mayWrite(s, pod),
       s.crashes > 0,
       s.hosts.keys().exists(agent => s.sessions.get((pod, agent)).generation > 0),
       s' = { ...left,
@@ -461,7 +506,8 @@ module network {
     val waited = s.calls.get((pod, c))
     all {
       Set("committed", "expired", "closed").contains(waited.reply),
-      s' = if (waited.reply != "closed") settle(s, pod, c, waited.reply)
+      s' = if (not(mayWrite(s, pod))) { ...s, calls: s.calls.set((pod, c), NO_CALL) }
+           else if (waited.reply != "closed") settle(s, pod, c, waited.reply)
            // 对账之前先续租；认领已归别人时放弃。
            else if (s.rows.get(c).status == "claimed" and s.rows.get(c).claimedBy == waited.generation)
              { ...s, calls: s.calls.set((pod, c), { ...waited, op: "reconcile", reply: "" }) }
@@ -474,6 +520,7 @@ module network {
     nondet pod = PODS.oneOf()
     nondet agent = s.hosts.keys().oneOf()
     all {
+      mayWrite(s, pod),
       s.credentialChanges > 0,
       s.registry.get(agent).credential > 0,
       s' = revoke(s, pod, agent),
@@ -487,6 +534,7 @@ module network {
     val renewed = s.registry.get(agent).issued + 1
     val paired = endCredential(s, agent, renewed)
     all {
+      mayWrite(s, pod),
       s.credentialChanges > 0,
       s.hosts.get(agent).pod == "",
       s' = dropCredential({ ...paired,
@@ -496,11 +544,11 @@ module network {
   }
 
   action step = any {
-    Submit, Cancel, Connect, HostLosesConnection, PodNoticesClose, Recheck, PodCrash, HostCrash,
+    Submit, Cancel, Connect, HostLosesConnection, PodNoticesClose, Recheck, PodCrash, HostCrash, Upgrade,
     HostHandles, HostHandlesLate, GatewayReceives, Revoke, Pair,
   }
 
-  action progress = any { Submit, Resubmit, HostHandles, GatewayReceives, Connect, Intrude }
+  action progress = any { Submit, Resubmit, HostHandles, GatewayReceives, Connect, Intrude, SubmitToSuperseded }
 
   /// 随机重放用：故障只占一部分，否则序列走不深。
   action walk = any { step, step, progress, progress, progress }
@@ -532,6 +580,9 @@ module network {
   invariant revocationIsContained = s.rows.keys().forall(c =>
     s.rows.get(c).status == "cancelled" implies
       s.userCancelled.contains(c) or s.everRevoked.contains(agentOf(s, c)))
+
+  /// 控制库迁移之后，旧版本的副本不再写入任何内容。
+  invariant supersededNeverWrites = s.intruded == Set()
 
   /// 同一条指令任一时刻只归一条连接：别的副本上可能还有它的旧调用，但已不能结算。
   invariant claimIsExclusive = s.rows.keys().forall(c =>
