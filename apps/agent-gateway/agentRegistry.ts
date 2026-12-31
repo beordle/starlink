@@ -5,15 +5,21 @@
  * - 哪把密钥有效：只看 `active_credential_id` 这一个指针，`agent_credentials` 只记历史；
  * - 登记行只能由 `activateCredential` 创建，连接与提交指令都不得顺带建行。
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 import {
+  AUTHORITY_LEASE_MS,
+  CREDENTIAL_PROPAGATION_MS,
+  LAUNCH_GRANT_TTL_MS,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   assertRoutingIdentifierBounds,
   type AgentPublicJwk,
   type CredentialRejection,
+  type LaunchCreated,
+  type LaunchRedeemed,
+  type LaunchRequest,
 } from "@starlink/gateway-contracts";
 
 export type AgentHostMode = "local_hosted" | "cloud_managed";
@@ -47,15 +53,23 @@ export interface CredentialEnded {
 
 export const newAgentId = (): string => `ag_${randomBytes(16).toString("hex")}`;
 
+const grantHash = (grant: string): string => createHash("sha256").update(grant).digest("hex");
+
 const rejected = (code: CredentialRejection): ProtocolInvariantError =>
   new ProtocolInvariantError(code, "Agent credential is not active", false);
 
 export class AgentRegistry {
   private readonly db: DatabaseSync;
+  private readonly previousLeaseMs: number;
   private onCredentialEnded: (event: CredentialEnded) => void = () => {};
 
-  constructor(db: DatabaseSync) {
+  /** `previousLeaseMs`：旧实例去向不明时，它最迟多久后必然停止认领副作用。 */
+  constructor(
+    db: DatabaseSync,
+    opts: { readonly previousLeaseMs?: number } = {},
+  ) {
     this.db = db;
+    this.previousLeaseMs = opts.previousLeaseMs ?? CREDENTIAL_PROPAGATION_MS + AUTHORITY_LEASE_MS;
   }
 
   /** 凭证失效并提交后通知，用于立即断开（或在轮换时改绑）仍在使用它的连接。 */
@@ -126,16 +140,8 @@ export class AgentRegistry {
     assertRoutingIdentifierBounds("accountId", accountId);
     let ended: CredentialEnded | null = null;
     const agentId = this.tx(() => {
-      const known = this.db
-        .prepare("SELECT agent_id, end_reason FROM agent_credentials WHERE credential_id = ?")
-        .get(credentialId) as { agent_id: string; end_reason: string | null } | undefined;
-      if (known) {
-        const agent = this.find(known.agent_id);
-        if (known.end_reason !== null || agent?.accountId !== accountId) {
-          throw rejected(known.end_reason === "revoked" ? "CREDENTIAL_REVOKED" : "CREDENTIAL_SUPERSEDED");
-        }
-        return known.agent_id;
-      }
+      const known = this.alreadyActivated(accountId, credentialId);
+      if (known !== null) return known;
       if (target.kind === "new") {
         this.db
           .prepare(
@@ -172,7 +178,186 @@ export class AgentRegistry {
         false,
       );
     }
+    if (agent.hostMode !== "local_hosted") {
+      throw new ProtocolInvariantError(
+        "AGENT_HOST_MODE_MISMATCH",
+        "Cloud agents are launched by the orchestrator and cannot be paired",
+        false,
+      );
+    }
     return agent;
+  }
+
+  /** 云端 Agent 由编排方创建，此时还没有凭证。以同一 `agentId` 重复创建视为重试。 */
+  createCloudAgent(input: {
+    readonly agentId: string;
+    readonly accountId: string;
+    readonly displayName: string;
+  }): void {
+    assertRoutingIdentifierBounds("agentId", input.agentId);
+    assertRoutingIdentifierBounds("accountId", input.accountId);
+    this.tx(() => {
+      const existing = this.find(input.agentId);
+      if (existing) {
+        if (existing.accountId === input.accountId && existing.hostMode === "cloud_managed") return;
+        throw new ProtocolInvariantError(
+          "REQUEST_ID_REUSED",
+          "This requestId already created an agent for another account",
+          false,
+        );
+      }
+      this.db
+        .prepare(
+          `INSERT INTO agent_registry (agent_id, owner_account_id, host_mode, display_name)
+           VALUES (?, ?, 'cloud_managed', ?)`,
+        )
+        .run(input.agentId, input.accountId, input.displayName);
+    });
+  }
+
+  /**
+   * 为云端 Agent 的下一个实例签发一次性授权，旧实例的密钥立即失效。
+   *
+   * 以同一 `launchId` 重试会换发授权（只保存哈希，无法重复给出原值）。上一次授权尚未兑换时，
+   * 它的等待时间与灾备标记继续有效：那次启动没有发生，编排方所说的“上一个实例”未必是真正的旧实例。
+   */
+  createLaunch(agentId: string, request: LaunchRequest, nowMs: number): LaunchCreated {
+    let ended: CredentialEnded | null = null;
+    const launch = this.tx(() => {
+      const agent = this.find(agentId);
+      if (!agent) {
+        throw new ProtocolInvariantError("AGENT_NOT_FOUND", `Agent ${agentId} does not exist`, false);
+      }
+      if (agent.hostMode !== "cloud_managed") {
+        throw new ProtocolInvariantError(
+          "AGENT_HOST_MODE_MISMATCH",
+          "The orchestrator can only launch cloud-managed agents",
+          false,
+        );
+      }
+      if (agent.revoked) throw rejected("CREDENTIAL_REVOKED");
+      const last = this.db
+        .prepare(
+          `SELECT launch_id, redeemable_at_ms, needs_disaster_recovery, redeemed_credential_id
+           FROM agent_launches WHERE agent_id = ?`,
+        )
+        .get(agentId) as
+        | {
+            launch_id: string;
+            redeemable_at_ms: number;
+            needs_disaster_recovery: number;
+            redeemed_credential_id: string | null;
+          }
+        | undefined;
+      const unredeemed = last?.redeemed_credential_id === null ? last : undefined;
+      const isRetry = last?.launch_id === request.launchId;
+      if (isRetry && !unredeemed) {
+        throw new ProtocolInvariantError(
+          "LAUNCH_ALREADY_REDEEMED",
+          "This launch has already started an instance; use a new launchId",
+          false,
+        );
+      }
+      const waitMs = request.previousInstance === "unknown" && !isRetry ? this.previousLeaseMs : 0;
+      const redeemableAtMs = Math.max(nowMs + waitMs, Number(unredeemed?.redeemable_at_ms ?? 0));
+      const needsDisasterRecovery =
+        request.dataOrigin === "restored_backup" ||
+        Number(unredeemed?.needs_disaster_recovery ?? 0) === 1;
+      const launchGrant = randomBytes(32).toString("base64url");
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO agent_launches
+             (agent_id, launch_id, grant_sha256, redeemable_at_ms, expires_at_ms, needs_disaster_recovery)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          agentId,
+          request.launchId,
+          grantHash(launchGrant),
+          redeemableAtMs,
+          nowMs + LAUNCH_GRANT_TTL_MS,
+          needsDisasterRecovery ? 1 : 0,
+        );
+      if (!isRetry) {
+        const active = agent.activeCredentialId;
+        if (active !== null) {
+          this.endCredential(active, "superseded", nowMs);
+          ended = { agentId, credentialId: active, reason: "CREDENTIAL_SUPERSEDED" };
+        }
+        this.db
+          .prepare(
+            `UPDATE agent_registry
+             SET active_credential_id = NULL, lease_holder_id = NULL, authority_epoch = authority_epoch + 1
+             WHERE agent_id = ?`,
+          )
+          .run(agentId);
+      }
+      return {
+        launchGrant,
+        redeemableInMs: redeemableAtMs - nowMs,
+        expiresInMs: LAUNCH_GRANT_TTL_MS,
+      };
+    });
+    this.notifyEnded(ended);
+    return launch;
+  }
+
+  /** 兑换启动授权。同一公钥重复兑换返回首次结果；授权只对一把公钥有效。 */
+  redeemLaunch(input: {
+    readonly launchGrant: string;
+    readonly credentialId: string;
+    readonly publicKeyJwk: AgentPublicJwk;
+    readonly nowMs: number;
+  }): LaunchRedeemed {
+    const { credentialId, nowMs } = input;
+    return this.tx(() => {
+      const launch = this.db
+        .prepare(
+          `SELECT agent_id, redeemable_at_ms, expires_at_ms, needs_disaster_recovery, redeemed_credential_id
+           FROM agent_launches WHERE grant_sha256 = ?`,
+        )
+        .get(grantHash(input.launchGrant)) as
+        | {
+            agent_id: string;
+            redeemable_at_ms: number;
+            expires_at_ms: number;
+            needs_disaster_recovery: number;
+            redeemed_credential_id: string | null;
+          }
+        | undefined;
+      const agent = launch && this.find(launch.agent_id);
+      const usable =
+        launch?.redeemed_credential_id === null
+          ? nowMs < Number(launch.expires_at_ms)
+          : launch?.redeemed_credential_id === credentialId;
+      if (!launch || !agent || agent.revoked || !usable) {
+        throw new ProtocolInvariantError(
+          "LAUNCH_GRANT_INVALID",
+          "Launch grant is unknown, expired, replaced or already used",
+          false,
+        );
+      }
+      if (nowMs < Number(launch.redeemable_at_ms)) {
+        throw new ProtocolInvariantError(
+          "PREVIOUS_LEASE_ACTIVE",
+          "The previous instance may still be running",
+          true,
+        );
+      }
+      const { agentId, accountId } = agent;
+      if (this.alreadyActivated(accountId, credentialId) === null) {
+        this.replaceActive(agentId, credentialId, input.publicKeyJwk, "launch", nowMs);
+        this.db
+          .prepare("UPDATE agent_launches SET redeemed_credential_id = ? WHERE agent_id = ?")
+          .run(credentialId, agentId);
+      }
+      return {
+        agentId,
+        accountId,
+        credentialId,
+        needsDisasterRecovery: Number(launch.needs_disaster_recovery) === 1,
+      };
+    });
   }
 
   /** 同一进程换用新密钥：租约与代次不变。重复提交同一公钥视为成功。 */
@@ -259,6 +444,7 @@ export class AgentRegistry {
          WHERE agent_id = ?`,
       )
       .run(agentId);
+    this.db.prepare("DELETE FROM agent_launches WHERE agent_id = ?").run(agentId);
     return () =>
       this.notifyEnded(
         active === null ? null : { agentId, credentialId: active, reason: "CREDENTIAL_REVOKED" },
@@ -289,11 +475,23 @@ export class AgentRegistry {
     });
   }
 
+  /** 重复激活同一公钥时返回它所属的 Agent；已失效或属于别处的公钥不能重新激活。 */
+  private alreadyActivated(accountId: string, credentialId: string): string | null {
+    const known = this.db
+      .prepare("SELECT agent_id, end_reason FROM agent_credentials WHERE credential_id = ?")
+      .get(credentialId) as { agent_id: string; end_reason: string | null } | undefined;
+    if (!known) return null;
+    if (known.end_reason !== null || this.find(known.agent_id)?.accountId !== accountId) {
+      throw rejected(known.end_reason === "revoked" ? "CREDENTIAL_REVOKED" : "CREDENTIAL_SUPERSEDED");
+    }
+    return known.agent_id;
+  }
+
   private replaceActive(
     agentId: string,
     credentialId: string,
     publicKeyJwk: AgentPublicJwk,
-    origin: "pairing" | "rotation",
+    origin: "pairing" | "rotation" | "launch",
     nowMs: number,
   ): CredentialEnded | null {
     const previous = this.find(agentId)?.activeCredentialId ?? null;

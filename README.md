@@ -49,6 +49,21 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db h
 - 每次南向连接都要对网关给出的随机数签名，没有关闭鉴权的开关。密钥每 90 天自动轮换。
 - 解绑：`DELETE /v1/agents/{agentId}`。升级到本版本后，已有机器都要重新配对，因为原来的归属是自报的。机器会登记为新的 Agent：本机会话保留，未完成的任务等用户确认；原 Agent 信箱里尚未派发的指令不会转移。
 
+### 云端托管：一次性启动授权
+
+云端实例由编排方授权，不走配对。网关以 `--orchestrator-jwks`、`--orchestrator-issuer`、`--orchestrator-audience` 指明编排方，签发方与受众须和账号系统不同；不配置则没有这组接口。
+
+1. 编排方创建 Agent：`POST /v1/agents`（`requestId`、`accountId`、`displayName`）。
+2. 每次启动、唤醒、迁移或恢复之前：`POST /v1/agents/{agentId}/launches`（`launchId`、`previousInstance`、`dataOrigin`）。旧实例的密钥立即失效。只有确知旧实例已停止才能写 `terminated`，否则写 `unknown`，新实例会等 90 秒再接入，以免任务跑两遍。
+3. 把返回的 `launchGrant` 写入新实例的 tmpfs，并启动宿主机：
+
+```bash
+node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /data/host.sqlite --workspace /data/work \
+  --launch-grant-file /run/starlink/grant --key-file /run/starlink/key.json
+```
+
+做内存快照之前先向宿主机发送 `SIGUSR2`，等它输出 `HOST_SNAPSHOT_READY` 再拍摄，拍摄之后才签发下一份授权。
+
 ## 一键运行全量验收
 
 需要 Node.js `>= 22.19`。仓库是 npm workspaces：每个包在自己的 `package.json` 声明运行时依赖，根目录只放工具链与跨包测试的依赖。
@@ -56,6 +71,6 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db h
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (12/12) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (15/15) -> 56/56 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (12/12) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (15/15) + 云端启动授权 (12/12) -> 68/68 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 ```

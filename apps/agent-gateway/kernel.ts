@@ -218,11 +218,14 @@ export class StatelessAgentGateway {
   private readonly activeApprovalAgentsByAccount = new Map<string, Set<string>>();
   private readonly now: () => number;
 
-  constructor(controlDb?: DatabaseSync, opts?: { readonly now?: () => number }) {
+  constructor(
+    controlDb?: DatabaseSync,
+    opts?: { readonly now?: () => number; readonly previousLeaseMs?: number },
+  ) {
     this.controlDb = controlDb ?? new DatabaseSync(":memory:");
     this.now = opts?.now ?? Date.now;
     this.initControlSchema();
-    this.registry = new AgentRegistry(this.controlDb);
+    this.registry = new AgentRegistry(this.controlDb, { previousLeaseMs: opts?.previousLeaseMs });
   }
 
   private initControlSchema(): void {
@@ -263,7 +266,17 @@ export class StatelessAgentGateway {
           UPDATE agent_registry SET revoked = 1, lease_holder_id = NULL;
         `);
       }
+      if (existingVersion === 411) {
+        // 412：凭证来源增加 'launch'。SQLite 不能修改 CHECK，只能重建表。
+        this.controlDb.exec("ALTER TABLE agent_credentials RENAME TO agent_credentials_411");
+      }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
+      if (existingVersion === 411) {
+        this.controlDb.exec(`
+          INSERT INTO agent_credentials SELECT * FROM agent_credentials_411;
+          DROP TABLE agent_credentials_411;
+        `);
+      }
       this.controlDb.exec(`PRAGMA user_version = ${GATEWAY_CONTROL_SCHEMA_VERSION}`);
       this.controlDb.exec("COMMIT");
     } catch (err) {

@@ -17,6 +17,7 @@ import {
   type EnrollmentStatus,
 } from "@starlink/gateway-contracts";
 
+import { gatewayRequest } from "./gatewayHttp.ts";
 import {
   hasLocalData,
   localDataOwner,
@@ -32,36 +33,6 @@ import {
 } from "./hostKeyStore.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function request<T>(url: string, body?: { readonly request: string }): Promise<T> {
-  let res: Response;
-  let json: unknown;
-  try {
-    res = await fetch(url, {
-      ...(body && {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    });
-    json = await res.json();
-  } catch (err) {
-    throw new ProtocolInvariantError(
-      "GATEWAY_UNREACHABLE",
-      `Cannot reach gateway: ${err instanceof Error ? err.message : String(err)}`,
-      true,
-    );
-  }
-  if (res.ok) return json as T;
-  const { code, message, retryable } = (json ?? {}) as Partial<ProtocolInvariantError>;
-  throw new ProtocolInvariantError(
-    code ?? `HTTP_${res.status}`,
-    message ?? "Gateway rejected the request",
-    retryable ?? res.status >= 500,
-  );
-}
 
 export interface EnrollmentPrompt {
   readonly userCode: string;
@@ -116,7 +87,7 @@ export async function enrollHost(opts: {
         displayName: opts.displayName ?? os.hostname(),
         platform: `${os.type()} ${os.release()}`,
       };
-      const created = await request<EnrollmentCreated>(base, {
+      const created = await gatewayRequest<EnrollmentCreated>(base, {
         request: await signWithHostKey(key, AGENT_JWS_TYPE.enrollmentRequest, "jwk", claims),
       });
       const pending: PendingEnrollment = {
@@ -134,7 +105,7 @@ export async function enrollHost(opts: {
     };
 
     const status = (p: PendingEnrollment): Promise<EnrollmentStatus> =>
-      request<EnrollmentStatus>(`${base}/${p.enrollmentId}`);
+      gatewayRequest<EnrollmentStatus>(`${base}/${p.enrollmentId}`);
 
     const resume = async (): Promise<PendingEnrollment | null> => {
       const saved = keyStore.load().pendingEnrollment;
@@ -178,7 +149,7 @@ export async function enrollHost(opts: {
             enrollmentId: pending.enrollmentId,
             expectedAccountId,
           };
-          enrolled = await request<EnrolledAgent>(`${base}/${pending.enrollmentId}/confirm`, {
+          enrolled = await gatewayRequest<EnrolledAgent>(`${base}/${pending.enrollmentId}/confirm`, {
             request: await signWithHostKey(
               pending.key,
               AGENT_JWS_TYPE.enrollmentConfirm,
@@ -204,6 +175,7 @@ export async function enrollHost(opts: {
     writeHostIdentity(db, {
       agentId: enrolled.agentId,
       accountId: enrolled.accountId,
+      hostMode: "local_hosted",
       needsDisasterRecovery: pending.needsDisasterRecovery,
     });
     keyStore.update({ active: pending.key, pendingRotation: null, pendingEnrollment: null });
