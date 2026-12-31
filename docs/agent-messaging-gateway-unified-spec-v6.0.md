@@ -1302,7 +1302,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    - **旧死连接即时接管（`T60`）**：Agent 以更高 `(mailboxEpoch, connectionGeneration)`（或更高 `authorityEpoch`）重连时，**无需干等 30s 租约超时**，立即接管旧连接尚未结算的 `claimed` 指令；接管后同样按上表定序，同会话的前序先对账、后序再派发；
    - **在线提交走同一条路径**：在线提交先登记信箱行，就绪则直接派发；未就绪且 `offlineAllowed = true` 时以 `pending` 入箱并返回 `accepted_by_mailbox`，不占住调用方。`offlineAllowed = false` 的指令（审批、恢复队列、切换引擎）未就绪时不入箱、不留正文，返回可重试的 `MAILBOX_PREDECESSOR_PENDING`，由用户当面重试；
    - **Host 侧要求**：Host 必须能同时接收多条 `consumeMailboxCommand`，并逐条独立应答，不得等待前一条应答后才读取下一条。落盘仍由单写者 `EventSink` 串行提交并分配 `pts`，因此跨会话到达顺序变化不影响客户端看到的全局顺序；
-   - **停止的等待上界**：目标提交已结清或本就不在信箱中时，停止的排队等待为 `0`。目标提交已派发但未结清时，停止只等这一条，最坏等到它的租约（`30s`）与对账结束。目标提交**从未派发**（仍为 `pending`，例如同会话前一条卡住）时，客户端应直接用 `mailbox.cancel` 撤回它，立即生效且不经过 Host；撤回返回 `MAILBOX_ALREADY_CLAIMED` 时再改发停止。Host 完全失联时任何规则都无法送达停止，界面应显示“停止等待送达”，不得显示为已停止；
+   - **停止的等待上界**：目标提交已结清或本就不在信箱中时，停止的排队等待为 `0`。目标提交已派发但未结清时，停止只等这一条，最坏等到它的租约（`30s`）与对账结束。目标提交**从未派发**（仍为 `pending`，例如同会话前一条卡住）时，客户端应直接用 `mailbox.cancel` 撤回它，立即生效且不经过 Host；撤回返回 `MAILBOX_ALREADY_CLAIMED`，或提交仍在本机而结果未知（`OUTBOX_DELIVERY_UNKNOWN`，§7.4）时，改发停止。Host 完全失联时任何规则都无法送达停止，界面应显示“停止等待送达”，不得显示为已停止；
    - **相对剩余预算与服务端授时隔离（`T44`、`T60`）**：网关随每条指令下发 `claimNowMs` 与相对值 `remainingBudgetMs`，Agent `EventSink` 与 `Early Stop` 3s 计时器一律采用受控服务端/本机单调时钟，**彻底免疫客户端 `+1h` 伪造 `command.nowMs` 时钟偏移**；
    - **同批离线“提交即撤/停”与首轮提升兼容（`T56`、`T62`）**：停止会等待同批的目标提交先结清；`ConversationSummaryView` 显式暴露 `activeRunAttemptId`；离线信箱支持 `conversation.create / markRead / updateMeta` 全套策略准入指令，且 `turn.interrupt(expectedRunAttemptId: null)` 同时兼容尚未分配 Attempt 的排队项与同批刚唤醒/刚提升的首轮 `attempt_no = 1` 未完结项；
    - **迟到旧 `claimId` 严格隔离（`T38`）**：`settleClaimedMailboxEntry` 原子校验 `WHERE status = 'claimed' AND claim_id = ?`（`changes !== 1` 即抛 `STALE_MAILBOX_CLAIM`）。
@@ -1661,7 +1661,13 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 3. **由连接状态驱动，不另设重连**：提交时若没有连接，向 Supervisor 请求一次；请求失败即答复提交者“已保存在本机”，此后何时重连由 §7.3 决定，后台省电规则不因发件箱非空而改变。连上后立即发送全部可发送的指令；网关可重试的拒绝按 `500ms` 到 `30s` 退避重试，只拖住同会话依赖它的后序；
 4. **答复丢失即结果未知**：发出之前先记下“已尝试”。没有得到答复的指令显示为 `unconfirmed`，联网后以同一 `clientCommandId` 重发，由网关去重并给出真实结果，不会重复执行。发出过的指令即使已超过时限，也不由本地宣布过期，而是带着超限的 `clientElapsedMs` 再问一次；
 5. **不静默丢弃**：从未发出就过期的指令（含重启后作废的停止），以及提交者已不在等待时被网关拒绝的指令，保留为 `rejected` 并附原因，直到用户清除或重新提交；
-6. **撤回**：从未发出的指令在本机直接撤回，离线也立即生效。发出过的以网关为准：先 `mailbox.cancel`，网关查无记录时才在本机撤回；期间不得重发；
+6. **只撤回做得到的**：能否撤回取决于指令此刻在哪里，SDK 不承诺做不到的撤回：
+   - **从未发出**（`queued`）：在本机直接撤回，离线也立即生效，保证不执行；
+   - **发出过、结果未知**（`sending` / `unconfirmed`）：可能已送达，不能撤回，返回 `OUTBOX_DELIVERY_UNKNOWN`；用户只能停止（`turn.interrupt`）。网关查无记录也不能证明它不会执行，因为旧连接上的请求可能迟到。界面显示“可能已送达”，联网后按第 4 条核对；
+   - **网关已受理**（已离开发件箱）：由 `mailbox.cancel` 原子裁决，尚未派发的仍可撤回，墓碑会拦住迟到的重复请求；
+   - **已被拒绝**（`rejected`）：只清除提示。重新提交同一 ID 时，保留它发出过的事实。
+
+   “已尝试”必须在发出之前真正落盘（SQLite `synchronous = FULL`），App 重启或设备断电后仍据此判断；没有这项记录的旧库，升级时一律按发出过处理；
 7. **时钟证据不足时只暂停受影响的会话**：某条 `ordered` 指令的年龄无法判断时，保留它并暂停同会话依赖它的后序，不阻断其他会话。其他会话的指令各自按 §7.2 的时间证据判断；
 8. **受理后仍保留副本（尚未实现，随 §6.4 落地）**：指令到达终态后才清除本地正文，用于 §6.4 的有损切换补投；仍受原 TTL 约束，并随账号库物理隔离。
 

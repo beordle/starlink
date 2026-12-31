@@ -25,7 +25,7 @@ export interface OutboxEntry extends MailboxRoute {
   readonly command: MailboxCommand;
   /** 用户操作时看到的日志代次，之后的同步不会改写它。 */
   readonly originEventLogId: string | null;
-  /** 至少发出过一次，网关可能已经受理；此后只有网关能回答它的结果。 */
+  /** 至少发出过一次，网关可能已经受理；此后只有网关能回答它的结果，本机不能再撤回。 */
   readonly attempted: boolean;
   /** 不会再发送的原因；仍在等待发送时为 null。 */
   readonly rejection: { readonly code: string; readonly message: string } | null;
@@ -67,7 +67,8 @@ export class OutboxStore {
   }
 
   /**
-   * 写入一条指令。同一 ID、同一内容重复提交时返回已有的那条；已被拒绝的则作为新的一次提交重新排队。
+   * 写入一条指令。同一 ID、同一内容重复提交时返回已有的那条；已被拒绝的则作为新的一次提交重新排队，
+   * 但仍记得它发出过：之前的请求可能迟到，重新提交不会让它变回“从未发出”。
    */
   enqueue(input: {
     readonly agentId: string;
@@ -98,8 +99,8 @@ export class OutboxStore {
     this.db
       .prepare(
         `INSERT INTO local_pending_commands
-         (account_id, agent_id, client_command_id, conversation_id, command_kind, origin_event_log_id, enqueued_boot_id, enqueued_monotonic_ms, enqueued_wall_clock_ms, enqueued_server_clock_ms, payload_json, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')`,
+         (account_id, agent_id, client_command_id, conversation_id, command_kind, origin_event_log_id, enqueued_boot_id, enqueued_monotonic_ms, enqueued_wall_clock_ms, enqueued_server_clock_ms, payload_json, attempted, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')`,
       )
       .run(
         this.accountId,
@@ -113,6 +114,7 @@ export class OutboxStore {
         this.clock.wallMs(),
         this.clock.serverMs(),
         payloadJson,
+        existing?.attempted ? 1 : 0,
       );
     return this.find(clientCommandId)!;
   }
