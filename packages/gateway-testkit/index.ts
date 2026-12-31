@@ -23,6 +23,7 @@ export { createTestIdentityProvider, type TestIdentityProvider } from "./identit
 export {
   makeMemoryHostKeyStore,
   openSouthConnection,
+  connectTestAgent,
   registerTestAgent,
   startEnrolledHost,
   type SouthConnection,

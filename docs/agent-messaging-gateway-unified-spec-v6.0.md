@@ -24,7 +24,7 @@
 9. [`Starlink-Forward` 多集群反向隧道织网：`1+0` 按需建连、`N/R` 机群防雪崩、四级流控、Redis 回滚免疫、`105s` 优雅摘流与 BYOM 安全规范](#9-南向控制数据双通道反向连接与-agent-endpoint-安全规范)
 10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#35）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
 11. [基于 `Effect v4` 的传输无关 `Layer` 架构、JS 控制面/数据面性能纪律与五层全自动化测试基座](#11-基于-effect-ts-的可替换-layer-架构与五层全自动化测试基座学习-t3code-工程精髓)
-12. [全量协议一致性与故障注入验收矩阵（`T01–T168` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t168与收敛研发优先级)
+12. [全量协议一致性与故障注入验收矩阵（`T01–T175` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t175与收敛研发优先级)
 
 ---
 
@@ -236,7 +236,7 @@ apps/
 | 代次 / 标识 | 签发者与持久化机制 | 解决的一致性问题 |
 | --- | --- | --- |
 | **`authorityEpoch: number`**（`AgentAuthorityLease`） | 控制面 `agent_registry` 持久化签发单写者租约 `{ agentId, authorityEpoch, holderInstanceId, expiresAtMs }` | **防跨实例克隆脑裂（`T13`）**：云端实例迁移时，同一时刻仅持有有效最高 `authorityEpoch` 的唯一实例可认领副作用、写共享存储与连网关。更换密钥（轮换除外）或 Host 进程重启时递增，同一进程断线重连时不变（§6.6） |
-| **`connectionGeneration: number`** | 网关先在持久库以步长 `+100` 抬升 `allocated_gen_ceiling`，再在 Redis 内单调递增签发 | **防闪断旧连接串包与 Redis 重启回退（`T06`）**：旧连接被换代后即刻收 `FRM_FIN` 强关且无法再领取任务；Redis 内存全丢也不会发生代次回退 |
+| **`connectionGeneration: number`** | 每次连接在控制面 SQL 的事务内 `connection_generation + 1` 签发；更换或撤销凭证时同样加一 | **防闪断旧连接串包与 Redis 重启回退（`T06`）**：旧连接被换代后即刻收 `FRM_FIN` 强关且无法再领取任务；Redis 内存全丢也不会发生代次回退。多个副本共用一个控制面：每个认领与结算事务都核对代次是数据库里最新的，副本不得只凭内存认定连接仍归自己（`T170`） |
 | **`runAttemptId: string`** | Agent 本地 `EventSink` 为每次 Run 执行尝试签发 | **防旧执行尝试篡改状态（`T06`）**：Provider 回报必须经 `writeIfRunCurrent(runId, runAttemptId)` 核验，连接重连不误杀本机合法运行中的任务 |
 | **`eventLogId: string`** | Agent 本地 `EventSink` 在建库或从异步灾备快照恢复时旋转生成 UUID | **防历史回退串读与灾备回滚双跑（`T12`、`T27`）**：与 `pts` 组成不可分割的 `(agentId, eventLogId, pts)` 游标，旋转时强制客户端清理该 Agent 旧时间线与空洞 |
 | **`mailboxEpoch: number`**（v6.1） | 控制面 `mailbox_ownership` 在切换信箱归属时递增；Host 持久化见过的最大值 | **防 Cell 切换后双 Cell 同时派发（`T139`）**：连接新旧按 `(mailboxEpoch, connectionGeneration)` 字典序比较，Host 拒绝更小的 `mailboxEpoch`；即使备地域的 `allocated_gen_ceiling` 落后，也不会让旧连接重新占优 |
@@ -281,7 +281,6 @@ export const PROTOCOL_LIMITS = {
   PUBLISH_SHED_CONSECUTIVE_SLOW: 3,
   PUBLISH_SHED_WINDOW_MS: 30_000,
   TUNNEL_FRAME_CHUNK_BYTES: 64 * 1024,
-  GEN_ALLOCATION_STEP: 100,
 } as const;
 
 /**
@@ -1033,7 +1032,7 @@ CREATE INDEX IF NOT EXISTS idx_queue_recovery_conv_status
    - **原始提问真源与 `<= 4,096B` 内联预览投影分离（`T113`）**：`runs.prompt_text` 完整无损保存 `<= 16KiB` 信箱命令提问全文（供引擎真实执行与灾备确认前 `getRunPromptDetail / inspectRunFullPrompt` 逐字核对 SHA-256 及末尾参数差异），而普通提交与灾备挂起写入 `timeline_items` 的 `user_message` 统一计入 JSON 转义与省略号 UTF-8 字节开销按 Unicode 码点截取至 `<= 4,096B` 并附带 `fullTextBlob(agent-local, sha256, sizeBytes)`，彻底消除 `4,097B~16KiB` 合法信箱消息因内联超限反复阻塞重连；
    - **五字段必填恢复范围契约、基于 SQLite `SAVEPOINT` 的精确拆批、最小原子事件联合字节预算、无碰撞 `attemptId / interactionId` 编码与全入口标识门禁（`T114`、`T115`、`T118`、`T119`、`T124`、`T125`、`T127`、`T129`、`T131`、`T133`）**：公共客户端/网关恢复入口在类型与运行时强制要求完整五字段 `ExpectedRecoveryScope(log, ids, blockingAttemptIds, handoffReservations, scopeDigest)` 并核验 `scopeDigest` 自洽性（缺任一字段抛 `RESUME_SCOPE_REQUIRED`；低层直调兼容路径对未提供类别亦按 `[]` 零授权比较）。展示读取与写事务核验共用单一有序查询 `readConversationRecoveryTargetsInternal`；校验通过后固化 `queue_recovery_operations(status = 'draining', next_chunk_index)`，首批与续批共用 `packExactFrozenRecoveryChunkInternal`。为保证**单条最小不可拆分事件叠加会话摘要**在极端标识下亦绝不越界或死锁，协议在网关在线/离线入口、Host 全部命令与 Provider 回报入口、以及客户端本地离线发件箱入队处**早于 `ensureAgentRegistered` 与任何写库操作**实施确定性字节上限与入箱前置校验（`MAX_ROUTING_ID_BYTES = 512B`、`MAX_RUN_ID_BYTES = 3,900B`、`MAX_MAILBOX_COMMAND_BYTES = 16KiB`，被拒请求零写入残留；`runId` 采用三段互斥无碰撞 `deriveBoundedAttemptId`；`AcpLifecycleNormalizer` 对 `> 256B` 的组合权限关联键自动切换为 `acp_perm_h_<64hex>_e<epoch>_k<seq>~` 有界单射键，Host 缺省 `interactionId` 对超长 `agentId` 自动回退至 `ix_h_<64hex>:<pts>~`，确保任意合法长标识生成的审批卡均 `<= 512B` 可被网关与客户端闭环批准；跨不同 `commandId` 重复提交已存在 `runId / itemId` 时在信箱消费层转为时间线拒绝通知，绝不队头阻塞后续合法消息）；Host SQLite 无损保存原始 `conversations.default_native_thread_ref / title`（供 `ProviderAdapter` 原样执行），线上摘要对 `> 256B` 的 `nativeThreadRef` 映射为 `75B` `ref:sha256:<64-hex>` 句柄，并在单条原子事件组超预算时由 `fitEventsConvSummariesToByteBudget` 按剩余 UTF-8 字节二分裁剪展示字段。
    - **客户端写事务读代次复核、全文复算、Schema `410` 零推断来源迁移与三端单调 `user_version` 防回写守卫（`T120`、`T121`、`T122`、`T126`、`T128`）**：客户端 `revalidateTimelineRange`、`paginateOlderUnifiedChatList` 与 `syncWithAgent -> applyDifference / applyDeltaBatches` 均在 `BEGIN IMMEDIATE` 写事务内重新读取持久游标（核对 `requestedLog !== null && current === requestedLog === replyLog`，未知 `compatibility.critical = true` 顶层事件亦必须在该写事务游标核验通过后才允许提交 `upgrade_required = 1`，迟到旧代次关键事件仅报 `STALE_EVENT_LOG_RELOAD_REQUIRED` 绝不污染新代次升级标记）；Client 副本库版本号升至 `410`（Host / Gateway 保持 `409`），凡从 `< 410` 升级的库一律不从当前游标推断回填旧行来源，而是保留草稿/游标并将存量行重置为 `(synced_event_log_id = '', stale = 1, synced_revision = 0)`，同时安装 `BEFORE INSERT / BEFORE UPDATE` 双向触发器 `CLIENT_ROW_SOURCE_REQUIRED` 阻止任何在途旧句柄写入无来源有效行；三端 SQLite 初始化在事务首句读取 `PRAGMA user_version`，高于自身支持版本时立即回滚报错（`CLIENT_SCHEMA_NEWER / HOST_SCHEMA_NEWER / GATEWAY_SCHEMA_NEWER`）。
-3. **Launcher 自升级（收敛至 P2 独立专项设计）**：升级快照前必须先排空并停写旧进程（禁止在旧进程继续接单产生外部副作用的情况下回滚旧 SQLite 快照）。
+3. **Launcher 自升级（Launcher 本身收敛至 P2 独立专项设计）**：升级快照前必须先排空并停写旧进程（禁止在旧进程继续接单产生外部副作用的情况下回滚旧 SQLite 快照），排空见 §5.5。
 4. **幂等回执 GC 寿命公式（`T24`）**：
    $$\text{TTL}(\texttt{command\_receipts}) \ge 2 \times \max_{k \in \text{OfflineAllowed}}\text{COMMAND\_POLICIES}[k].\text{ttlMs}$$
    默认 `30 天 >= 2 × 7 天`（客户端本地无网队列同样由 `COMMAND_POLICIES[k].ttlMs` 单调时钟约束，不再存在第二套独立重发 TTL），终态 `effect_outbox / push_outbox` 保留 7 天后异步 `LIMIT 500` 分批清理。
@@ -1154,6 +1153,16 @@ export type NormalizedProviderEvent =
 - **延迟配置宣告与 `"Default"` 哨兵剥离**：等待 `session/new` 吐出可用配置后再应用，绝不把 `"Default"` 字符串当作模型 ID 发给引擎；
 - **异常退出全量收口（Terminal Settlement）**：完成、取消、`usage_limit` 与子进程异常退出四条路径，均必须将所有打开的工具调用、子 Agent 与未决权限请求收口至终态。
 
+### 5.5 升级：换进程与版本并存（`T171–T174`）
+升级采用约束换取简单：不支持任意版本混跑，违反约束的一方被明确拒绝，而不是出错。
+
+1. **先网关，后宿主机与客户端**：客户端领取 `wsTicket` 与宿主机 `SOUTH_HELLO` 都携带 `protocolVersion`，网关只支持当前版本与上一个版本。更旧的返回 `PROTOCOL_VERSION_TOO_OLD`，须升级；更新的返回可重试的 `PROTOCOL_VERSION_TOO_NEW`，等网关升级后自然接上。不带版本号的对端按版本 1 处理。Endpoint 流格式另有自己的 `streamProtocol`（§9）。
+2. **控制库同一时刻只有一个结构版本可写**：滚动升级时，新副本先迁移控制库；旧副本的每个写事务都核对 `user_version`，不符即回滚并返回可重试的 `GATEWAY_SUPERSEDED`，随后摘除就绪并断开全部连接。因此迁移不必兼容旧代码，代价是切换时所有连接各重连一次。旧副本已发出、来不及记录结果的指令，由新副本按既有规则与 Host 对账。
+3. **宿主机先排空，再换进程**：排空期间不启动新任务，照常收指令、停止与审批；正在执行的任务全部结束后报告完成。新任务留在 Agent 本地队列，由接替的进程启动。等待审批的任务也算正在执行，因此排空没有时限；未排空就结束进程时，在途任务按崩溃处理，记为 `unknown`，不自动重跑。本机与平台托管相同，后者在排空之后再做挂起准备（§6.6）。
+4. **一份 Host 数据同一时刻只由一个进程使用**：启动时占用与数据库同目录的锁，占不到即以 `HOST_DATA_IN_USE` 退出，在兑换启动授权之前就检查。锁由操作系统随进程释放。
+5. **不得让旧版本打开新数据**：回滚程序而保留新数据库时，旧版本以 `HOST_SCHEMA_NEWER` 拒绝启动。回滚到升级前的数据库快照，必须按灾备恢复换代（§5.3 第 2 条）。
+6. **客户端升级后自动解锁**：`upgrade_required` 闭锁时记录拦下它的事件名；新版本认识该事件时，打开本地库即解除闭锁，从原游标继续读，仍有不认识的关键事件则再次锁定。
+
 ---
 
 ## 6. 云端轻网关：`Durable Command Mailbox`、一次性票据、宿主机登记、削峰与路由（`apps/agent-gateway`）
@@ -1168,7 +1177,7 @@ CREATE TABLE IF NOT EXISTS agent_registry (
   host_mode               TEXT NOT NULL DEFAULT 'local_hosted',
   revoked                 INTEGER NOT NULL DEFAULT 0,
   endpoint_allowlist_json TEXT NOT NULL DEFAULT '["chat"]',
-  allocated_gen_ceiling   INTEGER NOT NULL DEFAULT 0,
+  connection_generation   INTEGER NOT NULL DEFAULT 0,
   authority_epoch         INTEGER NOT NULL DEFAULT 0,
   lease_holder_id         TEXT,
   active_credential_id    TEXT,
@@ -1256,6 +1265,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 2. **全入口先登记 `claimed` 租约后派发、派发代次锚定三值历史证据（`committed / expired_closed / indeterminate_closed`）、实际派发扣时与可执行状态转移表（`T26`、`T60`、`T66`、`T68`、`T78`、`T81`、`T84`、`T85`、`T86`、`T88`–`T92`）**：
    - **全客户端写入口合一 + 实际派发时刻扣减排队耗时（`T66, T78, T81, T86, T89, T92`）**：包括客户端 `clickApprovalOnClient` 在内的所有写操作统一经 `submitMailboxCommand` 入账（`routeToActiveAgent` 仅限只读拉取）。网关保留原始 `command_expires_at_ms`，在前序依赖结清、真正派发给 Host 的时刻重新扣减排队等待时间并下发 `remainingBudgetMs`，再由 Host 本机单调时钟继续计时；且仅已结算终态墓碑允许在 `>30d` 且新请求通过准入后回收，未结算记录永不因超期重复请求被删（`T91`）；
    - **网关持久化 `dispatched_event_log_id` 与三值历史证据完整性（`T85, T90`）**：网关在首次向在线 Host 派发或被 `claimMailboxBatch` 认领时持久化该连接真实的 `dispatched_event_log_id`（与客户端提交的 `submitted_event_log_id` 分列保存）。对账未查到回执时，始终先写入关闭记录阻止迟到提交，但仅在 `dispatched_event_log_id !== null && dispatched_event_log_id === currentEventLogId` 且 `commandCreatedAtMs >= receipt_history_floor_ms` 时返回 `expired_closed`（`expired`）；即使客户端传 `submittedEventLogId = null` 且灾备恢复机时钟重合（`0ms`）或偏慢（`-1000ms`），仍确定性返回 `indeterminate_closed`（`indeterminate`）；
+   - **停止以目标提交送达的时间线为准（`T169`）**：灾备换代后，客户端可能还拿着旧画面，或从未同步过。同一信箱里的目标提交若首次派发就落在当前时间线上，停止必然指向它，网关随停止下发 `targetEventLogId`，Host 据此执行；否则仍以客户端提交时的画面为准，旧画面上的停止不得误停换代后的同名任务；
    - **全链路单一规范化 `payload_sha256`（`T68, T84`）**：全部用户命令强制校验同一规范化语义摘要，同 `commandId` 篡改任意目标参数必抛 `COMMAND_ID_PAYLOAD_MISMATCH`；
    - **直接驱动运行时的 `mailbox_commands` 可执行状态转移表（由 `contracts.ts` `MAILBOX_SETTLEMENT_TRANSITIONS` + `resolveMailboxTransitionRule` 约束运行时并自动同步生成，竖线已转义）**：
 
@@ -1299,7 +1309,19 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 4. **超期指令同样严格走两阶段 `claim → Agent 落盘回执 → Gateway 置 NULL`（`T39`、`T44`、`T52`）**：对 `command_expires_at_ms < gatewayClaimNowMs` 的超期指令，网关在 `claimBatch` 中同样分配 `claimId` 租约下发并标记 `ttlExpiredAtGateway: true`，**绝不在网关事务内跨网查 Agent 或提前抹掉 `command_json = NULL`**；Agent 本地先查 `command_receipts`（若此前曾执行成功仅丢 ACK 则回 `committed`，否则在本地 `EventSink` 落盘 `MAILBOX_COMMAND_TTL_EXPIRED` 提示后回 `expired`），网关收到合法 `claimId` 结算 ACK 后才原子置 `command_json = NULL`——即使中途断网重连也绝不丢失过期提示。
 5. **拒绝绝不静默吞单（`T20`）**：Agent 消费已领指令若遇到业务拒绝（如 `expectedRunAttemptId` 已切换或已结束，或目标任务已被撤回、过期而从未到达），目标会话仍存在则在本地 `EventSink` 追加 `command_rejected_notice` 未读提示项后置 `status = 'committed', command_json = NULL`；目标会话不存在或已删则先写入关闭回执，再置信箱行 `status = 'rejected'`（保留 48h 推回客户端标红提示）。先封口是因为会话可能随后才建立，此时旧连接上迟到的同一请求不得再执行。
 
-6. **可执行模型**：本节与 §5.2–5.3 的停止、崩溃恢复规则由 `specs/mailbox.qnt` 描述，CI 对它做两件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”“就绪指令只因本车道名额用完而等待”等性质；`npm run test:model` 把模型生成的操作序列重放到真实的账本、派发器和 Host 内核上，逐步比对状态。改动这些规则时先改模型。客户端以同一 ID 重发（§7.4）在模型里是任何时候都可能发生、且不改变任何状态的动作；发件箱自身的断网、撤回与重启由 `test/client-outbox.property.test.ts` 随机交错覆盖。模型未覆盖灾备换代、凭证吊销、多网关副本和引擎切换。
+6. **可执行模型**：协议规则由 `specs/` 下的 Quint 模型描述，改动规则时先改模型。CI 做两件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查下列性质；`npm run test:model` 把模型生成的操作序列重放到真实实现上，逐步比对状态。
+
+   | 模型 | 范围 | 主要性质 | 重放 |
+   | --- | --- | --- | --- |
+   | `mailbox.qnt` | 单副本内的认领、租约、定序、名额、停止与审批、崩溃恢复 | 每次尝试至多启动一次；停止生效后不再启动、不再放行审批；账本终态与 Host 事实一致 | 是 |
+   | `network.qnt` | 多客户端 × 多网关副本 × 多 Agent：迁移、吊销、重新配对、网关滚动升级 | 只有当前连接能领到指令；吊销只影响被吊销的 Agent；被取代的副本不再写入 | 是 |
+   | `launch.qnt` | 云端实例的启动授权与写者租约（§6.6） | 两个实例不会同时认领副作用；旧备份必按灾备方式启动 | 是 |
+   | `recovery.qnt` | 灾备恢复换代（§5.3） | 旧时间线的任务不自动重跑；先提交后停止在换代后仍成立 | 是 |
+   | `handoff.qnt` | 引擎接力（§5.2），多个客户端各持新旧画面 | 同一会话不并行；放弃过的任务不复活；动过手的任务不接力 | 是（换引擎目前只有内核接口，没有客户端入口） |
+   | `upgrade.qnt` | 宿主机换进程与协议版本并存（§5.5） | 排空过的升级不打断任务；一份数据只有一个使用者 | 是 |
+   | `cells.qnt` | Cell 切换与补投（§6.4） | 不重复执行；撤回过的任务不复活 | 否（代码未实现） |
+
+   客户端以同一 ID 重发（§7.4）在模型里是任何时候都可能发生、且不改变任何状态的动作；发件箱自身的断网、撤回与重启由 `test/client-outbox.property.test.ts` 随机交错覆盖。
 
 ### 6.3 一次性 `wsTicket` 握手、逐 RPC 权限、实时吊销与慢库削峰（`T24`、`T33`、`T34`）
 1. **10 秒一次性 `wsTicket`（URL 零长效凭证，`T33`）**：客户端先通过 HTTPS `POST /v1/ws-tickets`（校验 Bearer/DPoP）在 Redis 生成 `amg:wsticket:{nonce}`（TTL `10s`，绑定 `accountId, deviceId, scopes`），随后连接 `wss://<gw>/ws/client?ticket={nonce}`；网关在 HTTP Upgrade 时执行原子 `GETDEL` 一次性核销，重放或过期票据直接 `401` 拒绝；连接建立后每个 RPC 独立核验 `scopes`，支持连接内 `AUTH_REFRESH` 无感续期。
@@ -1325,8 +1347,8 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    | **整个地域不可用（有损，RPO > 0）** | 使用跨地域异步副本。推进 `mailbox_epoch` 的同一事务内，将所有恢复出的未终态 `turn.submit` 置 `requires_reconfirmation = 1` | 恢复出的任务等用户确认；未复制到的指令按第 4 条补投 |
 
    无法证明副本已追平时，一律按有损处理。
-4. **有损切换的补投**：客户端收到 `accepted_by_mailbox` 后不删除本地副本，只标记 `accepted` 并记录 `mailboxEpoch`，直到指令进入终态。发现 `mailboxEpoch` 变大后，对每条 `accepted` 记录先用原 `clientCommandId` 查询结果；仅当信箱查无记录且未超出原 TTL 时，才以**同一个 `clientCommandId`** 补投，已耗时照常扣减。补投的 `turn.submit` 同样置 `requires_reconfirmation = 1`，因为它可能曾在另一台设备上被撤回，而撤回记录没有复制过来。已在旧 Cell 执行过的指令会命中 Host 的 `command_receipts`，直接返回 `committed`，不会再次执行。
-5. **待确认指令的处理**：Host 先查 `command_receipts`；没有回执且 `requiresReconfirmation = true` 时，将 `turn.submit` 落为已有的 `needs_user_confirmation_in_queue`，不启动引擎，也不阻塞其他会话。`turn.interrupt` 仍按 TTL 与 `runAttemptId` 校验后执行；元数据指令按幂等规则执行。
+4. **有损切换的补投**：客户端收到 `accepted_by_mailbox` 后不删除本地副本，只标记 `accepted` 并记录 `mailboxEpoch`，直到指令进入终态。客户端在**首次发出时**就记录 `mailboxEpoch`，并拒绝比已见最大值更小的连接。判断依据是状态而不是事件：凡记录的 `mailboxEpoch` 小于已见最大值，不论是 `accepted` 还是已发出却没等到应答，都先用原 `clientCommandId` 查询结果；仅当信箱查无记录且未超出原 TTL 时，才以**同一个 `clientCommandId`** 补投，已耗时照常扣减。补投的 `turn.submit` 同样置 `requires_reconfirmation = 1`，因为它可能曾在另一台设备上被撤回，而撤回记录没有复制过来。已在旧 Cell 执行过的指令会命中 Host 的 `command_receipts`，直接返回 `committed`，不会再次执行。
+5. **待确认指令的处理**：带 `requires_reconfirmation` 的行可能已在旧 Cell 派发过，网关不得凭 `pending` 状态直接撤回，撤回与到期都须经 Host 对账封口。Host 先查 `command_receipts`；没有回执且 `requiresReconfirmation = true` 时，将 `turn.submit` 落为已有的 `needs_user_confirmation_in_queue`，不启动引擎，也不阻塞其他会话。`turn.interrupt` 仍按 TTL 与 `runAttemptId` 校验后执行；元数据指令按幂等规则执行。
 6. **吊销不能因切换而失效**：凭据吊销与解绑的频率低、后果重，必须在跨地域副本也持久化后才返回成功。有损切换后，`authority_epoch` 取本地值与 Host 上报的 `min_fenced_authority_epoch` 中的较大者再加一，避免租约代次回退。
 7. **明确不承诺的情况**：地域级灾难中，若指令尚未跨地域复制，且原设备已卸载 App 或丢失本地数据，则指令无法找回，系统也无法知道它存在过。若产品要求消除这一例外，就必须把“已受理”改为跨地域同步写入，代价是每次离线提交增加一次跨地域往返，且任一地域故障都会影响受理。
 
@@ -1489,7 +1511,8 @@ CREATE TABLE IF NOT EXISTS local_agent_cursors (
   epoch_rotation_seen  INTEGER NOT NULL DEFAULT 0,
   epoch_observed_at_ms INTEGER NOT NULL DEFAULT 0,
   agent_online         INTEGER NOT NULL DEFAULT 1,
-  upgrade_required     INTEGER NOT NULL DEFAULT 0
+  upgrade_required     INTEGER NOT NULL DEFAULT 0,
+  upgrade_blocked_by   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS local_conversations (
@@ -1889,11 +1912,11 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ---
 
-## 12. 协议一致性验收矩阵（T01–T168）与收敛研发优先级
+## 12. 协议一致性验收矩阵（T01–T175）与收敛研发优先级
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T139–T143`（§6.4）**尚未实现**。
+> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T139–T143`（§6.4）**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |
@@ -1902,7 +1925,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T03** | 命令落盘后丢失 ACK，客户端重复投递相同 `commandId` | 命中 `command_receipts` 与 `execution_key`，引擎仅启动 1 次 |
 | **T04** | 工具已产生副作用，终态落盘前进程崩溃 | 可核对则补齐结果，不可核对则转 `unknown` 且零自动重放 |
 | **T05** | SQLite `COMMIT` 后、广播与发 Push 前进程退出且无后续新消息 | 重连凭 `published_pts < last_pts` 与 `push_outbox` 自动补齐通知 |
-| **T06** | 弱网换代连接接管 + Redis 内存全丢重启 | `allocated_gen_ceiling` 保证 `connectionGeneration` 零回退；`writeIfRunCurrent` 核对 `runAttemptId` |
+| **T06** | 弱网换代连接接管 + Redis 内存全丢重启 | `agent_registry.connection_generation` 保证 `connectionGeneration` 零回退；`writeIfRunCurrent` 核对 `runAttemptId` |
 | **T07** | 两会话使用相同 `itemId` 混合更新并单页折叠拉取 | `(conversationId, eventKind, targetId)` 三维折叠与逐条回放 100% 等价，未读仅计 1 次 |
 | **T08** | 后台 Web 秒回 `SYNC_ACK`，手机锁屏，出现高优审批 | `SYNC_ACK` 不误消手机锁屏审批 Push；前台聚焦该会话时正常抑制 |
 | **T09** | `256 kbit/s` 上行满载传 `64KiB` 数据块时触发中断与多字节中文高频输出 | 双通道消除单 Socket 队头积压，`control` 车道抢占，`CommandOutputHub` 按 UTF-8 字节超 `16KiB` 转尾部替换 |
@@ -2065,6 +2088,13 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T166** | **Agent 上的服务返回 `Set-Cookie`；调用方携带 `Authorization` 与 `Cookie`** | 均不越过网关 |
 | **T167** | **Host 主动拨出的 Data 连接长期闲置** | 由网关关闭，不计入退避；关闭前到达的请求不受影响 |
 | **T168** | **两端 `streamProtocol` 不一致** | 开流返回 `ENDPOINT_PROTOCOL_MISMATCH`，实时输出照常 |
+| **T169** | **灾备恢复后，提交与停止才先后送达，停止所带画面为旧代次或空** | 提交执行、停止生效；没有依据的停止照旧拒绝 |
+| **T170** | **Agent 在两个网关副本间迁移，或在一个副本上被吊销而连接在另一个副本上** | 旧副本从提交那一刻起不再认领或结算；其他 Agent 不受影响 |
+| **T171** | **新版本网关迁移控制库时，旧副本仍持有连接与在途指令** | 旧副本写入一律 `GATEWAY_SUPERSEDED`，`/healthz` 转 `503` 并断开连接；在途指令由新副本对账，不重复执行 |
+| **T172** | **有任务在执行时请求排空，期间又收到新任务；旧进程未退出就启动新进程** | 新任务只入队；执行中的任务结束后才报告排空；第二个进程以 `HOST_DATA_IN_USE` 退出；接替的进程启动排队任务 |
+| **T173** | **宿主机或客户端的协议版本低于上一版本，或高于网关** | 分别为不可重试的 `PROTOCOL_VERSION_TOO_OLD` 与可重试的 `PROTOCOL_VERSION_TOO_NEW` |
+| **T174** | **客户端因未知关键事件锁定后，升级到认识该事件的版本** | 重新打开即解锁并从原游标续读；仍不认识则保持锁定 |
+| **T175** | **接力预约满 30 分钟无人处理，宿主机一直在线** | 自动放弃预约，后面排队的任务随即启动 |
 
 ### 12.2 `Effect v4` 真多进程 + `Starlink-Forward` 故障注入与异步对抗实测矩阵（`@starlink/workspace` 实测全绿）
 

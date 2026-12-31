@@ -19,6 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   AGENT_JWS_TYPE,
+  CONTROL_PROTOCOL_VERSION,
   ENDPOINT_STREAM_PROTOCOL,
   ProtocolInvariantError,
   WS_CLOSE_AGENT_ALREADY_RUNNING,
@@ -67,11 +68,13 @@ import {
   makeLocalEndpointServer,
   parseEndpointOrigin,
 } from "./localEndpoint.ts";
+import { lockHostData } from "./processLock.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
 export { AgentHostRuntime } from "./kernel.ts";
 export { enrollHost, type EnrollmentPrompt } from "./enroll.ts";
 export { AuthorityLease } from "./authorityLease.ts";
+export { lockHostData } from "./processLock.ts";
 export { redeemLaunchGrant, runCloudHost, type CloudHostHandle } from "./cloudHost.ts";
 export {
   NO_KEYS,
@@ -123,6 +126,11 @@ export interface AgentHostDaemonHandle {
   /** 云端托管的宿主机此刻能否认领新的外部副作用；本机托管只取决于凭证。 */
   readonly canClaimEffects: () => boolean;
   /**
+   * 换下这个进程之前调用（规范 §5.5）：不再启动新任务，等正在执行的任务全部结束。
+   * 期间照常收指令、停止和审批；新任务留在本地队列，由接替的进程启动。不可撤销。
+   */
+  readonly drain: () => Promise<void>;
+  /**
    * 仅云端托管。停止认领副作用、放弃租约、清除密钥并断开连接，之后才能做内存快照。
    * 不可撤销：须以新的启动授权重建守护进程。
    */
@@ -171,6 +179,7 @@ export async function startAgentHostDaemon(opts: {
     ? makeLocalEndpointServer(parseEndpointOrigin(opts.endpointOrigin))
     : endpointNotConfigured;
 
+  const unlockData = lockHostData(opts.dbPath);
   const db = new DatabaseSync(opts.dbPath);
   if (opts.dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
@@ -197,6 +206,7 @@ export async function startAgentHostDaemon(opts: {
     enrollment = requireEnrollment();
   } catch (err) {
     db.close();
+    unlockData();
     throw err;
   }
   const { agentId, accountId } = enrollment.identity;
@@ -211,6 +221,10 @@ export async function startAgentHostDaemon(opts: {
   let stopping = false;
   let credentialRejected = false;
   let suspended = false;
+  let draining = false;
+  const drained = Promise.withResolvers<void>();
+  // 没有人调用 `drain` 时，关闭不应产生未处理的拒绝。
+  drained.promise.catch(() => {});
   /** 不再重连，也不再认领副作用。 */
   const isIdentityEnded = (): boolean => credentialRejected || suspended;
   const canClaimEffects = (): boolean => !isIdentityEnded() && (!isCloud || lease.isHeld());
@@ -512,16 +526,7 @@ export async function startAgentHostDaemon(opts: {
   };
   kernel.setListeners({});
 
-  // 3. Start Effect background `EffectOutbox` + `Early Stop` reaper worker fiber (`B13` Fix):
-  const hasPendingEarlyStopCandidates = (): boolean => {
-    const row = db
-      .prepare(
-        "SELECT 1 AS ok FROM run_attempts WHERE pending_interrupt = 1 AND provider_turn_started = 0 AND status = 'cancelling' LIMIT 1",
-      )
-      .get() as { ok: number } | undefined;
-    return row !== undefined;
-  };
-
+  // 3. Start Effect background `EffectOutbox` + deadline worker fiber (`B13` Fix):
   const workerLoopEffect = Effect.gen(function* () {
     while (!stopping) {
       let progressed = true;
@@ -529,25 +534,28 @@ export async function startAgentHostDaemon(opts: {
         progressed = yield* hostLock.withPermits(1)(
           Effect.sync(() => {
             const nowMs = Date.now();
-            const reaped = kernel.enforceEarlyStopGraceTimeout(nowMs, opts.earlyStopGraceMs);
-            const eff = canClaimEffects() ? kernel.stepEffectWorker(undefined, nowMs) : null;
+            const settled = kernel.settleDeadlines(nowMs, opts.earlyStopGraceMs);
+            const eff = canClaimEffects()
+              ? kernel.stepEffectWorker(undefined, nowMs, { startTurns: !draining })
+              : null;
+            if (draining && !kernel.hasTurnInProgress()) drained.resolve();
             if (eff !== null) {
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
               // (99% idle Agents keep 0 Data WSS; active Runs stream chunks with 0ms cold-dial race,
               // and Gateway auto-closes idle Data WSS back to 0!):
               void ensureDataTunnel().catch(() => {});
             }
-            return reaped > 0 || eff !== null;
+            return settled > 0 || eff !== null;
           }),
         );
       }
       if (stopping) break;
-      const needsGraceTick = yield* hostLock.withPermits(1)(
-        Effect.sync(() => hasPendingEarlyStopCandidates()),
+      const nextDeadlineMs = yield* hostLock.withPermits(1)(
+        Effect.sync(() => kernel.nextDeadlineMs(opts.earlyStopGraceMs)),
       );
-      if (needsGraceTick) {
+      if (nextDeadlineMs !== null) {
         const maybeWake = yield* Queue.take(workerWakeQueue).pipe(
-          Effect.timeoutOption("50 millis"),
+          Effect.timeoutOption(Math.max(1, nextDeadlineMs - Date.now())),
         );
         if (maybeWake._tag === "Some" && !maybeWake.value) break;
       } else {
@@ -645,6 +653,7 @@ export async function startAgentHostDaemon(opts: {
               submittedEventLogId: (p.submittedEventLogId as string | null) ?? null,
               dispatchedEventLogId: (p.dispatchedEventLogId as string | null) ?? undefined,
               expectedHostEventLogId: (p.expectedHostEventLogId as string | null) ?? undefined,
+              targetEventLogId: (p.targetEventLogId as string | null) ?? null,
               commandCreatedAtMs: p.commandCreatedAtMs as number | undefined,
               ttlExpiredAtGateway: Boolean(p.ttlExpiredAtGateway),
               claimNowMs: Number(p.claimNowMs ?? Date.now()),
@@ -765,6 +774,7 @@ export async function startAgentHostDaemon(opts: {
         sendControlFrame({
           type: "SOUTH_HELLO",
           proof,
+          protocolVersion: CONTROL_PROTOCOL_VERSION,
           eventLogId: meta.eventLogId,
           headPts: meta.lastPts,
           hasPendingApprovals: kernel.hasPendingApprovals(),
@@ -933,6 +943,12 @@ export async function startAgentHostDaemon(opts: {
             message: "Another process is already running with this machine's credential",
           });
         }
+        if (err.reason === "PROTOCOL_VERSION_TOO_OLD") {
+          opts.onNotice?.({
+            code: err.reason,
+            message: "The gateway no longer supports this version; upgrade the agent host",
+          });
+        }
         if (err.closeCode !== WS_CLOSE_CREDENTIAL_REJECTED || !isCredentialRejection(err.reason)) {
           throw err;
         }
@@ -992,6 +1008,8 @@ export async function startAgentHostDaemon(opts: {
     } catch {
       // already closed
     }
+    unlockData();
+    drained.reject(new Error("Agent host closed before it was drained"));
   };
 
   try {
@@ -1005,6 +1023,11 @@ export async function startAgentHostDaemon(opts: {
     agentId,
     isCredentialRejected: () => credentialRejected,
     canClaimEffects,
+    drain: () => {
+      draining = true;
+      Queue.offerUnsafe(workerWakeQueue, true);
+      return drained.promise;
+    },
     prepareForSnapshot: async () => {
       if (!isCloud) {
         throw new ProtocolInvariantError(

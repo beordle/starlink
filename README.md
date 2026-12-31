@@ -79,6 +79,15 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 
 宿主机以 `--endpoint-origin http://127.0.0.1:3000` 启动后，持 `agent.endpoint` 权限的令牌即可经 `https://<网关>/a/{agentId}/...` 访问这个服务，路径还须在该 Agent 的白名单内。大文件、SSE、上传和 WebSocket 都是边收边转，没有总大小上限；单条流最长 1 小时（规范 §9.6）。主域名不返回 HTML，因此还不能直接用浏览器打开 Agent 上的网页。网关与宿主机须一起升级：版本不一致时这一功能返回 `ENDPOINT_PROTOCOL_MISMATCH`，其他功能不受影响。
 
+## 升级
+
+顺序固定为先网关，后宿主机与 App；网关支持当前与上一个协议版本（规范 §5.5）。
+
+- **网关**：直接滚动升级。新副本迁移控制库后，旧副本自动停止写入、摘除就绪并断开连接，由对端重连到新副本。
+- **宿主机**：先发送 `SIGUSR1`，等它输出 `HOST_DRAINED` 再结束进程、启动新版本，正在执行的任务就不会被打断；等待审批的任务也要先处理完。直接结束进程时，在途任务会标为“结果不明”，由用户决定是否重试。云端托管在排空之后再发 `SIGUSR2`。
+- 同一份数据只能有一个宿主机进程，旧进程没退出时新进程会以 `HOST_DATA_IN_USE` 退出。
+- 回滚宿主机程序不能沿用新版本的数据库；用升级前的备份回滚，须按灾备恢复处理。
+
 ## 一键运行全量验收
 
 需要 Node.js `>= 22.19`。仓库是 npm workspaces：每个包在自己的 `package.json` 声明运行时依赖，根目录只放工具链与跨包测试的依赖。
@@ -86,13 +95,13 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (13/13) + 宿主机信箱拒绝 (2/2) + 客户端发件箱 (15/15) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) -> 122/122 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (15/15) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) -> 129/129 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
-npm run test:model    # 用 specs/mailbox.qnt 生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
-npm run verify:model  # 穷举检查协议性质（四个小场景），需要 Java 17
+npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
+npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
 ```
 
-`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本（规范 §6.2 第 6 条），改动信箱、停止或崩溃恢复规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。
 
 ### 属性测试
 

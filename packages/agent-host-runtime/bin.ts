@@ -109,6 +109,7 @@ const reportReady = (daemon: AgentHostDaemonHandle): void => {
 
 const launchGrantFile = getArg("--launch-grant-file");
 let currentDaemon: () => AgentHostDaemonHandle | null;
+let drain: () => Promise<void>;
 let close: () => Promise<void>;
 if (launchGrantFile) {
   // 默认位置在主目录，会进入磁盘快照，因此云端必须明确指定 tmpfs 上的路径。
@@ -132,13 +133,23 @@ if (launchGrantFile) {
     );
   });
   currentDaemon = cloud.current;
+  drain = cloud.drain;
   close = cloud.close;
 } else {
   const daemon = await startAgentHostDaemon(daemonOptions);
   reportReady(daemon);
   currentDaemon = () => daemon;
+  drain = daemon.drain;
   close = daemon.close;
 }
+
+// 升级前先排空：输出 HOST_DRAINED 之后再结束这个进程，正在执行的任务就不会被打断。
+process.on("SIGUSR1", () => {
+  drain().then(
+    () => process.stdout.write("HOST_DRAINED\n"),
+    (err: unknown) => process.stderr.write(`HOST_DRAIN_FAILED ${String(err)}\n`),
+  );
+});
 
 // Support an optional stdin test command `FLOOD_DATA <convId> <runId> <chunks> <bytes>\n` for dual-WSS HoL test!
 process.stdin.setEncoding("utf8");

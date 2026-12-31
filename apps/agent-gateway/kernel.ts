@@ -34,6 +34,7 @@ import {
   type MailboxRoute,
 } from "@starlink/gateway-contracts";
 import { AgentRegistry } from "./agentRegistry.ts";
+import { ControlStore } from "./controlStore.ts";
 
 export interface ConnectedDeviceSession {
   readonly deviceId: string;
@@ -203,8 +204,8 @@ export class PublishShedder {
  */
 export class StatelessAgentGateway {
   readonly controlDb: DatabaseSync;
+  private readonly store: ControlStore;
   readonly registry: AgentRegistry;
-  private redisGenState = new Map<string, { cur: number; ceil: number }>();
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
   private readonly registeredPushDevices = new Map<
@@ -237,10 +238,11 @@ export class StatelessAgentGateway {
     },
   ) {
     this.controlDb = controlDb ?? new DatabaseSync(":memory:");
+    this.store = new ControlStore(this.controlDb);
     this.now = opts?.now ?? Date.now;
     this.laneSlots = opts?.laneSlots ?? DEFAULT_LANE_SLOTS;
     this.initControlSchema();
-    this.registry = new AgentRegistry(this.controlDb, { previousLeaseMs: opts?.previousLeaseMs });
+    this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts?.previousLeaseMs });
   }
 
   private initControlSchema(): void {
@@ -285,6 +287,12 @@ export class StatelessAgentGateway {
         // 412：凭证来源增加 'launch'。SQLite 不能修改 CHECK，只能重建表。
         this.controlDb.exec("ALTER TABLE agent_credentials RENAME TO agent_credentials_411");
       }
+      if (existingVersion > 0 && existingVersion < 413) {
+        // 413：连接代次由数据库逐次签发。原先预留的上限不小于任何已签发的代次，直接沿用即可保证不回退。
+        this.controlDb.exec(
+          "ALTER TABLE agent_registry RENAME COLUMN allocated_gen_ceiling TO connection_generation",
+        );
+      }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
       if (existingVersion === 411) {
         this.controlDb.exec(`
@@ -300,27 +308,9 @@ export class StatelessAgentGateway {
     }
   }
 
-  private writeTx<T>(run: () => T): T {
-    this.controlDb.exec("BEGIN IMMEDIATE");
-    try {
-      const out = run();
-      this.controlDb.exec("COMMIT");
-      return out;
-    } catch (err) {
-      this.controlDb.exec("ROLLBACK");
-      throw err;
-    }
-  }
-
-  private allocateConnectionGeneration(agentId: string): number {
-    let state = this.redisGenState.get(agentId);
-    if (!state || state.cur >= state.ceil) {
-      const reserved = this.registry.reserveConnectionGenerations(agentId);
-      state = { cur: reserved.from, ceil: reserved.to };
-    }
-    state.cur += 1;
-    this.redisGenState.set(agentId, state);
-    return state.cur;
+  /** 为假说明更新的网关已迁移控制库：本副本再也写不进去，应当让出全部连接。 */
+  isSchemaCurrent(): boolean {
+    return this.store.isCurrent();
   }
 
   registerMobilePushToken(input: {
@@ -611,7 +601,7 @@ export class StatelessAgentGateway {
 
   /** Agent 不在线：按离线策略把指令写入信箱，等待其上线后领取。 */
   enqueueMailboxCommand(input: SubmitMailboxCommandInput): CommandSubmitResult {
-    const result = this.writeTx((): CommandSubmitResult => {
+    const result = this.store.writeTx((): CommandSubmitResult => {
       const admission = this.admitCommand(input);
       if ("existing" in admission) return admission.existing;
       const { admitted } = admission;
@@ -647,11 +637,11 @@ export class StatelessAgentGateway {
   ):
     | { readonly accepted: CommandSubmitResult }
     | { readonly claim: MailboxClaim; readonly entry: ClaimedMailboxEntry } {
-    this.assertCurrentConnection(handle);
     const { command } = input;
-    const registered = this.writeTx(() => {
+    const registered = this.store.writeTx(() => {
       const admission = this.admitCommand(input);
       if ("existing" in admission) return { accepted: admission.existing };
+      this.assertCurrentConnection(handle);
       const { admitted } = admission;
       const mailboxSeq = this.allocateMailboxSeq(input, admitted.rxNowMs);
       const claim = this.newClaim(handle, admitted.rxNowMs, leaseMs);
@@ -754,12 +744,12 @@ export class StatelessAgentGateway {
     }));
   }
 
+  /** 必须在写事务内调用：别的副本随时可能接管这台 Agent，本进程的记忆不能作为依据。 */
   private assertCurrentConnection(handle: AgentConnectionHandle): void {
-    const cur = this.activeAgentRoutes.get(handle.agentId);
-    if (!cur || !handle.active || cur.connectionGeneration !== handle.connectionGeneration) {
+    if (!handle.active || !this.registry.isCurrentConnection(handle)) {
       throw new ProtocolInvariantError(
         "STALE_CONNECTION_GENERATION",
-        `Connection gen ${handle.connectionGeneration} superseded by ${cur?.connectionGeneration ?? "none"}`,
+        `Connection gen ${handle.connectionGeneration} is no longer current`,
         true,
       );
     }
@@ -833,7 +823,7 @@ export class StatelessAgentGateway {
     strictClaimMatch: boolean;
     rulesOverrideForTest?: readonly MailboxSettlementTransitionRule[];
   }): { applied: boolean; currentStatus: MailboxLedgerStatus } {
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     try {
       const cur = this.controlDb
         .prepare(
@@ -1000,7 +990,7 @@ export class StatelessAgentGateway {
   }
 
   cancelMailboxCommand(accountId: string, agentId: string, clientCommandId: string): boolean {
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     try {
       const row = this.controlDb
         .prepare(
@@ -1062,9 +1052,9 @@ export class StatelessAgentGateway {
     handle: AgentConnectionHandle,
     leaseMs: number,
   ): { readonly claim: MailboxClaim; readonly entries: readonly ClaimedMailboxEntry[] } {
-    this.assertCurrentConnection(handle);
     const nowMs = this.now();
-    const { claim, claimedRows } = this.writeTx(() => {
+    const { claim, claimedRows } = this.store.writeTx(() => {
+      this.assertCurrentConnection(handle);
       const claim = this.newClaim(handle, nowMs, leaseMs);
       const open = this.openMailboxRows(handle.agentId);
       const slots = freeSlots(this.laneSlots, open, claim, nowMs);
@@ -1143,20 +1133,22 @@ export class StatelessAgentGateway {
     leaseMs: number,
   ): number {
     const leaseExpiresAtMs = this.now() + leaseMs;
-    const { changes } = this.controlDb
-      .prepare(
-        `UPDATE mailbox_commands SET claim_expires_at_ms = ?
-         WHERE agent_id = ? AND mailbox_seq = ? AND status = 'claimed'
-           AND claim_id = ? AND claim_conn_gen = ? AND claim_authority_epoch = ?`,
-      )
-      .run(
-        leaseExpiresAtMs,
-        handle.agentId,
-        mailboxSeq,
-        claim.claimId,
-        claim.connectionGeneration,
-        claim.authorityEpoch,
-      );
+    const { changes } = this.store.writeTx(() =>
+      this.controlDb
+        .prepare(
+          `UPDATE mailbox_commands SET claim_expires_at_ms = ?
+           WHERE agent_id = ? AND mailbox_seq = ? AND status = 'claimed'
+             AND claim_id = ? AND claim_conn_gen = ? AND claim_authority_epoch = ?`,
+        )
+        .run(
+          leaseExpiresAtMs,
+          handle.agentId,
+          mailboxSeq,
+          claim.claimId,
+          claim.connectionGeneration,
+          claim.authorityEpoch,
+        ),
+    );
     if (Number(changes) !== 1) {
       throw new ProtocolInvariantError(
         "STALE_MAILBOX_CLAIM",
@@ -1179,11 +1171,16 @@ export class StatelessAgentGateway {
       authorityEpoch: number;
       mailboxSeq: number;
     },
-  ): { dispatchedEventLogId: string; liveHostEventLogId: string } {
-    this.assertCurrentConnection(handle);
+  ): {
+    dispatchedEventLogId: string;
+    liveHostEventLogId: string;
+    /** 停止所针对的时间线；其他指令为 null。 */
+    targetEventLogId: string | null;
+  } {
     const liveHostEventLogId = handle.eventLogId;
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     try {
+      this.assertCurrentConnection(handle);
       const upd = this.controlDb
         .prepare(
           `UPDATE mailbox_commands
@@ -1212,18 +1209,55 @@ export class StatelessAgentGateway {
       }
       const row = this.controlDb
         .prepare(
-          "SELECT dispatched_event_log_id FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?",
+          `SELECT dispatched_event_log_id, submitted_event_log_id, command_kind
+           FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?`,
         )
-        .get(handle.agentId, input.mailboxSeq) as { dispatched_event_log_id: string };
+        .get(handle.agentId, input.mailboxSeq) as {
+        dispatched_event_log_id: string;
+        submitted_event_log_id: string | null;
+        command_kind: CommandKind;
+      };
+      const targetEventLogId =
+        row.command_kind !== "turn.interrupt"
+          ? null
+          : this.wasTargetSubmittedOn(handle, input.mailboxSeq, liveHostEventLogId)
+            ? liveHostEventLogId
+            : row.submitted_event_log_id;
       this.controlDb.exec("COMMIT");
       return {
         dispatchedEventLogId: row.dispatched_event_log_id,
         liveHostEventLogId,
+        targetEventLogId,
       };
     } catch (err) {
       this.controlDb.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  /**
+   * 停止要停的任务，是否由信箱里排在它之前的提交首次送到这条时间线上。若是，要停的就是当前这个任务，
+   * 不必依赖用户的视图：客户端可能从未同步过，提交也可能在灾备恢复之后才送达（`specs/recovery.qnt`）。
+   */
+  private wasTargetSubmittedOn(
+    handle: AgentConnectionHandle,
+    stopSeq: number,
+    eventLogId: string,
+  ): boolean {
+    return (
+      this.controlDb
+        .prepare(
+          `SELECT 1 FROM mailbox_commands stop
+           JOIN mailbox_commands submit
+             ON submit.agent_id = stop.agent_id
+            AND submit.conversation_id = stop.conversation_id
+            AND submit.target_run_id = stop.target_run_id
+            AND submit.command_kind = 'turn.submit'
+            AND submit.mailbox_seq < stop.mailbox_seq
+           WHERE stop.agent_id = ? AND stop.mailbox_seq = ? AND submit.dispatched_event_log_id = ?`,
+        )
+        .get(handle.agentId, stopSeq, eventLogId) !== undefined
+    );
   }
 
   broadcastMailboxUpdated(accountId: string, agentId: string): void {
@@ -1446,7 +1480,7 @@ export class StatelessAgentGateway {
     if (!reg || reg.owner_account_id !== accountId) {
       throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Not owner", false);
     }
-    this.controlDb.exec("BEGIN IMMEDIATE");
+    this.store.beginWrite();
     let purgedCount = 0;
     let disconnectRevoked: () => void;
     try {
@@ -1518,17 +1552,15 @@ export class StatelessAgentGateway {
     }
   }
 
+  /** 让 `registry.openConnection` 授予的连接在本副本上生效。 */
   connectAgent(input: {
     agentId: string;
     accountId: string;
+    connectionGeneration: number;
     eventLogId: string;
     headPts: number;
     hasPendingApprovals: boolean;
   }): AgentConnectionHandle {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    this.registry.requireUsable(input.accountId, input.agentId);
-    const nextGen = this.allocateConnectionGeneration(input.agentId);
     const old = this.activeAgentRoutes.get(input.agentId);
     if (old) {
       old.active = false;
@@ -1537,7 +1569,7 @@ export class StatelessAgentGateway {
     const handle: AgentConnectionHandle = {
       agentId: input.agentId,
       accountId: input.accountId,
-      connectionGeneration: nextGen,
+      connectionGeneration: input.connectionGeneration,
       eventLogId: input.eventLogId,
       headPts: input.headPts,
       active: true,

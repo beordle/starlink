@@ -9,6 +9,7 @@ export * from "./clientAuth.ts";
 export * from "./contracts.ts";
 export * from "./endpointStream.ts";
 export * from "./mailboxOrdering.ts";
+export * from "./protocolVersion.ts";
 export * from "./schema.ts";
 
 import type { SouthboundPoolKind } from "./agentAuth.ts";
@@ -33,6 +34,8 @@ import type {
 export interface IssueWsTicketRequest {
   readonly deviceId: string;
   readonly platform: "ios" | "android" | "web" | "desktop";
+  /** 见 `CONTROL_PROTOCOL_VERSION`。 */
+  readonly protocolVersion?: number;
 }
 
 export interface IssueWsTicketResponse {
@@ -349,6 +352,8 @@ export type SouthboundControlHostToGatewayFrame =
       readonly type: "SOUTH_HELLO";
       /** 对 `SOUTH_CHALLENGE.nonce` 的签名；身份只从这里得出，之后的帧不再携带。 */
       readonly proof: string;
+      /** 见 `CONTROL_PROTOCOL_VERSION`。 */
+      readonly protocolVersion?: number;
       readonly eventLogId: string;
       readonly headPts: number;
       readonly hasPendingApprovals: boolean;

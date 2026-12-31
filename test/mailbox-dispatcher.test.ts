@@ -28,7 +28,7 @@ import {
   type MailboxCommand,
   type MailboxConsumeOutcome,
 } from "@starlink/gateway-contracts";
-import { registerTestAgent } from "@starlink/gateway-testkit";
+import { connectTestAgent, registerTestAgent } from "@starlink/gateway-testkit";
 
 const ACCOUNT = "acc-1";
 const AGENT = "ag-1";
@@ -67,6 +67,10 @@ const setupWith = (opts: { readonly laneSlots?: MailboxLaneSlots } = {}) => Effe
   });
   /** 让已就绪的后台派发全部跑完。 */
   const settle = TestClock.adjust(0);
+  const connect = (eventLogId: string) => {
+    connection = connectTestAgent(ledger, { agentId: AGENT, eventLogId });
+    return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
+  };
   return {
     ledger,
     host,
@@ -79,27 +83,23 @@ const setupWith = (opts: { readonly laneSlots?: MailboxLaneSlots } = {}) => Effe
         nowMs += ms;
         yield* TestClock.adjust(`${ms} millis`);
       }),
-    goOnline: Effect.suspend(() => {
-      connection = ledger.connectAgent({
-        agentId: AGENT,
-        accountId: ACCOUNT,
-        eventLogId: "log-1",
-        headPts: 0,
-        hasPendingApprovals: false,
-      });
-      return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
-    }),
+    goOnline: Effect.suspend(() => connect("log-1")),
+    goOnlineOn: (eventLogId: string) => connect(eventLogId),
     cancel: (clientCommandId: string) =>
       Effect.suspend(() => {
         ledger.cancelMailboxCommand(ACCOUNT, AGENT, clientCommandId);
         return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
       }),
-    submit: (clientCommandId: string, command: MailboxCommand) =>
+    submit: (
+      clientCommandId: string,
+      command: MailboxCommand,
+      submittedEventLogId: string | null = "log-1",
+    ) =>
       dispatcher.submit({
         accountId: ACCOUNT,
         agentId: AGENT,
         clientCommandId,
-        submittedEventLogId: "log-1",
+        submittedEventLogId,
         command,
       }),
     statusOf: (clientCommandId: string) => {
@@ -295,6 +295,22 @@ test("T135：停止等到目标提交结清才派发，在线、同批离线、�
     }),
   ));
 
+test("T169：灾备恢复后才送达的提交与停止，停止以提交送达的时间线为准，不看用户的旧视图", () =>
+  run(
+  Effect.gen(function* () {
+    for (const view of [null, "log-1"]) {
+      const s = yield* setup;
+      yield* s.submit("submit", submitTurn("cv", "r"), view);
+      yield* s.submit("stop", stop("cv", "r"), view);
+      yield* s.submit("stopOther", stop("cv", "older"), view);
+      yield* s.goOnlineOn("log-2");
+      const targets = Object.fromEntries(
+        s.consumed.map((r) => [r.clientCommandId, r.targetEventLogId]),
+      );
+      assert.deepEqual(targets, { submit: null, stop: "log-2", stopOther: view });
+    }
+  })));
+
 test("T136：批准不得越过更早的停止；停止可以越过更早的批准", () =>
   run(
     Effect.gen(function* () {
@@ -402,21 +418,17 @@ test("T138：两个网关进程共用账本时，序号唯一、同会话至多�
     }
     assert.deepEqual([...seqs], Array.from({ length: 20 }, (_, i) => i + 1));
 
-    const handles = pods.map((pod) =>
-      pod.connectAgent({
-        agentId: AGENT,
-        accountId: ACCOUNT,
-        eventLogId: "log-1",
-        headPts: 0,
-        hasPendingApprovals: false,
-      }),
+    // 来回迁移时代次始终递增；只有最后一条连接能认领，不论旧连接所在的副本是否已得知。
+    const handles = [0, 1, 0].map((i) =>
+      connectTestAgent(pods[i]!, { agentId: AGENT, eventLogId: "log-1" }),
     );
-    // 较新的连接先认领，旧连接随后不得抢走仍在租约内的行。
-    const newer = handles[0]!.connectionGeneration > handles[1]!.connectionGeneration ? 0 : 1;
-    const first = pods[newer]!.claimMailboxBatch(handles[newer]!, LEASE_MS).entries;
-    const second = pods[1 - newer]!.claimMailboxBatch(handles[1 - newer]!, LEASE_MS).entries;
-    assert.deepEqual(first.map((e) => e.mailboxSeq), [1, 2, 3]);
-    assert.deepEqual(second, []);
+    const generations = handles.map((h) => h.connectionGeneration);
+    assert.deepEqual(generations, [...generations].sort((a, b) => a - b));
+    assert.throws(() => pods[1]!.claimMailboxBatch(handles[1]!, LEASE_MS), {
+      code: "STALE_CONNECTION_GENERATION",
+    });
+    const { entries } = pods[0]!.claimMailboxBatch(handles[2]!, LEASE_MS);
+    assert.deepEqual(entries.map((e) => e.mailboxSeq), [1, 2, 3]);
   } finally {
     for (const pod of pods) pod.controlDb.close();
     fs.rmSync(dir, { recursive: true });
@@ -444,13 +456,7 @@ test("T144：只有路由列、没有正文时，认领顺序与明文时一致"
       }),
     );
     if (opaque) ledger.controlDb.exec(`UPDATE mailbox_commands SET command_json = '"opaque"'`);
-    const handle = ledger.connectAgent({
-      agentId: AGENT,
-      accountId: ACCOUNT,
-      eventLogId: "log-1",
-      headPts: 0,
-      hasPendingApprovals: false,
-    });
+    const handle = connectTestAgent(ledger, { agentId: AGENT, eventLogId: "log-1" });
     const rounds: number[][] = [];
     for (;;) {
       const { claim, entries } = ledger.claimMailboxBatch(handle, LEASE_MS);
@@ -479,6 +485,7 @@ test("旧版账本升级后，存量指令仍按“先提交、后停止”派�
     GATEWAY_CONTROL_SCHEMA_SQL.replace(/^\s*target_run_id.*\n/m, "")
       .replace(/CREATE INDEX[^;]*;/, "")
       .replace(/CREATE TABLE IF NOT EXISTS agent_credentials[^;]*;/, "")
+      .replace("connection_generation", "allocated_gen_ceiling")
       .replace(/^\s*active_credential_id.*\n\s*display_name.*\n/m, "lease_expires_at_ms INTEGER NOT NULL DEFAULT 0\n"),
   );
   db.exec("PRAGMA user_version = 409");
@@ -492,16 +499,9 @@ test("旧版账本升级后，存量指令仍按“先提交、后停止”派�
     insert.run(AGENT, i + 1, ACCOUNT, `c${i}`, command.kind, JSON.stringify(command)),
   );
   const ledger = new StatelessAgentGateway(db);
-  const connect = () =>
-    ledger.connectAgent({
-      agentId: AGENT,
-      accountId: ACCOUNT,
-      eventLogId: "log-1",
-      headPts: 0,
-      hasPendingApprovals: false,
-    });
+  const connect = () => connectTestAgent(ledger, { agentId: AGENT, eventLogId: "log-1" });
   // 旧的归属是自报的，重新配对之前不可用；配对之后存量指令仍在。
-  assert.throws(connect, { code: "CREDENTIAL_REVOKED" });
+  assert.throws(() => ledger.registry.requireUsable(ACCOUNT, AGENT), { code: "CREDENTIAL_REVOKED" });
   registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
   const handle = connect();
   assert.deepEqual(

@@ -9,7 +9,7 @@
     "test:properties": "node --no-warnings --test ./test/*.property.test.ts",
     "test:probes": "node --no-warnings ./test/stage0-adversarial-probes.mjs --check",
     "test:model": "node --no-warnings --test ./test/model/*.test.ts",
-    "verify:model": "quint verify ./specs/mailbox.qnt --backend tlc --init initExhaustive"
+    "verify:model": "for model in specs/*.qnt; do quint verify $model --backend tlc --init initExhaustive || exit 1; done"
   },
   "workspaces": [
     "packages/*",

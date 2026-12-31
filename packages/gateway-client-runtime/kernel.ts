@@ -34,6 +34,13 @@ export type ApprovalCommandQueryResult =
       readonly detailStatus?: "agent_offline" | "detail_unavailable";
     };
 
+/** 本版本客户端认识的顶层事件。 */
+const KNOWN_EVENT_KINDS: ReadonlySet<string> = new Set([
+  "item_upsert",
+  "conv_upsert",
+  "conv_delete",
+]);
+
 export class ClientDatabaseRegistry {
   private readonly dbs = new Map<string, DatabaseSync>();
   private readonly dbDir?: string;
@@ -225,7 +232,20 @@ export class GatewayClientRuntime {
             "ALTER TABLE local_agent_cursors ADD COLUMN upgrade_required INTEGER NOT NULL DEFAULT 0",
           );
         }
+        if (!existingCursorCols.has("upgrade_blocked_by")) {
+          this.db.exec("ALTER TABLE local_agent_cursors ADD COLUMN upgrade_blocked_by TEXT");
+        }
       }
+      // 客户端升级后已认识当初拦下它的事件：解除闭锁，从原游标继续读。没有记录事件名的旧闭锁
+      // 同样重读一次，仍不认识就会再次锁定。
+      const known = [...KNOWN_EVENT_KINDS];
+      this.db
+        .prepare(
+          `UPDATE local_agent_cursors SET upgrade_required = 0, upgrade_blocked_by = NULL
+           WHERE upgrade_required = 1
+             AND (upgrade_blocked_by IS NULL OR upgrade_blocked_by IN (${known.map(() => "?").join(", ")}))`,
+        )
+        .run(...known);
 
       const pendingCols = new Set(
         (
@@ -649,18 +669,14 @@ export class GatewayClientRuntime {
             readonly eventKind: string;
             readonly compatibility?: EventCompatibility;
           };
-          const knownTopLevel =
-            rawEv.eventKind === "item_upsert" ||
-            rawEv.eventKind === "conv_upsert" ||
-            rawEv.eventKind === "conv_delete";
-          if (!knownTopLevel && rawEv.compatibility?.critical === true) {
+          if (!KNOWN_EVENT_KINDS.has(rawEv.eventKind) && rawEv.compatibility?.critical === true) {
             this.db
               .prepare(
-                `INSERT INTO local_agent_cursors (agent_id, event_log_id, last_pts, agent_online, upgrade_required)
-                 VALUES (?, ?, 0, 1, 1)
-                 ON CONFLICT(agent_id) DO UPDATE SET upgrade_required = 1`,
+                `INSERT INTO local_agent_cursors (agent_id, event_log_id, last_pts, agent_online, upgrade_required, upgrade_blocked_by)
+                 VALUES (?, ?, 0, 1, 1, ?)
+                 ON CONFLICT(agent_id) DO UPDATE SET upgrade_required = 1, upgrade_blocked_by = excluded.upgrade_blocked_by`,
               )
-              .run(agentId, eventLogId);
+              .run(agentId, eventLogId, rawEv.eventKind);
             this.db.exec("COMMIT");
             committedUpgradeLatch = true;
             this.shellLiveAgents.delete(agentId);

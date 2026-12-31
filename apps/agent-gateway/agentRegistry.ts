@@ -12,7 +12,6 @@ import {
   AUTHORITY_LEASE_MS,
   CREDENTIAL_PROPAGATION_MS,
   LAUNCH_GRANT_TTL_MS,
-  PROTOCOL_LIMITS,
   ProtocolInvariantError,
   assertRoutingIdentifierBounds,
   type AgentPublicJwk,
@@ -21,6 +20,7 @@ import {
   type LaunchRedeemed,
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
+import type { ControlStore } from "./controlStore.ts";
 
 export type AgentHostMode = "local_hosted" | "cloud_managed";
 
@@ -51,6 +51,20 @@ export interface CredentialEnded {
   readonly rotatedTo?: string;
 }
 
+/** 控制面授予一条南向连接的身份与代次。 */
+export interface AgentConnectionGrant {
+  readonly agentId: string;
+  readonly accountId: string;
+  readonly connectionGeneration: number;
+  readonly authorityEpoch: number;
+}
+
+/**
+ * 更换或撤销凭证时，同时作废当前连接与写者租约。轮换除外：它发生在当前连接上，由同一进程完成。
+ */
+const VOID_CONNECTION_SQL =
+  "lease_holder_id = NULL, connection_generation = connection_generation + 1";
+
 export const newAgentId = (): string => `ag_${randomBytes(16).toString("hex")}`;
 
 const grantHash = (grant: string): string => createHash("sha256").update(grant).digest("hex");
@@ -59,16 +73,18 @@ const rejected = (code: CredentialRejection): ProtocolInvariantError =>
   new ProtocolInvariantError(code, "Agent credential is not active", false);
 
 export class AgentRegistry {
+  private readonly store: ControlStore;
   private readonly db: DatabaseSync;
   private readonly previousLeaseMs: number;
   private onCredentialEnded: (event: CredentialEnded) => void = () => {};
 
   /** `previousLeaseMs`：旧实例去向不明时，它最迟多久后必然停止认领副作用。 */
   constructor(
-    db: DatabaseSync,
+    store: ControlStore,
     opts: { readonly previousLeaseMs?: number } = {},
   ) {
-    this.db = db;
+    this.store = store;
+    this.db = store.db;
     this.previousLeaseMs = opts.previousLeaseMs ?? CREDENTIAL_PROPAGATION_MS + AUTHORITY_LEASE_MS;
   }
 
@@ -139,7 +155,7 @@ export class AgentRegistry {
     assertRoutingIdentifierBounds("agentId", target.agentId);
     assertRoutingIdentifierBounds("accountId", accountId);
     let ended: CredentialEnded | null = null;
-    const agentId = this.tx(() => {
+    const agentId = this.store.writeTx(() => {
       const known = this.alreadyActivated(accountId, credentialId);
       if (known !== null) return known;
       if (target.kind === "new") {
@@ -155,7 +171,7 @@ export class AgentRegistry {
       this.db
         .prepare(
           `UPDATE agent_registry
-           SET revoked = 0, display_name = ?, lease_holder_id = NULL, authority_epoch = authority_epoch + 1
+           SET revoked = 0, display_name = ?, ${VOID_CONNECTION_SQL}, authority_epoch = authority_epoch + 1
            WHERE agent_id = ?`,
         )
         .run(input.displayName, target.agentId);
@@ -196,7 +212,7 @@ export class AgentRegistry {
   }): void {
     assertRoutingIdentifierBounds("agentId", input.agentId);
     assertRoutingIdentifierBounds("accountId", input.accountId);
-    this.tx(() => {
+    this.store.writeTx(() => {
       const existing = this.find(input.agentId);
       if (existing) {
         if (existing.accountId === input.accountId && existing.hostMode === "cloud_managed") return;
@@ -223,7 +239,7 @@ export class AgentRegistry {
    */
   createLaunch(agentId: string, request: LaunchRequest, nowMs: number): LaunchCreated {
     let ended: CredentialEnded | null = null;
-    const launch = this.tx(() => {
+    const launch = this.store.writeTx(() => {
       const agent = this.find(agentId);
       if (!agent) {
         throw new ProtocolInvariantError("AGENT_NOT_FOUND", `Agent ${agentId} does not exist`, false);
@@ -287,7 +303,7 @@ export class AgentRegistry {
         this.db
           .prepare(
             `UPDATE agent_registry
-             SET active_credential_id = NULL, lease_holder_id = NULL, authority_epoch = authority_epoch + 1
+             SET active_credential_id = NULL, ${VOID_CONNECTION_SQL}, authority_epoch = authority_epoch + 1
              WHERE agent_id = ?`,
           )
           .run(agentId);
@@ -310,7 +326,7 @@ export class AgentRegistry {
     readonly nowMs: number;
   }): LaunchRedeemed {
     const { credentialId, nowMs } = input;
-    return this.tx(() => {
+    return this.store.writeTx(() => {
       const launch = this.db
         .prepare(
           `SELECT agent_id, redeemable_at_ms, expires_at_ms, needs_disaster_recovery, redeemed_credential_id
@@ -368,7 +384,7 @@ export class AgentRegistry {
     readonly nextPublicKeyJwk: AgentPublicJwk;
     readonly nowMs: number;
   }): void {
-    const ended = this.tx(() => {
+    const ended = this.store.writeTx(() => {
       const active = this.find(input.agentId)?.activeCredentialId;
       if (active === input.nextCredentialId) return null;
       if (active !== input.currentCredentialId) throw rejected("CREDENTIAL_SUPERSEDED");
@@ -401,21 +417,48 @@ export class AgentRegistry {
   }
 
   /**
-   * 让一个 Host 进程成为 Agent 的唯一写者。进程更换（`workerBootId` 不同）时代次递增，
-   * 同一进程断线重连时不变。凭证在同一事务内复核，验签期间失效的密钥不会漏过。
+   * 让一个 Host 进程成为 Agent 的唯一写者，并把这条新连接登记为当前连接。进程更换（`workerBootId`
+   * 不同）时写者代次递增，同一进程断线重连时不变；连接代次每次都递增，旧连接随即失去认领资格，
+   * 不论它在哪个网关副本上。凭证在同一事务内复核，验签期间失效的密钥不会漏过。
    */
-  acquireLease(input: { readonly credentialId: string; readonly workerBootId: string }): AgentRecord {
+  openConnection(input: {
+    readonly credentialId: string;
+    readonly workerBootId: string;
+  }): AgentConnectionGrant {
     assertRoutingIdentifierBounds("workerBootId", input.workerBootId);
-    return this.tx(() => {
+    return this.store.writeTx(() => {
       const { agent } = this.requireActiveCredential(input.credentialId);
-      this.db
+      const granted = this.db
         .prepare(
-          `UPDATE agent_registry SET lease_holder_id = ?, authority_epoch = authority_epoch + 1
-           WHERE agent_id = ? AND lease_holder_id IS NOT ?`,
+          `UPDATE agent_registry
+           SET connection_generation = connection_generation + 1,
+               authority_epoch = authority_epoch + (lease_holder_id IS NOT ?1),
+               lease_holder_id = ?1
+           WHERE agent_id = ?2
+           RETURNING connection_generation AS generation, authority_epoch AS epoch`,
         )
-        .run(input.workerBootId, agent.agentId, input.workerBootId);
-      return this.find(agent.agentId)!;
+        .get(input.workerBootId, agent.agentId) as { generation: number; epoch: number };
+      return {
+        agentId: agent.agentId,
+        accountId: agent.accountId,
+        connectionGeneration: Number(granted.generation),
+        authorityEpoch: Number(granted.epoch),
+      };
     });
+  }
+
+  /**
+   * 这条连接是否仍是当前连接。只有数据库知道：Agent 可能已连到别的副本，凭证也可能在别处更换。
+   * 需要与随后的写入保持一致时，须在同一个写事务内调用。
+   */
+  isCurrentConnection(connection: {
+    readonly agentId: string;
+    readonly connectionGeneration: number;
+  }): boolean {
+    const row = this.db
+      .prepare("SELECT connection_generation AS generation FROM agent_registry WHERE agent_id = ?")
+      .get(connection.agentId) as { generation: number } | undefined;
+    return row !== undefined && Number(row.generation) === connection.connectionGeneration;
   }
 
   /** Data 连接只能来自当前持有租约的进程。 */
@@ -440,7 +483,7 @@ export class AgentRegistry {
     if (active !== null) this.endCredential(active, "revoked", nowMs);
     this.db
       .prepare(
-        `UPDATE agent_registry SET revoked = 1, active_credential_id = NULL, lease_holder_id = NULL
+        `UPDATE agent_registry SET revoked = 1, active_credential_id = NULL, ${VOID_CONNECTION_SQL}
          WHERE agent_id = ?`,
       )
       .run(agentId);
@@ -453,26 +496,11 @@ export class AgentRegistry {
 
   setEndpointAllowlist(accountId: string, agentId: string, allowlist: readonly string[]): void {
     this.requireUsable(accountId, agentId);
-    this.db
-      .prepare("UPDATE agent_registry SET endpoint_allowlist_json = ? WHERE agent_id = ?")
-      .run(JSON.stringify(allowlist), agentId);
-  }
-
-  /** 预留一段连接代次，返回该段的起点（不含）与终点（含）。 */
-  reserveConnectionGenerations(agentId: string): { readonly from: number; readonly to: number } {
-    return this.tx(() => {
-      const row = this.db
-        .prepare(
-          `UPDATE agent_registry SET allocated_gen_ceiling = allocated_gen_ceiling + ?
-           WHERE agent_id = ? RETURNING allocated_gen_ceiling AS ceiling`,
-        )
-        .get(PROTOCOL_LIMITS.GEN_ALLOCATION_STEP, agentId) as { ceiling: number } | undefined;
-      if (!row) {
-        throw new ProtocolInvariantError("AGENT_NOT_FOUND", `Agent ${agentId} is not enrolled`, false);
-      }
-      const to = Number(row.ceiling);
-      return { from: to - PROTOCOL_LIMITS.GEN_ALLOCATION_STEP, to };
-    });
+    this.store.writeTx(() =>
+      this.db
+        .prepare("UPDATE agent_registry SET endpoint_allowlist_json = ? WHERE agent_id = ?")
+        .run(JSON.stringify(allowlist), agentId),
+    );
   }
 
   /** 重复激活同一公钥时返回它所属的 Agent；已失效或属于别处的公钥不能重新激活。 */
@@ -518,17 +546,5 @@ export class AgentRegistry {
 
   private notifyEnded(event: CredentialEnded | null): void {
     if (event) this.onCredentialEnded(event);
-  }
-
-  private tx<T>(run: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const out = run();
-      this.db.exec("COMMIT");
-      return out;
-    } catch (err) {
-      this.db.exec("ROLLBACK");
-      throw err;
-    }
   }
 }

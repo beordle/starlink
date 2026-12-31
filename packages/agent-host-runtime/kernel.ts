@@ -2658,6 +2658,8 @@ export class AgentHostRuntime {
     submittedEventLogId: string | null;
     dispatchedEventLogId?: string | null;
     expectedHostEventLogId?: string | null;
+    /** 停止所针对的时间线，由网关按信箱里的提交确定；缺省时以用户的视图为准。 */
+    targetEventLogId?: string | null;
     commandCreatedAtMs?: number;
     ttlExpiredAtGateway?: boolean;
     claimNowMs?: number;
@@ -2868,7 +2870,7 @@ export class AgentHostRuntime {
           conversationId: cmd.conversationId,
           runId: cmd.runId,
           expectedRunAttemptId: cmd.expectedRunAttemptId,
-          expectedEventLogId: input.submittedEventLogId,
+          expectedEventLogId: input.targetEventLogId ?? input.submittedEventLogId,
           requireExplicitEventLogIdIfRotated: true,
           payloadSha256: payloadSha,
           nowMs: effectiveNowMs,
@@ -3932,13 +3934,16 @@ export class AgentHostRuntime {
     conversationId: string,
     nowMs: number,
     pts: number,
-    onlyOlderThanMs?: number,
-    filter?: { onlyAttemptId?: string; expectedHandoffGeneration?: number },
+    filter?: {
+      readonly onlyAttemptId?: string;
+      readonly expectedHandoffGeneration?: number;
+      readonly expiredBy?: number;
+    },
   ): PtsDomainEvent[] {
     const waitingRows = this.db
       .prepare(
         `SELECT r.run_id, r.assistant_item_id, r.handoff_generation, r.handoff_reserved_attempt_id,
-                a.attempt_id, a.failure_reason, a.settled_at_ms
+                r.handoff_expires_at_ms, a.attempt_id, a.failure_reason
          FROM runs r
          JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
          WHERE r.conversation_id = ? AND r.queue_state = 'awaiting_handoff'`,
@@ -3948,17 +3953,14 @@ export class AgentHostRuntime {
       assistant_item_id: string;
       handoff_generation: number;
       handoff_reserved_attempt_id: string | null;
+      handoff_expires_at_ms: number;
       attempt_id: string;
       failure_reason: string | null;
-      settled_at_ms: number | null;
     }[];
 
     const events: PtsDomainEvent[] = [];
     for (const w of waitingRows) {
-      if (
-        onlyOlderThanMs !== undefined &&
-        nowMs - Number(w.settled_at_ms ?? nowMs) < onlyOlderThanMs
-      ) {
+      if (filter?.expiredBy !== undefined && filter.expiredBy < Number(w.handoff_expires_at_ms)) {
         continue;
       }
       if (
@@ -4021,18 +4023,14 @@ export class AgentHostRuntime {
     return events;
   }
 
+  /** 释放逾期无人接力的位置，并提升同会话的下一个任务。到期时刻只看 `handoff_expires_at_ms`。 */
   expireStaleHandoffReservations(nowMs: number): number {
     const convs = this.db
       .prepare(
-        `SELECT DISTINCT r.conversation_id
-         FROM runs r
-         JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
-         WHERE r.queue_state = 'awaiting_handoff'
-           AND (? - COALESCE(a.settled_at_ms, ?)) >= ?`,
+        `SELECT DISTINCT conversation_id FROM runs
+         WHERE queue_state = 'awaiting_handoff' AND handoff_expires_at_ms <= ?`,
       )
-      .all(nowMs, nowMs, PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS) as {
-      conversation_id: string;
-    }[];
+      .all(nowMs) as { conversation_id: string }[];
     let released = 0;
     for (const c of convs) {
       this.withEventSinkTx(
@@ -4045,7 +4043,7 @@ export class AgentHostRuntime {
             c.conversation_id,
             nowMs,
             pts,
-            PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS,
+            { expiredBy: nowMs },
           );
           if (itemEvents.length === 0) return { result: 0, events: [] };
           released += itemEvents.length;
@@ -4406,7 +4404,6 @@ export class AgentHostRuntime {
           input.conversationId,
           input.nowMs,
           pts,
-          undefined,
           {
             onlyAttemptId: input.targetAttemptId,
             expectedHandoffGeneration: input.expectedHandoffGeneration,
@@ -5237,7 +5234,24 @@ export class AgentHostRuntime {
     ];
   }
 
-  stepEffectWorker(laneFilter?: EffectLane, nowMs = Date.now()): OutboxEffectRecord | null {
+  /** 是否有任务已交给引擎、尚未结束。排队中的任务只在本地数据里，换进程后照常继续。 */
+  hasTurnInProgress(): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM run_attempts
+           WHERE status IN ('starting', 'running', 'waiting_interaction', 'cancelling') LIMIT 1`,
+        )
+        .get() !== undefined
+    );
+  }
+
+  /** `startTurns` 为假时不启动新任务，停止与审批照常派发。 */
+  stepEffectWorker(
+    laneFilter?: EffectLane,
+    nowMs = Date.now(),
+    opts: { readonly startTurns: boolean } = { startTurns: true },
+  ): OutboxEffectRecord | null {
     this.assertAuthorityLeaseValid(nowMs);
     const holdRow = this.db
       .prepare("SELECT disaster_recovery_hold FROM sync_state WHERE singleton_id = 1")
@@ -5251,7 +5265,7 @@ export class AgentHostRuntime {
       FROM effect_outbox e
       JOIN run_attempts a ON a.attempt_id = e.run_attempt_id
       JOIN runs r ON r.run_id = a.run_id
-      WHERE e.status = 'queued'
+      WHERE e.status = 'queued'${opts.startTurns ? "" : " AND e.effect_type <> 'provider.turn.start'"}
     `;
     const candidates = (
       laneFilter
@@ -5348,7 +5362,7 @@ export class AgentHostRuntime {
     }
 
     if (retiredInsteadOfStarted) {
-      return this.stepEffectWorker(laneFilter, nowMs);
+      return this.stepEffectWorker(laneFilter, nowMs, opts);
     }
 
     if (effectType === "provider.turn.start") {
@@ -5839,6 +5853,29 @@ export class AgentHostRuntime {
         );
       }
     }
+  }
+
+  /** 处理所有已到期的事项：等不到开始信号的停止，以及无人接力的预约。返回处理了几项。 */
+  settleDeadlines(nowMs: number, earlyStopGraceMs?: number): number {
+    return (
+      this.enforceEarlyStopGraceTimeout(nowMs, earlyStopGraceMs) +
+      this.expireStaleHandoffReservations(nowMs)
+    );
+  }
+
+  /** 下一次需要调用 `settleDeadlines` 的时刻；没有待到期的事项时为 null。 */
+  nextDeadlineMs(earlyStopGraceMs: number = PROTOCOL_LIMITS.EARLY_STOP_GRACE_MS): number | null {
+    const { due } = this.db
+      .prepare(
+        `SELECT MIN(due) AS due FROM (
+           SELECT pending_interrupt_at_ms + ? AS due FROM run_attempts
+           WHERE pending_interrupt = 1 AND provider_turn_started = 0 AND status = 'cancelling'
+           UNION ALL
+           SELECT handoff_expires_at_ms FROM runs WHERE queue_state = 'awaiting_handoff'
+         )`,
+      )
+      .get(earlyStopGraceMs) as { due: number | null };
+    return due === null ? null : Number(due);
   }
 
   enforceEarlyStopGraceTimeout(
