@@ -220,7 +220,7 @@ packages/
 ├── agent-host-runtime/       # Agent 权威 Effect 内核: EventSink / EffectOutboxWorker / Recovery / ProviderRegistry / SqlLayers
 ├── provider-acp/             # Tier 1 标准 ACP + Tier 2 Flavor 扩展: AcpTransport / AcpV1Session / AcpV2Session / Normalizer
 ├── provider-testing/         # 引擎实录回放基座: NDJSON ReplayTranscript / ProviderReplayGate / writeFakeCli 跨平台假进程
-├── gateway-client-runtime/   # 跨端共享 Effect 内核: RaceSupervisor (150ms 竞速) / RowStore / IntervalHoleSet / MonotonicOutbox
+├── gateway-client-runtime/   # 跨端共享 Effect 内核: RaceSupervisor (150ms 竞速) / RowStore / IntervalHoleSet / Outbox (先落盘后发送)
 └── gateway-testkit/          # 全系统确定性测试基座: TestClock Story DSL / Deferred Calls & Quiescence / Sql & Wire Tracer / oxlint 规则
 
 apps/
@@ -1299,7 +1299,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 4. **超期指令同样严格走两阶段 `claim → Agent 落盘回执 → Gateway 置 NULL`（`T39`、`T44`、`T52`）**：对 `command_expires_at_ms < gatewayClaimNowMs` 的超期指令，网关在 `claimBatch` 中同样分配 `claimId` 租约下发并标记 `ttlExpiredAtGateway: true`，**绝不在网关事务内跨网查 Agent 或提前抹掉 `command_json = NULL`**；Agent 本地先查 `command_receipts`（若此前曾执行成功仅丢 ACK 则回 `committed`，否则在本地 `EventSink` 落盘 `MAILBOX_COMMAND_TTL_EXPIRED` 提示后回 `expired`），网关收到合法 `claimId` 结算 ACK 后才原子置 `command_json = NULL`——即使中途断网重连也绝不丢失过期提示。
 5. **拒绝绝不静默吞单（`T20`）**：Agent 消费已领指令若遇到业务拒绝（如 `expectedRunAttemptId` 已切换或已结束，或目标任务已被撤回、过期而从未到达），目标会话仍存在则在本地 `EventSink` 追加 `command_rejected_notice` 未读提示项后置 `status = 'committed', command_json = NULL`；目标会话不存在或已删则先写入关闭回执，再置信箱行 `status = 'rejected'`（保留 48h 推回客户端标红提示）。先封口是因为会话可能随后才建立，此时旧连接上迟到的同一请求不得再执行。
 
-6. **可执行模型**：本节与 §5.2–5.3 的停止、崩溃恢复规则由 `specs/mailbox.qnt` 描述，CI 对它做两件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”“就绪指令只因本车道名额用完而等待”等性质；`npm run test:model` 把模型生成的操作序列重放到真实的账本、派发器和 Host 内核上，逐步比对状态。改动这些规则时先改模型。模型未覆盖灾备换代、凭证吊销、多网关副本和引擎切换。
+6. **可执行模型**：本节与 §5.2–5.3 的停止、崩溃恢复规则由 `specs/mailbox.qnt` 描述，CI 对它做两件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”“就绪指令只因本车道名额用完而等待”等性质；`npm run test:model` 把模型生成的操作序列重放到真实的账本、派发器和 Host 内核上，逐步比对状态。改动这些规则时先改模型。客户端以同一 ID 重发（§7.4）在模型里是任何时候都可能发生、且不改变任何状态的动作；发件箱自身的断网、撤回与重启由 `test/client-outbox.property.test.ts` 随机交错覆盖。模型未覆盖灾备换代、凭证吊销、多网关副本和引擎切换。
 
 ### 6.3 一次性 `wsTicket` 握手、逐 RPC 权限、实时吊销与慢库削峰（`T24`、`T33`、`T34`）
 1. **10 秒一次性 `wsTicket`（URL 零长效凭证，`T33`）**：客户端先通过 HTTPS `POST /v1/ws-tickets`（校验 Bearer/DPoP）在 Redis 生成 `amg:wsticket:{nonce}`（TTL `10s`，绑定 `accountId, deviceId, scopes`），随后连接 `wss://<gw>/ws/client?ticket={nonce}`；网关在 HTTP Upgrade 时执行原子 `GETDEL` 一次性核销，重放或过期票据直接 `401` 拒绝；连接建立后每个 RPC 独立核验 `scopes`，支持连接内 `AUTH_REFRESH` 无感续期。
@@ -1584,7 +1584,12 @@ CREATE TABLE IF NOT EXISTS local_pending_commands (
   enqueued_wall_clock_ms   INTEGER NOT NULL DEFAULT 0,
   enqueued_server_clock_ms INTEGER,
   payload_json             TEXT NOT NULL,
-  status                   TEXT NOT NULL
+  -- 'queued' | 'rejected'
+  status                   TEXT NOT NULL,
+  -- 至少发出过一次，网关可能已经受理
+  attempted                INTEGER NOT NULL DEFAULT 0,
+  reject_code              TEXT,
+  reject_message           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS local_approval_commands (
@@ -1621,16 +1626,21 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 针对移动 OS 后台挂起杀死 Socket 却不触发 `onclose` 的通病，单连接重试 Supervisor 实施三项铁律：
 1. **自动重连与后台省电止损**：
    - 首次请求之后，Supervisor 负责保持连接：意外断开立即发布 `disconnected`，随后自动重拨。间隔在 `0` 与指数上限之间均匀取值，上限从 `500ms` 翻倍到 `15s`；连接保持满 `60s` 才重新从最短间隔算起。拨号得到不可重试的错误（例如需要重新登录）即停止，等下一次请求或回到前台再恢复；
-   - App 切后台无待发任务满 `30s` 后主动停止重连退避循环。待发任务指正在等待连接的请求，从最后一个得到结果时起算。回到前台立即恢复。前后台焦点切换直接绑定原生 `AppState` 同步发送（SDK 的 `enterBackground()` / `resumeForeground()`），不挂在易被冻结的 JS 定时器后。
+   - App 切后台无待发任务满 `30s` 后主动停止重连退避循环。待发任务指正在等待连接的请求，从最后一个得到结果时起算。回到前台立即恢复。发件箱里已保存的指令不算正在等待的请求，回到前台后再发送。前后台焦点切换直接绑定原生 `AppState` 同步发送（SDK 的 `enterBackground()` / `resumeForeground()`），不挂在易被冻结的 JS 定时器后。
 2. **亮屏 150ms 竞速建链**：App 切回前台瞬间向现存 Socket 发送探针 `PING`；若 **`150ms` 内未收到 `PONG`**，**不关闭现存连接**，直接在旁并行拨号建立新替换连接（Replacement WSS）：
    - 若旧连接先返回 `PONG` → 立即销毁拨号中的新连接，保留现有流与 `STATE_SYNCWAIT` 零开销续跑；
    - 若新连接先完成握手 → 原子切换连接租约、强关僵尸旧连接并执行增量追平。
 3. **1 秒无下行帧快速探活**：任何请求发出后若整条连接在 `1,000ms` 内未收到任何下行帧，立即触发探活检查，不等常规心跳周期。探活沿用第 2 条的 `PING` 与 `150ms` 竞速：有应答说明只是请求处理得慢，保留连接；无应答则并行拨号替换。持续 `5s` 没有任何下行帧（包括探活的 `PONG`）即判定连接已死，直接断开并进入重连。
 
 ### 7.4 本地发件箱的定序与保留（v6.1）
-1. **与网关同一套依赖规则**：冲刷 `local_pending_commands` 时使用 §6.2 的 `mailboxPredecessors`，不另设整台 Agent 的 FIFO。有依赖的后序，要等前序得到网关的持久受理或终态答复后才发送；这样即使中途换连接，停止也不会先于它的目标提交取得 `mailbox_seq`。无依赖的指令不互相等待；
-2. **时钟证据不足时只暂停受影响的会话**：某条 `ordered` 指令的年龄无法判断时，保留它并暂停同会话依赖它的后序，不阻断其他会话。其他会话的指令各自按 §7.2 的时间证据判断；
-3. **受理后仍保留副本**：指令到达终态后才清除本地正文，用于 §6.4 的有损切换补投；仍受原 TTL 约束，并随账号库物理隔离。
+1. **先落盘，再发送**：所有允许离线的指令（`offlineAllowed = true`）在提交时同步写入 `local_pending_commands`，在线与离线走同一条路径，由发件箱唯一发送；得到网关的持久受理或终态答复后才删除。审批等 `offlineAllowed = false` 的指令不写入本地，只在联网时直接发送；同会话仍有应先于它的指令留在本机时（例如“先停止、后批准”的停止），返回可重试的 `MAILBOX_PREDECESSOR_PENDING`；
+2. **与网关同一套依赖规则**：发送时使用 §6.2 的 `mailboxPredecessors`，不另设整台 Agent 的 FIFO。有依赖的后序，要等前序得到网关的持久受理或终态答复后才发送；这样即使中途换连接，停止也不会先于它的目标提交取得 `mailbox_seq`。无依赖的指令不互相等待；
+3. **由连接状态驱动，不另设重连**：提交时若没有连接，向 Supervisor 请求一次；请求失败即答复提交者“已保存在本机”，此后何时重连由 §7.3 决定，后台省电规则不因发件箱非空而改变。连上后立即发送全部可发送的指令；网关可重试的拒绝按 `500ms` 到 `30s` 退避重试，只拖住同会话依赖它的后序；
+4. **答复丢失即结果未知**：发出之前先记下“已尝试”。没有得到答复的指令显示为 `unconfirmed`，联网后以同一 `clientCommandId` 重发，由网关去重并给出真实结果，不会重复执行。发出过的指令即使已超过时限，也不由本地宣布过期，而是带着超限的 `clientElapsedMs` 再问一次；
+5. **不静默丢弃**：从未发出就过期的指令（含重启后作废的停止），以及提交者已不在等待时被网关拒绝的指令，保留为 `rejected` 并附原因，直到用户清除或重新提交；
+6. **撤回**：从未发出的指令在本机直接撤回，离线也立即生效。发出过的以网关为准：先 `mailbox.cancel`，网关查无记录时才在本机撤回；期间不得重发；
+7. **时钟证据不足时只暂停受影响的会话**：某条 `ordered` 指令的年龄无法判断时，保留它并暂停同会话依赖它的后序，不阻断其他会话。其他会话的指令各自按 §7.2 的时间证据判断；
+8. **受理后仍保留副本（尚未实现，随 §6.4 落地）**：指令到达终态后才清除本地正文，用于 §6.4 的有损切换补投；仍受原 TTL 约束，并随账号库物理隔离。
 
 ---
 

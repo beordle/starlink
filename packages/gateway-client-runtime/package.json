@@ -5,7 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
-    "./connectionSupervisor": "./connectionSupervisor.ts"
+    "./connectionSupervisor": "./connectionSupervisor.ts",
+    "./outbox": "./outbox.ts",
+    "./outboxStore": "./outboxStore.ts"
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",

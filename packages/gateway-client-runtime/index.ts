@@ -4,7 +4,6 @@
  * `GatewayClientRuntime` (`RowStore` SQLite Schema `410`), exposed behind a zero-Effect `ManagedRuntime`
  * UI SDK (`AmgMobileWebSdk`: pure `Promise` + sync `getSnapshot()` for React / React Native).
  */
-import { performance } from "node:perf_hooks";
 import { WebSocket } from "ws";
 
 import * as Cause from "effect/Cause";
@@ -20,6 +19,7 @@ import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  COMMAND_POLICIES,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   computeCommandPayloadSha256,
@@ -36,6 +36,8 @@ import {
   type IssueWsTicketResponse,
   type WireErrorPayload,
   type MailboxCommand,
+  type CommandSubmitReceipt,
+  type CommandSubmitResult,
   type MailboxCommandOutcomeView,
   type MailboxLedgerStatus,
   type NorthboundDownlinkFrame,
@@ -50,6 +52,8 @@ import {
   type ReportTransport,
 } from "./connectionSupervisor.ts";
 import { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
+import { makeOutbox } from "./outbox.ts";
+import { OutboxStore } from "./outboxStore.ts";
 
 export { ClientDatabaseRegistry, GatewayClientRuntime } from "./kernel.ts";
 
@@ -424,10 +428,7 @@ export class AmgClientService extends Context.Service<
       readonly agentId: string;
       readonly clientCommandId: string;
       readonly command: MailboxCommand;
-    }) => Effect.Effect<
-      { readonly delivery: string; readonly ledgerStatus?: MailboxLedgerStatus },
-      ProtocolInvariantError
-    >;
+    }) => Effect.Effect<CommandSubmitReceipt, ProtocolInvariantError>;
     readonly listPendingMailbox: (
       agentId: string,
     ) => Effect.Effect<
@@ -483,14 +484,17 @@ export class AmgClientService extends Context.Service<
       Effect.gen(function* () {
         const driver = yield* NorthboundTransportDriver;
         const registry = new ClientDatabaseRegistry(opts.dbDir);
+        const clock = yield* Clock.Clock;
+        const monotonicMs = (): number => Number(clock.monotonicTimeNanosUnsafe() / 1_000_000n);
+        const wallMs = (): number => clock.currentTimeMillisUnsafe();
         const kernel = new GatewayClientRuntime({
           env: opts.env ?? "stage0",
           accountId: opts.accountId,
           deviceId: opts.deviceId,
           bootId: opts.bootId,
           registry,
-          monotonicClock: () => Math.round(performance.now()),
-          wallClock: () => Date.now(),
+          monotonicClock: monotonicMs,
+          wallClock: wallMs,
         });
 
         yield* Effect.addFinalizer(() => Effect.sync(() => registry.closeAll()));
@@ -525,10 +529,10 @@ export class AmgClientService extends Context.Service<
           socketGeneration: connection.generation,
           conversations: kernel.listUnifiedConversations("primary"),
           pendingMailboxCountByAgent: { ...pendingMailboxCountByAgent },
+          outbox: outbox.view(),
           liveOutputByRunId: { ...liveOutputByRunId },
         });
 
-        let cachedSnapshot = buildSnapshot({ phase: "disconnected", generation: 0 });
         let disposed = false;
         const emitSnapshot = () => {
           if (disposed) return;
@@ -538,9 +542,69 @@ export class AmgClientService extends Context.Service<
 
         const connection = yield* makeConnectionSupervisor<ScopedNorthboundTransport>({
           dial: (report) => driver.connect(handlePushFrame, report),
-          onStateChange: () => emitSnapshot(),
+          onStateChange: () => {
+            emitSnapshot();
+            if (connection.state().phase === "connected") outbox.onConnected();
+          },
           onReplaced: () => resyncLiveAgents(),
         });
+
+        // 晚于连接创建，因此先于连接关闭：停止发送之后才断开。
+        const outbox = yield* makeOutbox({
+          store: new OutboxStore({
+            db: kernel.db,
+            accountId: kernel.accountId,
+            clock: {
+              bootId: kernel.bootId,
+              monotonicMs,
+              wallMs,
+              serverMs: () => kernel.estimateServerNowMs(),
+              maxUncertaintyMs: 0,
+            },
+          }),
+          gateway: {
+            isConnected: () => connection.state().transport?.isAlive() ?? false,
+            connect: connection.acquire,
+            submit: (entry, clientElapsedMs) =>
+              Effect.suspend(() => {
+                const { transport } = connection.state();
+                return transport
+                  ? Effect.map(
+                      transport.rpc<CommandSubmitResult>({
+                        method: "command.submit",
+                        params: {
+                          agentId: entry.agentId,
+                          clientCommandId: entry.clientCommandId,
+                          submittedEventLogId: entry.originEventLogId,
+                          clientElapsedMs,
+                          command: entry.command,
+                        },
+                      }),
+                      ({ result }) => result,
+                    )
+                  : Effect.fail(
+                      new ProtocolInvariantError("NORTHBOUND_WS_CLOSED", "Not connected", true),
+                    );
+              }),
+            cancel: (agentId, clientCommandId) =>
+              Effect.gen(function* () {
+                const transport = yield* connection.acquire;
+                const { result } = yield* transport.rpc<{ readonly cancelled: boolean }>({
+                  method: "mailbox.cancel",
+                  params: { agentId, clientCommandId },
+                });
+                return result.cancelled;
+              }),
+            getOutcome: (agentId, clientCommandId) =>
+              callReadRpc<MailboxCommandOutcomeView>({
+                method: "mailbox.getOutcome",
+                params: { agentId, clientCommandId },
+              }).pipe(Effect.map(({ result }) => result)),
+          },
+          assertWritable: (agentId) => kernel.assertAgentNotUpgradeLockedForEpoch(agentId),
+          onChange: () => emitSnapshot(),
+        });
+        let cachedSnapshot = buildSnapshot(connection.state());
 
         // 推送触发的同步由本服务持有：服务关闭时先中断它们，再关连接，最后关数据库。
         const runBackground = yield* FiberSet.makeRuntime<never, void, never>();
@@ -888,25 +952,29 @@ export class AmgClientService extends Context.Service<
           readonly agentId: string;
           readonly clientCommandId: string;
           readonly command: MailboxCommand;
-        }) =>
-          Effect.gen(function* () {
-            // B27 Fix: Check critical upgrade-lock fence locally BEFORE dispatching any network RPC!
-            yield* assertNotUpgradeLockedEffect(input.agentId);
-            const transport = yield* connection.acquire;
-            const submittedEventLogId = kernel.getCursor(input.agentId).eventLogId;
-            const { result } = yield* transport.rpc<{
-              readonly delivery: string;
-              readonly ledgerStatus?: MailboxLedgerStatus;
-            }>({
-              method: "command.submit",
-              params: {
-                agentId: input.agentId,
-                clientCommandId: input.clientCommandId,
-                submittedEventLogId,
-                command: input.command,
-              },
-            });
-            return result;
+        }): Effect.Effect<CommandSubmitReceipt, ProtocolInvariantError> =>
+          Effect.suspend(() => {
+            const { agentId, clientCommandId, command } = input;
+            const originEventLogId = kernel.getCursor(agentId).eventLogId;
+            if (COMMAND_POLICIES[command.kind].offlineAllowed) {
+              return outbox.submit({ agentId, clientCommandId, command, originEventLogId });
+            }
+            return assertNotUpgradeLockedEffect(agentId).pipe(
+              Effect.andThen(connection.acquire),
+              Effect.tap(() => outbox.assertNoPredecessor(agentId, command)),
+              Effect.flatMap((transport) =>
+                transport.rpc<CommandSubmitResult>({
+                  method: "command.submit",
+                  params: {
+                    agentId,
+                    clientCommandId,
+                    submittedEventLogId: originEventLogId,
+                    command,
+                  },
+                }),
+              ),
+              Effect.map(({ result }) => result),
+            );
           });
 
         const listPendingMailbox = (agentId: string) =>
@@ -922,16 +990,6 @@ export class AmgClientService extends Context.Service<
             ).length;
             emitSnapshot();
             return result;
-          });
-
-        const cancelPendingMailbox = (agentId: string, clientCommandId: string) =>
-          Effect.gen(function* () {
-            const transport = yield* connection.acquire;
-            const { result } = yield* transport.rpc<{ readonly cancelled: boolean }>({
-              method: "mailbox.cancel",
-              params: { agentId, clientCommandId },
-            });
-            return result.cancelled;
           });
 
         const approveCard = (input: {
@@ -1224,6 +1282,8 @@ export class AmgClientService extends Context.Service<
               });
             }
 
+            // 先停止、后批准：停止还没送达网关时，批准不得抢先。
+            yield* outbox.assertNoPredecessor(input.agentId, approvalCmd);
             const submitExit = yield* Effect.exit(
               transport.rpc<{
                 readonly delivery: "committed" | "accepted_by_mailbox" | "already_settled_tombstone";
@@ -1417,7 +1477,7 @@ export class AmgClientService extends Context.Service<
           loadTimelineRange,
           submitMailboxCommand,
           listPendingMailbox,
-          cancelPendingMailbox,
+          cancelPendingMailbox: outbox.withdraw,
           approveCard,
           fetchRecoveryScope,
           resumeHeldQueue,

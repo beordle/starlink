@@ -584,6 +584,7 @@ let openWorld: World | null = null;
 const ACTIONS = {
   init: { scenario: scenarioPick },
   Submit: { c: str },
+  Resend: { c: str },
   Cancel: { c: str },
   Connect: {},
   Disconnect: {},
@@ -632,6 +633,7 @@ const driver = defineDriver(
         await world.bootGateway();
       },
       Submit: step("Submit", ({ c }) => world.submit(c)),
+      Resend: step("Resend", ({ c }) => world.submit(c)),
       Cancel: step("Cancel", ({ c }) => world.cancel(c)),
       Connect: step("Connect", () => world.connect()),
       Disconnect: step("Disconnect", () => world.disconnect()),
