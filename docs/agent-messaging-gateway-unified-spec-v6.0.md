@@ -1,6 +1,7 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.0（**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误）
+- **文档版本**：v6.1（在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**端到端加密取舍**（§6.5，待决定）。v6.1 目前只改规范，代码仍实现 v6.0；差异清单见 §6.1 末尾，对应验收项 `T134–T144` 尚未实现）
+- **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
 - **技术栈与控制面/数据面分层铁律**：
@@ -15,15 +16,15 @@
 1. [背景、核心设计取舍与产品能力边界](#1-背景核心设计取舍与产品能力边界)
 2. [源码级参考溯源与取舍台账（Provenance & Trade-off Ledger，含 `Starlink-Forward` 合体对照）](#2-源码级参考溯源与取舍台账provenance--trade-off-ledger)
 3. [总体系统拓扑、多集群 K8s `Home Cell` 架构、SSOT 归属与七包工程结构](#3-总体系统拓扑ssot-单一真源归属与五包工程结构)
-4. [领域建模、四类权威代次、`CommandPolicy` 与 Wire 压缩（`packages/gateway-contracts`）](#4-领域建模四类权威代次commandpolicy-与-wire-压缩packagesgateway-contracts)
+4. [领域建模、五类权威代次、`CommandPolicy` 与 Wire 压缩（`packages/gateway-contracts`）](#4-领域建模五类权威代次commandpolicy-与-wire-压缩packagesgateway-contracts)
 5. [Agent 端权威运行时：`EventSink`、`RunAttempt`、`EffectOutbox`、`SOUTH_PUB_ACK` 与三层引擎适配（`packages/agent-host-runtime`）](#5-agent-端权威运行时eventsinkrunattempteffectoutbox-与三层引擎适配packagesagent-host-runtime)
 6. [云端轻网关：`Durable Command Mailbox`、一次性票据、削峰与路由（`apps/agent-gateway`）](#6-云端轻网关durable-command-mailbox一次性票据削峰与路由appsagent-gateway)
 7. [客户端运行时：物理分库 `RowStore`、显式空洞与 150ms 亮屏竞速重连（`packages/gateway-client-runtime`）](#7-客户端运行时物理分库-rowstore显式空洞与-150ms-亮屏竞速重连packagesgateway-client-runtime)
 8. [端到端差分同步、64KiB 帧预算、旁路输出与系统通知（含 iOS 灵动岛聚合）](#8-端到端差分同步64kib-帧预算旁路输出与系统通知含-ios-灵动岛聚合)
 9. [`Starlink-Forward` 多集群反向隧道织网：`1+0` 按需建连、`N/R` 机群防雪崩、四级流控、Redis 回滚免疫、`105s` 优雅摘流与 BYOM 安全规范](#9-南向控制数据双通道反向连接与-agent-endpoint-安全规范)
-10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#32）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
+10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#34）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
 11. [基于 `Effect v4` 的传输无关 `Layer` 架构、JS 控制面/数据面性能纪律与五层全自动化测试基座](#11-基于-effect-ts-的可替换-layer-架构与五层全自动化测试基座学习-t3code-工程精髓)
-12. [全量协议一致性与故障注入验收矩阵（`T01–T133` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t133与收敛研发优先级)
+12. [全量协议一致性与故障注入验收矩阵（`T01–T144` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t144与收敛研发优先级)
 
 ---
 
@@ -47,18 +48,20 @@ Starlink 需要一套面向移动端 App（主消费端）及 Web / Desktop 的*
 
 **本方案定型的折中架构**：
 1. **Agent 端（`agent-host-runtime`）是会话目录、消息顺序（`convSeq` / `pts`）、执行状态与原生引擎绑定的唯一写入权威**（单机 SQLite `EventSink`）。
-2. **云端网关（`apps/agent-gateway`）绝不存储永久聊天历史大表**，仅持久化两类极轻控制面数据：**Agent 注册与租约表** + **消费即焚的可靠离线命令信箱（`Durable Command Mailbox`）**（暂存尚未被离线 Agent 领取的客户端指令信封，Agent 上线领走落盘后立即物理删除正文，仅保留 30 天极轻幂等墓碑）。
+2. **云端网关（`apps/agent-gateway`）绝不存储永久聊天历史大表**，仅持久化极轻的控制面数据：**Agent 注册与租约表**、**信箱归属表**（§6.4）+ **消费即焚的可靠离线命令信箱（`Durable Command Mailbox`）**（暂存尚未被离线 Agent 领取的客户端指令信封，Agent 上线领走落盘后立即物理删除正文，仅保留 30 天极轻幂等墓碑）。
 3. **协议前向预留**：因每个 Agent 产出的已是标准单向 `(eventLogId, pts)` 提交批次流，未来若特定商业版需要“关机个人电脑跨全新设备只读漫游历史”，仅需在云端挂载一个只读订阅消费者（`Cloud Read-Only Replica`），无需改动网关核心与同步协议。
 
 ### 1.3 两种部署模式的诚实产品承诺矩阵
 
 | 用户场景 | 模式 1：`Local-Hosted Agent`（个人合盖 Mac / 公司内网机） | 模式 2：`Cloud-Managed Agent`（Starlink 云端常驻或 Scale-to-Zero 休眠实例） |
 | --- | --- | --- |
-| **数据与大附件存储边界** | **会话历史数据库与 `>4KiB` 附件权威存储保留在用户自有设备**（本地 SQLite WAL + 本地 Blob 目录）；跨端消息经网关实时转发，离线待投递文本指令在云端信箱限时保存（消费或撤回即删正文），云端不建永久聊天历史库 | 实例挂载持久云块存储 SQLite WAL + 云端 S3/R2 `BlobRef`（可选开启 Litestream 异步灾备） |
+| **数据与大附件存储边界** | **会话历史数据库与 `>4KiB` 附件权威存储保留在用户自有设备**（本地 SQLite WAL + 本地 Blob 目录）；跨端消息经网关实时转发，离线待投递文本指令在云端信箱限时保存（消费或撤回即删正文），云端不建永久聊天历史库。**当前协议下网关能看到经过它的命令与消息明文**，未投递正文在信箱中最长保留 7 天；是否改为端到端加密见 §6.5（待决定） | 实例挂载持久云块存储 SQLite WAL + 云端 S3/R2 `BlobRef`（可选开启 Litestream 异步灾备） |
 | **Agent 离线时：常用手机查历史** | ✅ **秒开**手机本地 `expo-sqlite` 已缓存的会话列表与看过的消息正文 | ✅ 已缓存秒开；点击未缓存旧会话时网关**自动触发唤醒休眠实例**并在数秒内拉回完整历史 |
 | **Agent 离线时：换全新手机首次登录** | ⚠️ 离线 Mac 显示“设备离线（上线后同步历史）”，**首版明确不承诺关机本机在全新无缓存设备上的历史漫游** | ✅ 网关自动唤醒休眠云实例并下发热窗 Top 50 与历史消息 |
 | **Agent 离线 24h：手机发纯文本任务后立即锁屏/杀后台/卸载 App** | ✅ **可靠受理 + 多端可见可撤回**：指令持久化入云端 `Durable Command Mailbox`，Web/平板打开实时可见排队气泡并可撤回，Mac 24h 后开盖自动领走执行 | ✅ **可靠受理 + 自动唤醒**：指令入 `Durable Command Mailbox` 并立即触发休眠云实例开机领单执行 |
 | **Agent 离线期间：手机发送带图片/大文件（`>16KiB`）消息** | ⚠️ **物理边界明确**：本地附件不上传云存储，离线 `Mailbox` 拒绝未上传本地附件（`OFFLINE_LOCAL_ATTACHMENT_UNSUPPORTED`），带本地附件草稿留存当前手机待两端同时在线直传 | ✅ **完全支持**：附件先直传云端 S3/R2 生成 `BlobRef(cloud-object)`，再携轻量引用入 `Durable Command Mailbox` |
+| **单个 K8s 集群或可用区故障时，已受理的离线指令** | ✅ **不丢失**：信箱在返回“已受理”前已同步写入另一可用区，备 Cell 接管同一份信箱继续投递（§6.4） | ✅ 同左 |
+| **整个地域不可用时，已受理的离线指令** | ⚠️ **可靠受理的明确例外**：跨地域复制是异步的，最近一小段时间内受理的指令可能不在备地域。原设备仍保留副本时自动补投；**若 App 已卸载，则无法找回**。备地域中恢复出的任务到达 Agent 后先等用户确认，不自动执行（§6.4） | ⚠️ 同左 |
 
 ---
 
@@ -195,6 +198,8 @@ flowchart LR
 | --- | --- | --- |
 | **指令允许做什么、能否离线、有效期多长** | **`COMMAND_POLICIES`（`gateway-contracts`）** | 纯数据编译期 `satisfies Record<CommandKind, CommandPolicy>` 注册表；客户端本地无网队列（按本机单调时钟）、网关 `Mailbox` 与 Agent 复核共用同一策略表，废除独立的客户端固定 7 天重发常量 |
 | **离线指令状态、当前认领租约与 30d 幂等记录** | **Cloud Gateway 单表 `mailbox_commands`（经唯一 `settleMailboxByClaim` CAS 结算）** | **单表生命周期合一 + 终态不可逆**：所有在线直投、离线结算、迟到异常与凭据吊销共用唯一状态转移入口，核对 `(claim_id, claim_conn_gen, claim_authority_epoch)` 且终态（`committed / cancelled / expired / rejected`）只进不退；吊销仅将从未交付的 `pending` 置 `cancelled`，已派发项清空正文保留 `dispatched_unconfirmed`（`T72`） |
+| **指令之间谁必须先于谁** | **纯函数 `mailboxPredecessors`（§6.2 第 3 条），输入只有信箱行的路由列** | 定序域是 `(agentId, conversationId)`，不是整台 Agent；客户端发件箱、网关信箱共用同一规则，Host 只裁决到达时的业务有效性，不另建一套排队规则 |
+| **某账号的信箱此刻由哪个 Cell 写入** | **控制面 SQL `mailbox_ownership(mailbox_epoch, owner_cell_id)`** | 信箱属于账号，不属于集群；Cell 只是持有当前写入权的执行者。切换必须先推进 `mailbox_epoch`，旧 Cell 随即失去写入与派发资格（§6.4） |
 | **账号鉴权、一次性 `wsTicket`、`connectionGeneration`、`AgentAuthorityLease`、`endpoint_allowlist`** | **Cloud Gateway `agent_registry`** | 连接切换不改会话身份；凭据吊销毫秒级下发 `FRM_FIN` 强断双通道连接；网关只管隧道路径白名单 `endpoint_allowlist_json`，与 Agent 本地引擎能力矩阵物理正交 |
 | **本机已注册引擎实例的驱动类型与能力声明** | **`provider_instances(provider_instance_id, provider_kind, capabilities_json)`** | 按实例归一化存储，避免同一实例下数千条会话冗余拷贝且不一致的 `capabilities_json` |
 | **会话“下一轮新执行”默认发往哪个引擎与会话** | **`conversations(default_provider_instance_id, default_native_thread_ref)`** | 可在跨引擎接力或对话回滚重开 session 时原子换绑，**绝不用于反查历史执行的归属** |
@@ -223,9 +228,9 @@ apps/
 
 ---
 
-## 4. 领域建模、四类权威代次、`CommandPolicy` 与 Wire 压缩（`packages/gateway-contracts`）
+## 4. 领域建模、五类权威代次、`CommandPolicy` 与 Wire 压缩（`packages/gateway-contracts`）
 
-### 4.1 四类正交权威代次（严禁使用设备本地时钟充当代次）
+### 4.1 五类正交权威代次（严禁使用设备本地时钟充当代次）
 
 | 代次 / 标识 | 签发者与持久化机制 | 解决的一致性问题 |
 | --- | --- | --- |
@@ -233,6 +238,7 @@ apps/
 | **`connectionGeneration: number`** | 网关先在持久库以步长 `+100` 抬升 `allocated_gen_ceiling`，再在 Redis 内单调递增签发 | **防闪断旧连接串包与 Redis 重启回退（`T06`）**：旧连接被换代后即刻收 `FRM_FIN` 强关且无法再领取任务；Redis 内存全丢也不会发生代次回退 |
 | **`runAttemptId: string`** | Agent 本地 `EventSink` 为每次 Run 执行尝试签发 | **防旧执行尝试篡改状态（`T06`）**：Provider 回报必须经 `writeIfRunCurrent(runId, runAttemptId)` 核验，连接重连不误杀本机合法运行中的任务 |
 | **`eventLogId: string`** | Agent 本地 `EventSink` 在建库或从异步灾备快照恢复时旋转生成 UUID | **防历史回退串读与灾备回滚双跑（`T12`、`T27`）**：与 `pts` 组成不可分割的 `(agentId, eventLogId, pts)` 游标，旋转时强制客户端清理该 Agent 旧时间线与空洞 |
+| **`mailboxEpoch: number`**（v6.1） | 控制面 `mailbox_ownership` 在切换信箱归属时递增；Host 持久化见过的最大值 | **防 Cell 切换后双 Cell 同时派发（`T139`）**：连接新旧按 `(mailboxEpoch, connectionGeneration)` 字典序比较，Host 拒绝更小的 `mailboxEpoch`；即使备地域的 `allocated_gen_ceiling` 落后，也不会让旧连接重新占优 |
 
 ### 4.2 协议预算常量（统一采用 UTF-8 字节）与核心契约（由 `contracts.ts` 自动同步生成）
 
@@ -1169,13 +1175,28 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 ```
 <!-- GENERATED:GATEWAY_CONTROL_SCHEMA_SQL:END -->
 
+#### v6.1 契约与 Schema 差异清单（规范已定，代码未落实）
+本文中 `GENERATED` 区块由源码生成，仍反映 v6.0 代码，不手工改写。落地 v6.1 时应先改 `contracts.ts` / `schema.ts` 并按三端各自的 `user_version` 做事务迁移，再重新生成这些区块，最后删除本清单。
+
+| 位置 | 变更 | 用途 |
+| --- | --- | --- |
+| `COMMAND_POLICIES` | 每个 `CommandKind` 增加 `lane: "ordered" \| "control"`；仅 `turn.interrupt` 与 `interaction.resolve` 为 `control` | §6.2 第 3 条 |
+| `PROTOCOL_LIMITS` | `MAILBOX_ORDERED_INFLIGHT_MAX = 8`、`MAILBOX_CONTROL_INFLIGHT_RESERVED = 4`（每台 Agent，初值，待压测校准） | §6.2 第 3 条 |
+| `mailbox_commands` | 增加 `target_run_id TEXT`（`turn.submit` / `turn.interrupt` 必填），以及 `requires_reconfirmation INTEGER NOT NULL DEFAULT 0`；增加索引 `(agent_id, conversation_id, status, mailbox_seq)` | 不读正文即可判断依赖；有损切换后的待确认标记 |
+| `mailbox_ownership`（新表） | `account_id` 主键、`mailbox_epoch`、`owner_cell_id`、`last_promotion ('initial' \| 'planned' \| 'lossless' \| 'lossy')` | §6.4 |
+| `MAILBOX_SETTLEMENT_TRANSITIONS` | 增加 `enqueue_online_blocked`：`(new_online)` → `pending`，守卫 `offline_allowed`，正文 `not_null` | 在线但前序未结清时入箱等待；`T88` 的规则穷举由 12 条增至 13 条 |
+| Host `sync_state` | 增加 `min_fenced_mailbox_epoch INTEGER NOT NULL DEFAULT 0` | 拒绝旧 Cell |
+| `SOUTH_WELCOME`、北向握手响应、`command.submit` 应答 | 携带 `mailboxEpoch` | Host 围栏；客户端发现归属切换 |
+| `host.consumeMailboxCommand` | 携带 `requiresReconfirmation` | 有损切换后不自动执行 |
+| 客户端 `local_pending_commands` | `status` 增加 `accepted`；增加 `accepted_mailbox_epoch INTEGER`；记录保留到指令进入终态 | §6.4 补投 |
+
 ### 6.2 单表 `mailbox_commands` 完整状态机与端到端 `COMMAND_POLICIES` 时钟契约（`T14`、`T20`、`T21`、`T25`、`T26`、`T38`、`T39`、`T44`、`T49`）
 1. **`COMMAND_POLICIES` 单一真源准入、可注入网关权威时钟与端到端 `clientElapsedMs` 预算封顶（`T44`、`T49`）**：
    - 入箱前统一查 `policy = COMMAND_POLICIES[command.kind]`：`policy.offlineAllowed === false`（如高风险审批 `interaction.resolve`、`conversation.resumeQueue`、`conversation.switchProvider`）一律硬拒绝 `OFFLINE_COMMAND_KIND_FORBIDDEN`；
    - **任何缺省路径均严禁回退使用客户端 `command.nowMs`（`T49`）**：网关由服务端注入可信单调/墙钟时钟源 `gatewayClock.now()` 计算 `rxNowMs`；
    - **端到端总寿命封顶（防“客户端离线 14m + 网关离线 14m = 28m > 15m”，`T49`）**：客户端冲刷本地离线队列时上报本机单调时钟已耗时长 `clientElapsedMs`；网关执行保守夹逼 `clampedElapsed = clamp(clientElapsedMs ?? 0, 0, policy.ttlMs)`（客户端上报值**只能缩短、绝不能延长**网关预算上限！）并计算 `command_expires_at_ms = rxNowMs + (policy.ttlMs - clampedElapsed)`。客户端进程冷重启（`bootId` 变化导致单调已耗时长不可证）时，客户端直接本地丢弃短效 `runAttempt` 级离线 `turn.interrupt` 指令。
 2. **全入口先登记 `claimed` 租约后派发、派发代次锚定三值历史证据（`committed / expired_closed / indeterminate_closed`）、实际派发扣时与可执行状态转移表（`T26`、`T60`、`T66`、`T68`、`T78`、`T81`、`T84`、`T85`、`T86`、`T88`–`T92`）**：
-   - **全客户端写入口合一 + 实际派发时刻扣减排队耗时（`T66, T78, T81, T86, T89, T92`）**：包括客户端 `clickApprovalOnClient` 在内的所有写操作统一经 `submitMailboxCommand` 入账（`routeToActiveAgent` 仅限只读拉取）。网关保留原始 `command_expires_at_ms`，在清空积压后或批量逐条派发给 Host 的实际时刻重新扣减排队等待时间并下发 `remainingBudgetMs`，再由 Host 本机单调时钟继续计时；且仅已结算终态墓碑允许在 `>30d` 且新请求通过准入后回收，未结算记录永不因超期重复请求被删（`T91`）；
+   - **全客户端写入口合一 + 实际派发时刻扣减排队耗时（`T66, T78, T81, T86, T89, T92`）**：包括客户端 `clickApprovalOnClient` 在内的所有写操作统一经 `submitMailboxCommand` 入账（`routeToActiveAgent` 仅限只读拉取）。网关保留原始 `command_expires_at_ms`，在前序依赖结清、真正派发给 Host 的时刻重新扣减排队等待时间并下发 `remainingBudgetMs`，再由 Host 本机单调时钟继续计时；且仅已结算终态墓碑允许在 `>30d` 且新请求通过准入后回收，未结算记录永不因超期重复请求被删（`T91`）；
    - **网关持久化 `dispatched_event_log_id` 与三值历史证据完整性（`T85, T90`）**：网关在首次向在线 Host 派发或被 `claimMailboxBatch` 认领时持久化该连接真实的 `dispatched_event_log_id`（与客户端提交的 `submitted_event_log_id` 分列保存）。对账未查到回执时，始终先写入关闭记录阻止迟到提交，但仅在 `dispatched_event_log_id !== null && dispatched_event_log_id === currentEventLogId` 且 `commandCreatedAtMs >= receipt_history_floor_ms` 时返回 `expired_closed`（`expired`）；即使客户端传 `submittedEventLogId = null` 且灾备恢复机时钟重合（`0ms`）或偏慢（`-1000ms`），仍确定性返回 `indeterminate_closed`（`indeterminate`）；
    - **全链路单一规范化 `payload_sha256`（`T68, T84`）**：全部用户命令强制校验同一规范化语义摘要，同 `commandId` 篡改任意目标参数必抛 `COMMAND_ID_PAYLOAD_MISMATCH`；
    - **直接驱动运行时的 `mailbox_commands` 可执行状态转移表（由 `contracts.ts` `MAILBOX_SETTLEMENT_TRANSITIONS` + `resolveMailboxTransitionRule` 约束运行时并自动同步生成，竖线已转义）**：
@@ -1196,10 +1217,25 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 | `abort_online_synchronous_rejection` | `claimed \| dispatched_unconfirmed` | `any_policy` | Online synchronous ProtocolInvariantError OR online-only (offlineAllowed=false) rejected_orphan | `(deleted)` | `deleted` | settleMailboxByClaim CAS (zero persisted approval body on disk) |
 | `converge_indeterminate_with_commit_proof` | `indeterminate` | `any_policy` | Verified Host command_receipts(receipt_status='committed') proof presented later | `committed` | `null` | Host verified commit receipt proof + Gateway CAS |
 <!-- GENERATED:MAILBOX_SETTLEMENT_TABLE_MD:END -->
-3. **原子 `claimed` 领取、`<30s` 换代连接即时接管、严格头位 FIFO 与跨端 `cancel` 互斥（`T25`、`T38`、`T44`、`T56`、`T60`）**：
-   - **旧死连接即时接管 + 严格 FIFO 保序（`T60`）**：Agent 以更高 `connectionGeneration`（或更高 `authorityEpoch`）重连时，**无需干等 30s 租约超时**，立即可接管自身旧死连接（`claim_conn_gen < currentGen`）尚未结算的 `claimed` 指令；且在线新指令直通前必先排空存量 `Mailbox`，若前方存在仍在途活跃租约则严禁后序 `pending` 指令越过头位乱序执行；
+3. **原子 `claimed` 领取、按会话定序、停止/审批快车道与跨端 `cancel` 互斥（`T25`、`T38`、`T44`、`T56`、`T60`、`T134–T138`）**：
+   - **为什么不按整台 Agent 排队**：v6.0 要求同一 Agent 的全部指令严格头位 FIFO。这样一来，会话 A 的一条指令迟迟得不到应答时，会话 B 的“停止”也要等它的租约和对账全部超时，违背 §1.1 第 5 条。各会话在 Host 上是独立的串行槽位，跨会话的先后没有业务含义，因此定序域收窄为 `(agentId, conversationId)`；
+   - **依赖规则（唯一真源 `mailboxPredecessors`）**：指令 `X` 只等待**同一会话内 `mailbox_seq` 更小、尚未进入终态**（`pending / claimed / dispatched_unconfirmed`），且符合下表的指令。没有这样的前序即为“就绪”，可以立即派发：
+
+     | 指令 `X` | 必须等待的前序 | 可以越过的前序 | 理由 |
+     | --- | --- | --- | --- |
+     | `ordered` 车道：`turn.submit`、`conversation.*` | 同会话所有更早的 `ordered` 指令 | `control` 指令 | 保持同会话的提交顺序；停止与审批以 `runId` / 冻结卡片定位目标，不影响后续任务的语义 |
+     | `turn.interrupt(runId = R)` | 仅 `turn.submit(runId = R)` | 其余全部，包括更早的审批 | 保留“先提交、后停止”：停止不会先于它要停的任务到达；而该提交自身又会等待更早的 `conversation.create` |
+     | `interaction.resolve` | 同会话更早的 `turn.interrupt` | 其余全部 | “先停止、后批准”时，批准不得抢先放行；反向的“先批准、后停止”允许停止先到，Host 按 `T42` 的“停止先赢”作废该卡 |
+
+     依赖只指向更小的 `mailbox_seq`，因此不会成环；判断只使用 `conversation_id`、`command_kind`、`target_run_id`、`status` 这些路由列，不解析正文，与 §6.5 选择哪个加密方案无关；
+   - **并发窗口与预留名额**：`ordered` 车道每台 Agent 最多 `MAILBOX_ORDERED_INFLIGHT_MAX` 条在途，且每个会话至多 1 条；`control` 车道另有 `MAILBOX_CONTROL_INFLIGHT_RESERVED` 条**专用**名额，`ordered` 不得占用。即使所有 `ordered` 名额都被卡住，停止与审批仍能立即发出。就绪指令多于名额时，各车道内按 `mailbox_seq` 选取；
+   - **只认领就绪指令**：`claimMailboxBatch` 在一个写事务内计算就绪集并认领名额以内的行，未就绪的行保持 `pending`、不分配租约。每次结算、断连或租约到期后重新计算。认领和 `mailbox_seq` 分配必须在事务内互斥，Pod 内存中的锁只能作为优化，不能作为正确性依据；
+   - **旧死连接即时接管（`T60`）**：Agent 以更高 `(mailboxEpoch, connectionGeneration)`（或更高 `authorityEpoch`）重连时，**无需干等 30s 租约超时**，立即接管旧连接尚未结算的 `claimed` 指令；接管后同样按上表定序，同会话的前序先对账、后序再派发；
+   - **在线提交走同一条路径**：在线提交先登记信箱行，就绪则直接派发；未就绪且 `offlineAllowed = true` 时以 `pending` 入箱并返回 `accepted_by_mailbox`，不占住调用方。`offlineAllowed = false` 的指令（审批、恢复队列、切换引擎）未就绪时不入箱、不留正文，返回可重试的 `MAILBOX_PREDECESSOR_PENDING`，由用户当面重试；
+   - **Host 侧要求**：Host 必须能同时接收多条 `consumeMailboxCommand`，并逐条独立应答，不得等待前一条应答后才读取下一条。落盘仍由单写者 `EventSink` 串行提交并分配 `pts`，因此跨会话到达顺序变化不影响客户端看到的全局顺序；
+   - **停止的等待上界**：目标提交已结清或本就不在信箱中时，停止的排队等待为 `0`。目标提交已派发但未结清时，停止只等这一条，最坏等到它的租约（`30s`）与对账结束。目标提交**从未派发**（仍为 `pending`，例如同会话前一条卡住）时，客户端应直接用 `mailbox.cancel` 撤回它，立即生效且不经过 Host；撤回返回 `MAILBOX_ALREADY_CLAIMED` 时再改发停止。Host 完全失联时任何规则都无法送达停止，界面应显示“停止等待送达”，不得显示为已停止；
    - **相对剩余预算与服务端授时隔离（`T44`、`T60`）**：网关随每条指令下发 `claimNowMs` 与相对值 `remainingBudgetMs`，Agent `EventSink` 与 `Early Stop` 3s 计时器一律采用受控服务端/本机单调时钟，**彻底免疫客户端 `+1h` 伪造 `command.nowMs` 时钟偏移**；
-   - **同批离线“提交即撤/停”与首轮提升兼容（`T56`、`T62`）**：`ConversationSummaryView` 显式暴露 `activeRunAttemptId`；离线信箱支持 `conversation.create / markRead / updateMeta` 全套策略准入指令，且 `turn.interrupt(expectedRunAttemptId: null)` 同时兼容尚未分配 Attempt 的排队项与同批刚唤醒/刚提升的首轮 `attempt_no = 1` 未完结项；
+   - **同批离线“提交即撤/停”与首轮提升兼容（`T56`、`T62`）**：停止会等待同批的目标提交先结清；`ConversationSummaryView` 显式暴露 `activeRunAttemptId`；离线信箱支持 `conversation.create / markRead / updateMeta` 全套策略准入指令，且 `turn.interrupt(expectedRunAttemptId: null)` 同时兼容尚未分配 Attempt 的排队项与同批刚唤醒/刚提升的首轮 `attempt_no = 1` 未完结项；
    - **迟到旧 `claimId` 严格隔离（`T38`）**：`settleClaimedMailboxEntry` 原子校验 `WHERE status = 'claimed' AND claim_id = ?`（`changes !== 1` 即抛 `STALE_MAILBOX_CLAIM`）。
 4. **超期指令同样严格走两阶段 `claim → Agent 落盘回执 → Gateway 置 NULL`（`T39`、`T44`、`T52`）**：对 `command_expires_at_ms < gatewayClaimNowMs` 的超期指令，网关在 `claimBatch` 中同样分配 `claimId` 租约下发并标记 `ttlExpiredAtGateway: true`，**绝不在网关事务内跨网查 Agent 或提前抹掉 `command_json = NULL`**；Agent 本地先查 `command_receipts`（若此前曾执行成功仅丢 ACK 则回 `committed`，否则在本地 `EventSink` 落盘 `MAILBOX_COMMAND_TTL_EXPIRED` 提示后回 `expired`），网关收到合法 `claimId` 结算 ACK 后才原子置 `command_json = NULL`——即使中途断网重连也绝不丢失过期提示。
 5. **拒绝绝不静默吞单（`T20`）**：Agent 消费已领指令若遇到业务拒绝（如 `expectedRunAttemptId` 已切换或已结束），目标会话仍存在则在本地 `EventSink` 追加 `command_rejected_notice` 未读提示项后置 `status = 'committed', command_json = NULL`；目标会话已删则置信箱行 `status = 'rejected'`（保留 48h 推回客户端标红提示）。
@@ -1210,6 +1246,55 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 3. **心跳 `headPts` 自愈（`T18`）与 `publishShedder` 自适应削峰（`T34`）**：
    - Agent 每 `25s` 心跳上报 `{ eventLogId, headPts }`，网关对比在线订阅端 `ackedPts < headPts` 自动补发 `NOTIFY_HINT`（治愈“网关回完发布 ACK 后、转发前崩溃”盲区）；
    - 非核心活动状态落库连续 **3 次耗时 `>= 3s`** 时，`publishShedder` 自动开启 **30s 削峰保护**（每 30s 放行 1 个探测写请求，成功后立即解除削峰），确保数据库抖动期核心指令与消息转发零阻塞。
+
+### 6.4 信箱归属与 Cell 切换：已受理的指令去哪里（v6.1，`T139–T143`）
+**原则：信箱属于账号，不属于某个集群。** 备 Cell 不启用一份新的空信箱，而是接管同一份信箱的写入权。否则旧 Cell 已经答复“已受理”的指令会滞留，用户又可能已经锁屏或卸载 App，§1.3 的承诺就不成立。
+
+1. **“已受理”的含义**：控制面 SQL（`agent_registry`、`mailbox_commands`、`mailbox_ownership`）独立于 K8s 集群部署，并在同一地域内跨可用区同步复制。网关只有在本地与至少一个其他可用区都已持久化后，才能返回 `accepted_by_mailbox`；撤回与结算同理。同步副本不可用时宁可返回可重试错误，也不得悄悄降级为异步写入。Redis 只存路由与 `wsTicket`，切换时可全部丢弃并重建。
+2. **写入权与围栏**：
+   - 每个账号在 `mailbox_ownership` 中只有一个 `owner_cell_id`。网关的每个信箱写事务都要核对自己持有当前 `mailbox_epoch`，不匹配即回滚并关闭该账号的南北向连接；
+   - 归属切换在一个事务中写入 `mailbox_epoch + 1` 与新的 `owner_cell_id`。Host 从 `SOUTH_WELCOME` 得到 `mailboxEpoch` 并持久化最大值，此后拒绝更小代次的连接及其在途指令，所以失联但仍存活的旧 Cell 无法继续派发；
+   - 有损切换时，旧地域的数据库可能仍可在本地写入，单靠归属表无法阻止它答复“已受理”。因此切换前必须先从边缘层撤下旧地域的路由，并尽可能停掉其写入；旧地域恢复后只能以只读身份加入，将其未终态指令按 `clientCommandId` 去重后导入现任信箱，其中 `turn.submit` 一律标记待确认，完成前不得丢弃旧库。
+3. **三种切换**：
+
+   | 场景 | 信箱处理 | 用户看到的结果 |
+   | --- | --- | --- |
+   | **计划内迁移** | 旧 Cell 停止受理新写入 → 等在途租约结算或到期 → 确认副本追平 → 推进 `mailbox_epoch` → 新 Cell 开始受理 | 短暂重连，零丢失 |
+   | **同地域集群或可用区故障（无损）** | 提升已同步的 SQL 副本，推进 `mailbox_epoch`。`pending` 继续等待派发；`claimed / dispatched_unconfirmed` 沿用既有的接管与 Host 对账流程，不盲目重发 | 指令继续投递，零丢失 |
+   | **整个地域不可用（有损，RPO > 0）** | 使用跨地域异步副本。推进 `mailbox_epoch` 的同一事务内，将所有恢复出的未终态 `turn.submit` 置 `requires_reconfirmation = 1` | 恢复出的任务等用户确认；未复制到的指令按第 4 条补投 |
+
+   无法证明副本已追平时，一律按有损处理。
+4. **有损切换的补投**：客户端收到 `accepted_by_mailbox` 后不删除本地副本，只标记 `accepted` 并记录 `mailboxEpoch`，直到指令进入终态。发现 `mailboxEpoch` 变大后，对每条 `accepted` 记录先用原 `clientCommandId` 查询结果；仅当信箱查无记录且未超出原 TTL 时，才以**同一个 `clientCommandId`** 补投，已耗时照常扣减。补投的 `turn.submit` 同样置 `requires_reconfirmation = 1`，因为它可能曾在另一台设备上被撤回，而撤回记录没有复制过来。已在旧 Cell 执行过的指令会命中 Host 的 `command_receipts`，直接返回 `committed`，不会再次执行。
+5. **待确认指令的处理**：Host 先查 `command_receipts`；没有回执且 `requiresReconfirmation = true` 时，将 `turn.submit` 落为已有的 `needs_user_confirmation_in_queue`，不启动引擎，也不阻塞其他会话。`turn.interrupt` 仍按 TTL 与 `runAttemptId` 校验后执行；元数据指令按幂等规则执行。
+6. **吊销不能因切换而失效**：凭据吊销与解绑的频率低、后果重，必须在跨地域副本也持久化后才返回成功。有损切换后，`authority_epoch` 取本地值与 Host 上报的 `min_fenced_authority_epoch` 中的较大者再加一，避免租约代次回退。
+7. **明确不承诺的情况**：地域级灾难中，若指令尚未跨地域复制，且原设备已卸载 App 或丢失本地数据，则指令无法找回，系统也无法知道它存在过。若产品要求消除这一例外，就必须把“已受理”改为跨地域同步写入，代价是每次离线提交增加一次跨地域往返，且任一地域故障都会影响受理。
+
+**未采用的方案**：① 备 Cell 启用新的空信箱（v6.0 写法）：已受理指令滞留；② 只靠客户端重发：无法覆盖“提交后卸载 App”；③ 双 Cell 同时可写再合并：撤回与领取会各自成功，破坏终态不可逆。
+
+### 6.5 端到端加密的取舍（⏳ 待用户决定，以下仅为选项与推荐）
+**现状**：TLS 在边缘终结，网关能读取命令正文、同步内容、终端输出和推送摘要；未投递的 `command_json` 在信箱中最长保留 7 天。§9.5 的审计脱敏只保证日志不含正文，不等于运营方看不到。本规范在决定前**不作任何端到端加密承诺**。
+
+| | **A. 不做端到端加密** | **B. 立即全面端到端加密** | **C. 先留好密文信封，再对本机托管启用** |
+| --- | --- | --- | --- |
+| **做法** | TLS + 信箱正文静态加密（KMS 信封密钥）+ 严格的访问审计 | 设备与 Host 配对交换公钥，正文只在两端解密 | 现在就把路由字段与正文分开，正文可为 `plain` 或 `sealed_v1`；首版发 `plain` 并做静态加密，幂等摘要从首版起就对信封计算，个人电脑/内网机场景公开前启用 `sealed_v1` |
+| **谁能看到正文** | 数据库泄露时受保护；运营方与被攻破的网关仍可读取 | 仅用户设备与 Host | 启用前同 A，启用后同 B |
+| **信箱** | 不变 | `command_json` 变为密文；网关仍凭明文路由字段定序、过期、撤回 | 结构一次到位，切换时不再迁移信箱协议 |
+| **推送预览** | 可直接显示任务与审批摘要 | 见下文，解密失败时只能显示通用文案 | 随启用状态变化 |
+| **协议与产品成本** | 最低 | 最高：配对、换机、恢复码、设备吊销后换钥都要首版完成 | 现在成本较低，主要成本推迟到启用时 |
+| **后补难度** | 高：信箱、推送、摘要校验与老客户端都要迁移 | 无 | 低 |
+
+**若启用 `sealed_v1`，各部分必须随之改变**：
+- **明文路由字段**：`accountId, agentId, conversationId, commandKind, runId, clientCommandId`、时间、大小和状态仍对网关可见，会暴露活动规律，不能宣传为“服务器一无所知”。这些字段须作为 AEAD 附加认证数据，Host 解密后逐项核对，防止网关把正文换到别的会话或指令上；
+- **幂等摘要**：不能再向网关提供明文的 `payload_sha256`，短文本（如审批选项）可被猜出。改为对首次生成并冻结的密文信封取摘要，重试必须原样重发该信封；Host 解密后另行校验语义摘要。`optionId` 属于正文，不对网关可见；
+- **离线投递**：客户端以 Host 公钥加密，Host 离线时也能提交。Host 私钥丢失后，旧密文只能结算为不可读并提示用户，不得静默丢弃；
+- **同步与压缩**：差分与快照由 Host 生成，网关只转发，因此可以加密；压缩必须在加密之前完成，`64KiB` 帧预算按密文长度计算；
+- **推送**：iOS 普通通知可由通知服务扩展在本机解密（要求 `mutable-content = 1` 且带可见 `alert`，执行时间约 30 秒），`alert` 原文须预置“有任务等待处理”之类的通用文案，供失败时显示。Android 使用数据消息在本机解密。Live Activities 的推送更新目前未找到官方支持的解密入口，灵动岛只应携带状态与计数，不带任务内容；
+- **多设备与换机**：新设备须由已有设备或恢复码授权，才能读取历史；吊销设备后须轮换密钥。用户丢失全部设备和恢复码时，本机托管可在 Host 上重新配对；
+- **不适用的范围**：`Cloud-Managed` 的 Host 运行在运营方的云上，端到端加密不能防住运营方，应如实说明；Web 端代码由服务端下发，信任强度低于原生 App；`/a/{agentId}/*` 面向普通 HTTP 调用方，仍由网关终结 TLS。
+
+**推荐 C。** 产品要支持个人电脑和公司内网机器，正文常含代码与命令，后补加密最难改的正是信箱和幂等摘要，所以应先把信封边界定好；完整的密钥管理则不必阻塞首版。静态加密无论选哪项都应该做。
+
+**需要决定**：① 选 A、B 还是 C；② 若选 C，`sealed_v1` 是否作为本机托管公开上线的前置条件（推荐是）；③ 加密后的推送是否接受“解密失败只显示通用文案”。决定前，§4.2、§6.1 与 §8.3 维持现有明文契约。§6.2 的排队规则和 §6.4 的切换规则在三种选择下都成立。
 
 ---
 
@@ -1363,6 +1448,11 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
    - 若新连接先完成握手 → 原子切换连接租约、强关僵尸旧连接并执行增量追平。
 3. **1 秒无下行帧快速探活**：任何请求发出后若整条连接在 `1,000ms` 内未收到任何下行帧，立即触发探活检查，不等常规心跳周期。
 
+### 7.4 本地发件箱的定序与保留（v6.1）
+1. **与网关同一套依赖规则**：冲刷 `local_pending_commands` 时使用 §6.2 的 `mailboxPredecessors`，不另设整台 Agent 的 FIFO。有依赖的后序，要等前序得到网关的持久受理或终态答复后才发送；这样即使中途换连接，停止也不会先于它的目标提交取得 `mailbox_seq`。无依赖的指令不互相等待；
+2. **时钟证据不足时只暂停受影响的会话**：某条 `ordered` 指令的年龄无法判断时，保留它并暂停同会话依赖它的后序，不阻断其他会话。其他会话的指令各自按 §7.2 的时间证据判断；
+3. **受理后仍保留副本**：指令到达终态后才清除本地正文，用于 §6.4 的有损切换补投；仍受原 TTL 约束，并随账号库物理隔离。
+
 ---
 
 ## 8. 端到端差分同步、64KiB 帧预算、旁路输出与系统通知（含 iOS 灵动岛聚合）
@@ -1382,6 +1472,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
    - 后台 Web/桌面的 `SYNC_ACK` **绝不撤销**移动设备的高优审批（`high_approval`）与报错（`high_failure`）锁屏推送；仅当某设备**处于前台且焦点正是该会话**时才抑制提醒；
    - **2 分钟终态新鲜度（`TERMINAL_PUSH_FRESHNESS_MS = 120s`，`T64`）**：网关严格使用自身权威时钟 `gatewayClock.now() - signal.eventUpdatedAtMs` 计算通知年龄（严禁回退使用事件自身时间戳），离线机器重连补发的超过 2 分钟的旧 `normal_completion` 事件仅静默刷新角标，**绝不响铃震动骚扰用户**；
    - **多 Agent 聚合文案动态增减与 iOS 灵动岛（`T35`、`T64`）**：网关按每个在线 Agent 实时 `hasPendingApprovals()` 同步维护待审批 Agent 集合（审批解决、完成、断连或吊销时立即移出集合，杜绝历史计数残留），并发待审批 `>1` 台时自动聚合通知标题，并驱动 iOS `ActivityKit` 灵动岛实时进度卡片。
+   - **推送正文的可见性**：当前 `PushSignal.summary` 对网关与推送服务商是明文；若 §6.5 决定启用端到端加密，本节的摘要须改为密文加通用兜底文案。
 
 ---
 
@@ -1391,9 +1482,9 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 为在多地域与跨洲际（EKS / GKE / K8s 多区域）多 K8s 集群线性水平扩容，系统拒绝“所有集群共享一个全局 Redis 或跨集群全网广播查询 Agent 在哪”的反模式，采用 **按 `accountId` 确定性归属的 `Home Cell` 架构**：
 1. **无状态全球边缘接入层（`Edge Anycast / L7 Ingress`）**：就近终结 TLS，按 `accountId`（或 URL 中的 `agentId` 路由表缓存）将北向 `/northbound`、`/a/{agentId}/*` 与南向 `/southbound/{control,data}` 路由至该租户的归属单元 **`Home Cell`（K8s Cluster `cell-{region}-{shard}`）**。
 2. **`Home Cell` 单元内闭环自治**：
-   - 每个 Cell 拥有自己独立的无状态 `agent-gateway` Deployment（任意水平伸缩 Pod 数）、Cell 本地高可用 Redis（存四元组路由目录 + `wsTicket` `GETDEL`）与 Cell 控制面 SQL（`agent_registry` + `mailbox_commands`）；
+   - 每个 Cell 拥有自己独立的无状态 `agent-gateway` Deployment（任意水平伸缩 Pod 数）、Cell 本地高可用 Redis（存四元组路由目录 + `wsTicket` `GETDEL`，可随 Cell 丢弃重建）。控制面 SQL（`agent_registry` + `mailbox_commands` + `mailbox_ownership`）**不随 K8s 集群生灭**：由同地域的主备 Cell 共用，跨可用区同步复制，任一时刻只有归属 Cell 可写（§6.4）；
    - 当客户端连在 `Cell-1` 的 `Gateway-Pod-1`、而目标 Agent 的反向隧道连在同 Cell 的 `Gateway-Pod-7` 时，`Pod-1` 通过 `MultiClusterDirectory` 查得四元组 `(clusterId, gatewayId="pod-7", bootId, connId)` 与 `internalEndpoint`，走同集群内网直连转发（1 跳 Pod-to-Pod RPC/Stream，零跨洋绕行，零 Pub/Sub 全集群泛洪）。
-3. **跨集群容灾切换（Cell Failover）**：当整个可用区/集群故障切换至备 Cell 时，备 Cell 仅提供控制面路由与新 `Durable Mailbox`，Agent 凭 `N/R` 退避自动重连至备 Cell（不自动复制其他机器的本地聊天库，完全契合 Agent 本地权威 SSOT）。
+3. **跨集群容灾切换（Cell Failover）**：集群或可用区故障时，备 Cell 先推进 `mailbox_epoch` 取得**原信箱**的写入权，再开始受理连接，已受理的指令继续投递；整个地域不可用时按 §6.4 的有损切换处理。边缘层据 `mailbox_ownership` 更新账号归属，Agent 凭 `N/R` 退避自动重连至备 Cell（不自动复制其他机器的本地聊天库，完全契合 Agent 本地权威 SSOT）。
 
 ### 9.2 `1 + 0` 常驻控制 / 按需数据双池架构与单飞合并（`OnDemandForwardPool`，`T09 / VF1 / VF10`）
 1. **稳态 `1 + 0` 连接模型**：
@@ -1446,7 +1537,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 | 11 | 点审批通过后秒点停止泄漏许可；或**批准已派发给引擎后崩溃重启，恢复清理把卡片谎报为“已取消”** | `effect_outbox` 区分 `cancelled_before_dispatch`（仅从 `queued` 撤销 → `cancelled`）与取得派发权后的 `retired`（`claimed_at_ms` 非空 → `decision_uncertain` 保留批准事实且禁自动重发） | `T42, T46` |
 | 12 | 跨引擎接力迟到事件串扰；**重建 Host 冷启动未注册实例 A 时被默认实例越权接管**；**接力与后续排队并发双 `starting`** | `run_attempts` 不可变绑定 + 严格 `providerInstanceId` 就绪匹配（禁回退默认实例）；无副作用配额失败入 `awaiting_handoff` 占槽，有副作用失败先冻结队列再禁提升 | `T45, T47, T48` |
 | 13 | 正常运行时误调恢复队列提前豁免未来崩溃；客户端离线 14m + 网关 14m 突破 15m 停止上限 | 冻结与恢复共用同一事故谓词，无事故空操作；网关可信时钟 + `clientElapsedMs` 单向扣减封顶端到端 15m | `T48, T49` |
-| 14 | 在线执行成功但丢 ACK 后 Mac 合盖，手机重试落入离线信箱变幽灵待办；`<30s` 闪断重连跳过旧 `claimed` 先跑新指令导致 FIFO 倒置 | 在线快路径同步写 `mailbox_commands(status='committed', command_json=NULL, payload_sha256)` 墓碑；高 `connectionGeneration` 重连即时接管旧死连接租约且直通前必先排空信箱 | `T60` |
+| 14 | 在线执行成功但丢 ACK 后 Mac 合盖，手机重试落入离线信箱变幽灵待办；`<30s` 闪断重连跳过旧 `claimed` 先跑新指令导致 FIFO 倒置 | 在线快路径同步写 `mailbox_commands(status='committed', command_json=NULL, payload_sha256)` 墓碑；高 `connectionGeneration` 重连即时接管旧死连接租约，同会话前序结清后才派发后序 | `T60` |
 | 15 | 离线同批连发 `submit + interrupt(null)` 因首条刚唤醒分配 `att1` 导致停止被拒；收尾期 `interaction_applied` 把 `cancelling` 抹回 `running` | `expectedRunAttemptId: null` 兼容首轮自动生成的未完结 `attempt_no = 1`；`interaction_applied` 严守 `cancelling` 与多未决卡不倒退 | `T56, T62` |
 | 16 | 单 Run 累积 14 张合法 `~3.2KiB` 审批卡时点“停止”或 `turn_finished` 触发 `32KiB` 死锁；150 个小批次包装头累加突破 `64KiB` | 全生命周期统一复用 `<= 24KiB` 字节预算动态拆批重投影卡片；`getDifference` 窗口内折叠 + `while (> 65,536B)` 循环裁剪 | `T57, T58` |
 | 17 | 客户端冷启动 `TooLong` 空缓存漏建空洞，或拉取中间段 `[6..7]` 时 `INSERT OR REPLACE` 截断抹掉尾部空洞 `[8..10]` | `local_timeline_holes` 采用精确区间并集/挖孔分裂代数（Interval-Set Algebra），支持三目录热窗快照与整窗折叠防误标 `stale` | `T59` |
@@ -1465,6 +1556,8 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 | 30 | NAT 静默丢包导致 `Control WSS` 半开黑洞，Host `ws.send` 写入死内核缓冲区即提前推进 `published_pts` 与 `push_outbox.dispatched=1` 永久吞掉手机锁屏审批通知 | `SOUTH_WELCOME` 后才挂载监听器 + `deferPublicationAck: true`（仅收到网关 `SOUTH_PUB_ACK` 才推进水位）+ 双向 `20s ± 10%` `SOUTH_PING/PONG` 满 2 次丢 `Pong` 强断半开连接并自动重连补发 | `B32, VF7, VF10` |
 | 31 | K8s 滚动升级时 `preStop` 与 `SIGTERM` 重复重置截止时间，或瞬间踢断所有长连接引发重连尖峰与在途流大面积报错 | `105s` 四阶段幂等 `PodDrainStateMachine`（`0s` 摘除 `readiness` 拒新流 → `0~30s` 分批 `DRAIN` 抖动迁移 → `30~75s` 排空存量流 → `75~90s` `DRAIN_DEADLINE` 收尾早于 `105s` `SIGKILL`） | `VF8` |
 | 32 | 恶意租户在共享或伪造南向连接上注入跨账号 `SOUTH_COMMITTED_BATCH / PushSignal / DATA_OUTPUT_CHUNK`、重放拨号票据、传内网 Pod IP 探测 SSRF、或借 ACP `fs/*` 软链逃逸工作区 | 南向全帧会话身份硬绑定（`1008 AUTH_FORBIDDEN`）+ `ByomSecurityGate` 一次性 `HMAC-SHA256` `challengeNonce` 票据与内网目标拦截（零敏感日志）+ ACP `fs.realpathSync` 沙箱与 `maxPayload` 防爆帧 | `B8, B17, B24, B25, VF9, VF10` |
+| 33 | 某会话的一条指令迟迟无应答，按整台 Agent 排队使其他会话的“停止”一起等待；或为提速让停止无条件插队，结果停止先于目标提交到达而失效 | 定序域收窄到会话；停止只等待自己的目标 `turn.submit`，并使用专用在途名额；审批不得越过更早的停止 | `T134–T138` |
+| 34 | 网关已答复“已受理”后集群故障，备 Cell 用空信箱接管，指令滞留；旧 Cell 恢复后又重复派发；有损恢复让已撤回的任务复活 | 信箱属于账号并跨可用区同步持久化后才答复受理；`mailbox_epoch` 围栏旧 Cell；有损恢复出的任务一律待用户确认，客户端凭原 `clientCommandId` 补投 | `T139–T143` |
 
 ---
 
@@ -1586,9 +1679,11 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ---
 
-## 12. 协议一致性验收矩阵（T01–T133）与收敛研发优先级
+## 12. 协议一致性验收矩阵（T01–T144）与收敛研发优先级
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
+
+> **v6.1 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，需随代码一起更新并重跑；`T134–T144` 为新增项，**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |
@@ -1651,7 +1746,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T57** | **首批次被后序完全覆盖折叠 + 连续 150 个小批次在 `64KiB` 预算下分页拉取** | 循环裁剪保证每页完整 JSON 严格 `<= 65,536B`，`toPts` 单调精确不回退且无尾部越界去重撕裂 |
 | **T58** | **单 Run 含 14 张 `~3.15KiB` 大审批卡时在线调 `interruptTurn`、`turn_finished`、14 条已派发崩溃恢复及 `retryUnknownRun`** | 全路径按 `<= 24KiB` 自动分块重投影，单笔 `pts_batches` 严格 `<= 32,768B`，同 Attempt 多副作用恢复仅对账 1 次 |
 | **T59** | **客户端冷启动三目录 `TooLongSnapshot` → 局部拉取 `[1..3]` → 乱序拉取中间段 `[6..7]` + 跨批折叠审批卡同步** | `archived/automation` 完整保留；区间代数精准分裂 `[4..5]` 与 `[8..10]` 空洞零截断；跨批折叠最新卡绝不误标 `stale` |
-| **T60** | **在线提交丢 ACK 后断网重发、同 ID 篡改载荷、`<30s` 闪断重连并发新指令，以及 `+1h` 偏移客户端时钟点停止** | 在线墓碑拦截幽灵复活；篡改载荷抛 `COMMAND_ID_PAYLOAD_MISMATCH`；`<30s` 即时接管旧连接保序 `STEP 1 → STEP 2`；`Early Stop` 3s 不受客户端时钟污染 |
+| **T60** | **在线提交丢 ACK 后断网重发、同 ID 篡改载荷、`<30s` 闪断重连并发新指令，以及 `+1h` 偏移客户端时钟点停止** | 在线墓碑拦截幽灵复活；篡改载荷抛 `COMMAND_ID_PAYLOAD_MISMATCH`；`<30s` 即时接管旧连接，同一会话内保序 `STEP 1 → STEP 2`；`Early Stop` 3s 不受客户端时钟污染 |
 | **T61** | **攻击者跨账号申请 `AgentAuthorityLease` / 预览票据、已吊销凭据继续写库、以及 `/a/{id}/mcp/../../admin` 路径穿越** | 跨账号一律 `AUTH_FORBIDDEN`；吊销即刻使租约失效；POSIX 路径归一化与段边界匹配拦截穿越与前缀绕过 |
 | **T62** | **离线 `conversation.create/updateMeta`、收尾期迟到 `interaction_applied` 撞上 `cancelling`、二次点停止、及客户端重启冲刷 10 天旧草稿** | 离线目录指令正常落盘；`cancelling` 绝不被抹回 `running` 且二次停止正常派发；重启后 10 天超期草稿本地淘汰 |
 | **T63** | **含未决审批卡与排队项的异步灾备快照恢复（`RPO > 0`），以及灾备后消费旧代次信箱指令并执行取消/恢复** | 灾备引导同步重投影未决卡至 `cancelled`、保留用户提问气泡，`needs_user_confirmation` 支持显式取消或恢复续跑 |
@@ -1683,18 +1778,18 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T89** | **客户端 `clickApprovalOnClient` vs 直接 `submitMailboxCommand` 在正常返回与 Host 提交后丢失 ACK 重连四组组合下的网关账本一致性（`v4.2` Probe D）** | 四组一致：Host 执行时网关均登记 `claimed(body=0)`，丢 ACK 转 `dispatched_unconfirmed` 并在重连后凭回执收敛为 `committed`，Provider 恒执行 `1` 次 |
 | **T90** | **在线批准提交时传入 `submittedEventLogId = null`，丢 ACK 后从批准前快照恢复且恢复机时钟偏移为 `+1ms`、`0ms` 与 `-1000ms`（`v4.2` Probe A）** | 网关持久化实际派发的 `dispatched_event_log_id`；恢复换代后不依赖恢复机墙钟快慢，四组全部写入 `indeterminate_closed` 并结算为 `indeterminate`，绝不误判 `expired` |
 | **T91** | **批准已提交但丢 ACK 保持 `dispatched_unconfirmed`，离线满 `30d + 1ms`（Host 回执仍在）后重连前收到重复请求（`v4.2` Probe B）** | 未结算记录严格免疫墓碑过期清理（`beforeReconnect = 'dispatched_unconfirmed'`），Agent 重连后精确对账收敛为 `committed` |
-| **T92** | **仅剩 `1ms` 预算的 `turn.interrupt` 在批量离线领取与在线先清空积压两条路径下，排在前序耗时 `1ms` vs `2ms` 的 `conversation.markRead` 之后（`v4.2` Probe C）** | 网关在实际派发时刻从 `command_expires_at_ms` 扣除排队等待时间：前序耗时 `1ms` 正常提交取消，前序耗时 `2ms` 双路径一致判 `expired`（`0` 次停止调用） |
+| **T92** | **仅剩 `1ms` 预算的 `turn.interrupt` 在批量离线领取与在线提交两条路径下，等待其目标 `turn.submit` 结清 `1ms` vs `2ms`（`v4.2` Probe C）** | 网关在实际派发时刻从 `command_expires_at_ms` 扣除排队等待时间：前序耗时 `1ms` 正常提交取消，前序耗时 `2ms` 双路径一致判 `expired`（`0` 次停止调用） |
 | **T93** | **手机在旧代次离线创建草稿，服务端灾备恢复切换代次后分别按“先冲刷”与“先同步再冲刷”两种顺序执行（`v4.3` Probe A）** | 入队即冻结 `origin_event_log_id`：两种顺序下网关收到的均为旧代次，任务均进入 `needs_user_confirmation`（`startTurn = 0`） |
-| **T94** | **手机本地队列前序命令耗时 `1ms` vs `2ms` 后冲刷剩 `1ms` 的停止请求，以及手机重启后省略显式时间戳冲刷 `1d` vs `10d` 旧草稿（`v4.3` Probes B & C）** | 客户端逐条重采样时钟并与网关/Host 共享 `elapsed > ttlMs` 边界（`1ms` 执行、`2ms` 本地淘汰）；重启后 `10d` 旧草稿无论是否显式传参均 `expiredLocally = 1`（`startTurn = 0`） |
+| **T94** | **手机本地队列中的目标 `turn.submit` 耗时 `1ms` vs `2ms` 后冲刷剩 `1ms` 的停止请求，以及手机重启后省略显式时间戳冲刷 `1d` vs `10d` 旧草稿（`v4.3` Probes B & C）** | 客户端逐条重采样时钟并与网关/Host 共享 `elapsed > ttlMs` 边界（`1ms` 执行、`2ms` 本地淘汰）；重启后 `10d` 旧草稿无论是否显式传参均 `expiredLocally = 1`（`startTurn = 0`） |
 | **T95** | **灾备换代后同一位置生成新审批卡（含复用相同 `itemId/interactionId/itemRevision/optionId`），未同步旧手机首次点击或重试已提交旧审批（`v4.3` Probe D）** | Host `resolveInteraction` 校验 `expectedEventLogId` 拒批跨代新任务（`0` 次新批准）；已提交重试核对卡片身份抛 `APPROVAL_COMMITTED_TARGET_ROTATED`，绝不误返回新 `pending` 卡 |
 | **T96** | **手机点击批准丢 ACK 后，分别在对账前（`dispatched_unconfirmed`）、原机重连后（`committed`）与旧快照灾备后（`indeterminate`）以同 ID 重试（`v4.3` Probe E）** | 客户端精准返回 `APPROVAL_RECONCILIATION_PENDING`、`decision_accepted` 与 `APPROVAL_OUTCOME_INDETERMINATE`，Provider 全程恒执行 `1` 次 |
 | **T97** | **灾备换代复用全部局部卡片标识后“先同步刷新再重试旧审批 ID”，以及丢 ACK 后在对账前 / 重连后 / 灾备后“先同步重刷时间线再以同 ID 重试”（`v4.4` Probes A & F）** | 首次点击与凭 `commandId` 查询结果分离：跨代同步后重试旧 ID 报 `APPROVAL_COMMITTED_TARGET_ROTATED`（绝不返回新 `pending` 卡）；刷新后重试仍精准还原三种结算确定度 |
 | **T98** | **灾备换代后经网关提交 `submittedEventLogId = old / null / new` 的同标识审批，以及离线停止指令在换代后遭遇同名 `runId` 与 `attemptId` 复用（`v4.4` Probes B & C）** | 换代后 `null` 代次抛 `APPROVAL_VIEW_EPOCH_REQUIRED`（`0` 次误批）；`interruptTurn` 事务内核验 `expectedEventLogId` 使同名新任务保持 `running`（`0` 次误停） |
 | **T99** | **客户端已注入时钟下，显式传参与省略时间参数分别执行等待 `900,000ms / 900,001ms` 的停止冲刷及开机 `8d` 后新草稿入队冲刷（`v4.4` Probe D）** | 显式与省略参数结果 100% 一致：`900,000ms` 停止 1 次、`900,001ms` 本地过期（`0` 次停止）、开机 `8d` 新草稿正常启动 1 次 |
-| **T100** | **离线 `10d` 后手机重启且设备墙钟回拨至入队前 `1s`（有可比网关权威时钟 vs 无可比权威时钟，`v4.4` Probe E）** | 绝不将负差值截断为 `0`：有可比网关时钟时淘汰 `10d` 旧草稿（`0` 次启动）；无可比权威时钟时暂停该 Agent FIFO 自动冲刷（`0` 次越序启动） |
+| **T100** | **离线 `10d` 后手机重启且设备墙钟回拨至入队前 `1s`（有可比网关权威时钟 vs 无可比权威时钟，`v4.4` Probe E）** | 绝不将负差值截断为 `0`：有可比网关时钟时淘汰 `10d` 旧草稿（`0` 次启动）；无可比权威时钟时保留该草稿并暂停同会话依赖它的后序（`0` 次越序启动） |
 | **T101** | **首次点击批准分别遇提交后 `30d + 1ms` 墓碑超期、网关离线拒绝及 `LINK_DOWN` 提交+查询双中断，灾备后同一 `convSeq` 出现全新任务不同 ID 审批卡并以原 ID vs 新 ID 操作（`v4.5` Probe A）** | 原 `commandId` 本地绑定永不擦除或改绑，新任务收到 `0` 次误批（仅查看新卡后用新 ID 才批准 1 次）；目标未变时的瞬断重连仍可按原冻结目标恢复 |
 | **T102** | **对比 `bootstrapFromAsyncDisasterBackup` 与 `exportSnapshotDb({ rotateEventLogIdTo })` 两条换代路径下的空代次审批，以及换代后传 `submittedEventLogId = null` 停止同名 `runId` 新任务（`v4.5` Probes B & C）** | 单一原子换代入口使两条路径均推进 `log_rotation_count = 1` 并拒批空代次；换代后空代次停止落 `INTERRUPT_VIEW_EPOCH_REQUIRED`（`0` 次误停，新任务保持 `running`） |
-| **T103** | **服务端已过 `7d + 1ms` 后手机重启，设备墙钟分别偏差 `0`、慢 `60s`、回拨 `8d`，以及入队快 `60s`（有/无服务端锚点 × 显式/隐式 `gatewayReceivedAtMs`，`v4.5` Probe D & `v4.6` Probe A）** | 显式与省略时间共用同一年龄与不确定性判断：有锚点两路均淘汰（`startTurn = 0`），无锚点且误差跨越截止点时两路均保留队首并阻断同 Agent 后续命令越序 |
+| **T103** | **服务端已过 `7d + 1ms` 后手机重启，设备墙钟分别偏差 `0`、慢 `60s`、回拨 `8d`，以及入队快 `60s`（有/无服务端锚点 × 显式/隐式 `gatewayReceivedAtMs`，`v4.5` Probe D & `v4.6` Probe A）** | 显式与省略时间共用同一年龄与不确定性判断：有锚点两路均淘汰（`startTurn = 0`），无锚点且误差跨越截止点时两路均保留该命令并阻断同会话依赖它的后序，其他会话不受影响 |
 | **T104** | **在 Host 在线、Host 离线、超过 30d 保留期三态下调用 `queryApprovalCommandResult`，并查询从未注册的 `agentId`（`v4.5` Probe E）** | 纯只读零写副作用（`local_approval_commands` 原绑定不变，`agent_registry` 行数保持 `0`）；Host 离线时仍稳定返回 `{ status: 'committed', card: null }` |
 | **T105** | **用户对旧任务卡片产生的首次点击回调延迟到灾备恢复并刷新客户端缓存后才进入 SDK（携带渲染期 `RenderedApprovalTarget` 含 `0ms` 同刻替换 vs 未带令牌迟到回调，`v4.6` Probe C）** | 首次入库前核对渲染期目标与换代因果时间戳：迟到旧点击被 `APPROVAL_RENDERED_TARGET_MISMATCH` 拦截且本地不建错误绑定（新任务批准次数为 `0`），真实新点击正常批准 `1` 次 |
 | **T106** | **首次审批提交在抵达网关前断线，复用同一账号本地库重建客户端时保持相同 `deviceId` vs 更换 `deviceId` 后重投与查询（`v4.6` Probe B）** | `local_approval_commands` 冻结 `origin_device_id`：同设备重投摘要一致且查询返回 `decision_accepted`；更换 `deviceId` 时阻止旧 ID 自动重投（`APPROVAL_DEVICE_IDENTITY_CHANGED`，`0` 次误批，零摘要分叉） |
@@ -1707,7 +1802,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T113** | **离线信箱连续提交 `4,096B / 4,097B / 6,000B / 18,000B` 序列化 `user_message` 及短消息并在原机/灾备机重连两次；以及两条仅在 `>5KiB` 尾部参数不同的待确认任务核对全文（`v4.8` Probe A）** | `<=16KiB` 合法命令预览严格压入 `<=4,096B` 并附 `fullTextBlob(sha256)`，`runs.prompt_text` 全文逐字无损、后续消息零阻塞；客户端经 `inspectRunFullPrompt` 核对尾部差异取消高危项后仅安全项启动 |
 | **T114** | **`256` 条灾备待确认任务触发整队恢复，中途崩溃停在第 1 批、插入新在线任务与新待确认任务，随后分别经同 `commandId` 重试与 `recoverAfterProcessLoss` 续排并由手机重新同步（`v4.8` Probe B）** | 全程单笔 `pts_batches <= 24KiB`；未完结前保持 `draining` 调度屏障（`0` 次提前启动）；新待确认任务不继承旧确认；收敛后严格按 `ordinal` 启动队首 `draft-0` 且手机缓存 100% 收敛 |
 | **T115** | **用户看到待确认任务 `A` 点击恢复，首次送达前分别发生不变、未确认、已结算同 ID 重试、追加 `B`、取消 `A` 换入灾备前已启动过的 `B`、日志换代及刷新重确认（`v4.8-followup` 7 组）** | 客户端/网关强制 `ExpectedRecoveryScope`（缺省抛 `RESUME_SCOPE_REQUIRED`）：追加/替换/换代均在写事务内无副作用抛 `RESUME_SCOPE_CHANGED`，`B` 绝不二次启动；已结算重试幂等不放行 `B`，刷新重确认正常启动 `B` |
-| **T116** | **离线队列含队首 `first` 与队尾 `last(conversation.create)`，首次重连在 `first` 调用处传输中断，随后分别在原日志、断线后入队换代、断线前入队换代三种条件下重连（`v4.8` Probe C）** | `claimMailboxBatch` 仅分配租约，`beginClaimedMailboxEntryDispatch` 逐条发送前 CAS 写首次派发代次：未触达的 `last` 保持 `dispatched_event_log_id = NULL`，灾备换代后正常提交建会话而非误判 `indeterminate` |
+| **T116** | **离线队列含先发的 `first` 与因在途名额已满而尚未认领的 `last(conversation.create)`，首次重连在 `first` 调用处传输中断，随后分别在原日志、断线后入队换代、断线前入队换代三种条件下重连（`v4.8` Probe C）** | `claimMailboxBatch` 只认领就绪且在名额内的指令并仅分配租约，`beginClaimedMailboxEntryDispatch` 逐条发送前 CAS 写首次派发代次：未触达的 `last` 保持 `dispatched_event_log_id = NULL`，灾备换代后正常提交建会话而非误判 `indeterminate` |
 | **T117** | **使用缺少 `epoch_rotation_seen` 列的 `v4.7` 客户端 SQLite 库（预置旧游标与未发离线草稿）升级打开 `v4.9` 客户端，执行换代同步与无令牌/带令牌审批点击（`v4.8` Probe D）** | 首读前 `user_version = 409` 事务迁移无损保留离线草稿与审批账本；旧游标保守置 `epoch_rotation_seen = 1`（拦截无令牌裸点，放行 `bindRenderedApprovalTarget` 有效点击），换代同步正常收敛 |
 | **T118** | **存在待确认任务 `hold` 时用户获取恢复范围，送达前活跃任务 `r` 因配额失败新增 `awaiting_handoff` 预约，分别以缺省、旧完整范围、仅含 `{ log, ids }` 最小对象（经客户端与低层直调双路径）、伪造摘要与刷新后完整范围提交恢复（`v4.9` Probe A + 举一反三）** | 公共入口要求五字段完整范围（缺字段抛 `RESUME_SCOPE_REQUIRED`），旧范围、低层最小范围与伪造摘要均抛 `RESUME_SCOPE_CHANGED` 保持 `r = awaiting_handoff` 且 `s` 零启动；仅刷新后完整确认释放 `r` 并启动 `s` |
 | **T119** | **`128` 条任务在 `10B / 1,800B / 3,000B / 11,000B / 16,384B` 标题下整队恢复、`160` 条任务首批后扩标题至 `11,000B` 经同 ID 重试/进程恢复续排、超 `16KiB` 标题写入及 `11,000B` 标题叠加 `14` 张 `~3.1KiB` 审批卡中断（`v4.9` Probes B & B2 + 举一反三）** | SQLite `SAVEPOINT` 试写与队首提升后最终 JSON UTF-8 字节实测保证每笔恢复与多卡重投影批次严格 `<= 24,576B` 且一次续排收敛；`>16KiB` 标题确定性报 `CONVERSATION_TITLE_TOO_LARGE` |
@@ -1725,6 +1820,17 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T131** | **合法最大 `512B` `agentId / providerInstanceId` 与 `256B / 6,000B` `nativeThreadRef(sessionId)` 下，经 `AcpLifecycleNormalizer` 产出权限请求（及省略 `interactionId` 走 Host 回退）并由客户端同步、绑定令牌与点击批准（自建探针 `S2`）** | `AcpLifecycleNormalizer` 有界单射键与 Host 回退键均严格 `<= 512B`，端到端同步、令牌绑定、网关审批与 `replyPermissionSelected` 100% 成功闭环（零 `IDENTIFIER_TOO_LARGE` 死锁） |
 | **T132** | **会话缓存审批卡后被新会话挤出 Top-1 热窗（或未入热窗前先深链局部读取），Host 取消审批卡并裁剪日志后客户端同步 Top-1 再调用 `paginateOlderUnifiedChatList` 分页加载该旧会话（自建探针 `S3`）** | 分页写库自动联动 `local_timeline_items` 将版本落后行置 `stale = 1` 并推导 `local_conversations.timeline_stale = 1`，未重刷前绑定旧审批卡确定性报 `STALE_CACHE_REVALIDATION_REQUIRED` |
 | **T133** | **向 Host/Gateway 在线直调 RPC（`handoffRunToProvider`、`reportFromProviderIfRunCurrent`、`markConversationRead`、`updateConversationMeta`、`interruptTurn`、`resumeConversationQueue`、`resolveInteraction`、`retryUnknownRun`、网关详情/恢复范围读取）与客户端 `enqueueOfflineTurnSubmit` 注入 `> 512B` 标识或 `> 16KiB` 载荷（自建探针 `S4`）** | 全入口一致返回 `IDENTIFIER_TOO_LARGE / MAILBOX_COMMAND_TOO_LARGE`，且 `provider_instances`、`local_pending_commands` 与时间线保持零脏写残留 |
+| **T134** | **会话 A 的一条指令已派发但 Host 一直不应答（连接仍活跃），用户停止会话 B 中正在运行的任务** | B 的停止不等待 A 的租约或对账，提交后立即派发；A 最终照常对账收敛 |
+| **T135** | **`turn.submit(R)` 尚在途时提交 `turn.interrupt(R)`；另测二者同批离线提交、客户端中途更换连接** | 停止始终在 `R` 的提交结清后才派发，`R` 最终为 `interrupted`；不出现“停止找不到任务、任务随后照常启动” |
+| **T136** | **同一会话分别按“批准 → 停止”和“停止 → 批准”提交，且前一条的应答被阻塞** | 前者停止可先到，卡片作废；后者批准不得先于停止派发，返回 `MAILBOX_PREDECESSOR_PENDING` 或在停止结清后被拒；停止先提交时批准派发数恒为 `0` |
+| **T137** | **`MAILBOX_ORDERED_INFLIGHT_MAX` 个会话的指令全部无应答，再提交停止与审批，并向第 `N+1` 个会话提交任务** | 停止与审批使用专用名额立即派发；新任务保持 `pending` 且可撤回，名额释放后按 `mailbox_seq` 派发 |
+| **T138** | **两个网关 Pod 并发受理同一会话的指令，并并发触发认领** | `mailbox_seq` 唯一且单调；同会话至多 1 条 `ordered` 在途；无重复认领 |
+| **T139** | **主 Cell 失联但进程仍存活，备 Cell 接管后，旧 Cell 继续尝试写信箱和派发** | 旧 Cell 的写事务因 `mailbox_epoch` 不匹配回滚；Host 拒绝其连接与在途指令；同一任务至多启动 1 次 |
+| **T140** | **手机离线提交任务得到“已受理”后立即卸载 App，随后主 Cell 所在可用区故障** | 备 Cell 接管同一信箱，Agent 上线后领到该任务并执行 1 次 |
+| **T141** | **同步副本不可用时提交离线任务** | 不返回 `accepted_by_mailbox`，返回可重试错误；不静默降级 |
+| **T142** | **地域级有损切换：指令已在旧地域执行、已被另一设备撤回、尚未复制到备地域三种情况，原设备在线并触发补投** | 已执行者凭 Host 回执返回 `committed` 且零重跑；其余两种均进入待确认，用户确认前启动数为 `0`；同一 `clientCommandId` 不产生重复任务 |
+| **T143** | **吊销凭据返回成功后立即发生地域级有损切换** | 备地域仍拒绝该凭据；`authority_epoch` 不低于 Host 已见过的最大值 |
+| **T144** | **仅提供路由列、把正文替换为不透明字节后运行 `mailboxPredecessors` 与信箱状态机** | 定序、过期、撤回与切换结果和明文时完全一致，证明排队规则不依赖 §6.5 的选择 |
 
 ### 12.2 `Effect v4` 真多进程 + `Starlink-Forward` 故障注入与异步对抗实测矩阵（`@starlink/workspace` 实测全绿）
 
@@ -1761,6 +1867,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
   2. 而 `Forward` 字节流转发不改业务状态，在 `packages/tunnel-forward` 中严格遵守 **“每条流生命周期用 `Effect`，每个 `16KiB` 数据块走零 Fiber 分配的同步 `Uint8Array` 切片与加权轮转”**，单核即可跑满数 Gbps 网络吞吐且无 Fiber/Promise GC 压力；同时因 `Control` 与无状态 `Forward` 协议在 Wire 层彻底解耦，未来若单集群突破千万级长连接，可独立将纯无状态 `Forward` 转发池替换为 Rust/Go 二进制而无需修改任何客户端、Host 或领域协议。
 - **收敛分期实施路线（可立即迁入主仓进入 Stage-1 生产工程落地）**：
   - **P0（已具备完整可执行参考实现，直接迁入正式包接 MySQL/PG + Redis + `uWebSockets.js`）**：`gateway-contracts` + `tunnel-forward`（`1+0` 按需单飞、`N/R` 退避、四级流控、四元组目录、`SOUTH_PUB_ACK`、`105s` 摘流、`ByomSecurityGate`）+ `agent-host-runtime`（14 表 SQLite WAL `EventSink` + `T3EffectAcpProvider` 通用标准 ACP v1/v2 引擎适配）+ `gateway-client-runtime`（Schema `410` `RowStore` + `150ms` 竞速重连）+ `gateway-testkit`（`S0-1..S0-4` + `VF1–VF10` + `B1–B32`）；
-  - **P1（多集群 K8s 与真机弱网验收）**：国内/国际 K8s `Home Cell + Edge` 部署、`tc/netem` 真实丢包限速压测、APNs/FCM 真机锁屏审批推送闭环；
+    - **P0 增补（v6.1）**：先落地 §6.2 的会话定序与停止/审批快车道（`T134–T138`、`T144`），并让客户端、网关共用同一个 `mailboxPredecessors`；信箱正文静态加密；§6.5 的选择须在信箱协议冻结前做出；
+  - **P1（多集群 K8s 与真机弱网验收）**：先落地 §6.4 的信箱归属与切换（`T139–T143`），再开放多集群部署；国内/国际 K8s `Home Cell + Edge` 部署、`tc/netem` 真实丢包限速压测、APNs/FCM 真机锁屏审批推送闭环；
   - **P2（带宽与体验进阶）**：Wire `IdTable` 压缩开启、iOS `ActivityKit` 灵动岛聚合、`Stable Launcher` 自升级独立守护；
   - **P3（远期商业化扩展）**：跨实例共享块存储条件写自动迁移、`Cloud Read-Only Replica` 只读历史漫游副本。
