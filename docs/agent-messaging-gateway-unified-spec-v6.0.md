@@ -1288,7 +1288,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 
      依赖只指向更小的 `mailbox_seq`，因此不会成环；判断只使用 `conversation_id`、`command_kind`、`target_run_id`、`status` 这些路由列，不解析正文，因此定序时无需解密信箱正文（§6.5）；
    - **并发窗口与预留名额**：`ordered` 车道每台 Agent 最多 `MAILBOX_ORDERED_INFLIGHT_MAX` 条在途，且每个会话至多 1 条；`control` 车道另有 `MAILBOX_CONTROL_INFLIGHT_RESERVED` 条**专用**名额，`ordered` 不得占用。即使所有 `ordered` 名额都被卡住，停止与审批仍能立即发出。就绪指令多于名额时，各车道内按 `mailbox_seq` 选取；
-   - **只认领就绪指令**：`claimMailboxBatch` 在一个写事务内计算就绪集并认领名额以内的行，未就绪的行保持 `pending`、不分配租约。每次结算、断连或租约到期后重新计算。认领和 `mailbox_seq` 分配必须在事务内互斥，Pod 内存中的锁只能作为优化，不能作为正确性依据；
+   - **只认领就绪指令**：`claimMailboxBatch` 在一个写事务内计算就绪集并认领名额以内的行，未就绪的行保持 `pending`、不分配租约。每次结算、超时、断连或租约到期后重新计算：结果未知的指令立即让出名额，自己则等到租约到期再对账。认领和 `mailbox_seq` 分配必须在事务内互斥，Pod 内存中的锁只能作为优化，不能作为正确性依据；
    - **旧死连接即时接管（`T60`）**：Agent 以更高 `(mailboxEpoch, connectionGeneration)`（或更高 `authorityEpoch`）重连时，**无需干等 30s 租约超时**，立即接管旧连接尚未结算的 `claimed` 指令；接管后同样按上表定序，同会话的前序先对账、后序再派发；
    - **在线提交走同一条路径**：在线提交先登记信箱行，就绪则直接派发；未就绪且 `offlineAllowed = true` 时以 `pending` 入箱并返回 `accepted_by_mailbox`，不占住调用方。`offlineAllowed = false` 的指令（审批、恢复队列、切换引擎）未就绪时不入箱、不留正文，返回可重试的 `MAILBOX_PREDECESSOR_PENDING`，由用户当面重试；
    - **Host 侧要求**：Host 必须能同时接收多条 `consumeMailboxCommand`，并逐条独立应答，不得等待前一条应答后才读取下一条。落盘仍由单写者 `EventSink` 串行提交并分配 `pts`，因此跨会话到达顺序变化不影响客户端看到的全局顺序；
@@ -1297,7 +1297,9 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    - **同批离线“提交即撤/停”与首轮提升兼容（`T56`、`T62`）**：停止会等待同批的目标提交先结清；`ConversationSummaryView` 显式暴露 `activeRunAttemptId`；离线信箱支持 `conversation.create / markRead / updateMeta` 全套策略准入指令，且 `turn.interrupt(expectedRunAttemptId: null)` 同时兼容尚未分配 Attempt 的排队项与同批刚唤醒/刚提升的首轮 `attempt_no = 1` 未完结项；
    - **迟到旧 `claimId` 严格隔离（`T38`）**：`settleClaimedMailboxEntry` 原子校验 `WHERE status = 'claimed' AND claim_id = ?`（`changes !== 1` 即抛 `STALE_MAILBOX_CLAIM`）。
 4. **超期指令同样严格走两阶段 `claim → Agent 落盘回执 → Gateway 置 NULL`（`T39`、`T44`、`T52`）**：对 `command_expires_at_ms < gatewayClaimNowMs` 的超期指令，网关在 `claimBatch` 中同样分配 `claimId` 租约下发并标记 `ttlExpiredAtGateway: true`，**绝不在网关事务内跨网查 Agent 或提前抹掉 `command_json = NULL`**；Agent 本地先查 `command_receipts`（若此前曾执行成功仅丢 ACK 则回 `committed`，否则在本地 `EventSink` 落盘 `MAILBOX_COMMAND_TTL_EXPIRED` 提示后回 `expired`），网关收到合法 `claimId` 结算 ACK 后才原子置 `command_json = NULL`——即使中途断网重连也绝不丢失过期提示。
-5. **拒绝绝不静默吞单（`T20`）**：Agent 消费已领指令若遇到业务拒绝（如 `expectedRunAttemptId` 已切换或已结束），目标会话仍存在则在本地 `EventSink` 追加 `command_rejected_notice` 未读提示项后置 `status = 'committed', command_json = NULL`；目标会话已删则置信箱行 `status = 'rejected'`（保留 48h 推回客户端标红提示）。
+5. **拒绝绝不静默吞单（`T20`）**：Agent 消费已领指令若遇到业务拒绝（如 `expectedRunAttemptId` 已切换或已结束，或目标任务已被撤回、过期而从未到达），目标会话仍存在则在本地 `EventSink` 追加 `command_rejected_notice` 未读提示项后置 `status = 'committed', command_json = NULL`；目标会话不存在或已删则先写入关闭回执，再置信箱行 `status = 'rejected'`（保留 48h 推回客户端标红提示）。先封口是因为会话可能随后才建立，此时旧连接上迟到的同一请求不得再执行。
+
+6. **可执行模型**：本节与 §5.2–5.3 的停止、崩溃恢复规则由 `specs/mailbox.qnt` 描述，CI 对它做两件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”“就绪指令只因本车道名额用完而等待”等性质；`npm run test:model` 把模型生成的操作序列重放到真实的账本、派发器和 Host 内核上，逐步比对状态。改动这些规则时先改模型。模型未覆盖灾备换代、凭证吊销、多网关副本和引擎切换。
 
 ### 6.3 一次性 `wsTicket` 握手、逐 RPC 权限、实时吊销与慢库削峰（`T24`、`T33`、`T34`）
 1. **10 秒一次性 `wsTicket`（URL 零长效凭证，`T33`）**：客户端先通过 HTTPS `POST /v1/ws-tickets`（校验 Bearer/DPoP）在 Redis 生成 `amg:wsticket:{nonce}`（TTL `10s`，绑定 `accountId, deviceId, scopes`），随后连接 `wss://<gw>/ws/client?ticket={nonce}`；网关在 HTTP Upgrade 时执行原子 `GETDEL` 一次性核销，重放或过期票据直接 `401` 拒绝；连接建立后每个 RPC 独立核验 `scopes`，支持连接内 `AUTH_REFRESH` 无感续期。

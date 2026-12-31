@@ -14,7 +14,7 @@ import * as Fiber from "effect/Fiber";
 import type * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
+import { StatelessAgentGateway, type MailboxLaneSlots } from "@starlink/agent-gateway/kernel";
 import {
   makeMailboxDispatcher,
   type ConsumeCommandRequest,
@@ -34,11 +34,11 @@ const ACCOUNT = "acc-1";
 const AGENT = "ag-1";
 const LEASE_MS = 30_000;
 
-const setup = Effect.gen(function* () {
+const setupWith = (opts: { readonly laneSlots?: MailboxLaneSlots } = {}) => Effect.gen(function* () {
   // 账本与派发器共用一个随 TestClock 前进的时钟，租约到期才能被真实地重演。
   let nowMs = 1_000;
   const now = () => nowMs;
-  const ledger = new StatelessAgentGateway(undefined, { now });
+  const ledger = new StatelessAgentGateway(undefined, { now, ...opts });
   registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
   let connection: ReturnType<StatelessAgentGateway["connectAgent"]> | null = null;
   const consumed: ConsumeCommandRequest[] = [];
@@ -112,6 +112,8 @@ const setup = Effect.gen(function* () {
     },
   };
 });
+
+const setup = setupWith();
 
 /** 让指定指令的派发停住，直到测试放行。 */
 const holdable = (s: Effect.Success<typeof setup>) => {
@@ -342,6 +344,24 @@ test("T137：普通名额占满时，停止与审批仍立即送达；多出的�
       yield* h.release("t3");
       assert.equal(s.statusOf("w2"), "claimed");
       assert.equal(s.statusOf("w3"), "pending");
+    }),
+  ));
+
+test("指令结果未知时立即让出名额，不必等它的租约到期", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setupWith({ laneSlots: { ordered: 1, control: 1 } });
+      yield* s.submit("stuck", submitTurn("cv-1", "r1"));
+      yield* s.submit("next", submitTurn("cv-2", "r2"));
+      s.host.consume = (req) =>
+        req.clientCommandId === "stuck"
+          ? Effect.fail(new ProtocolInvariantError("AUTHORITY_LEASE_FENCED", "not now", true))
+          : Effect.succeed({ outcome: "committed" });
+      yield* s.goOnline;
+      assert.equal(s.statusOf("stuck"), "dispatched_unconfirmed");
+      assert.equal(s.statusOf("next"), "committed");
+      // 它自己仍受租约保护，不会被反复重发。
+      assert.deepEqual(s.consumedIds(), ["stuck", "next"]);
     }),
   ));
 

@@ -71,6 +71,10 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (12/12) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) -> 69/69 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (13/13) + 宿主机信箱拒绝 (2/2) + 客户端发件箱 (2/2) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) -> 72/72 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
+npm run test:model    # 用 specs/mailbox.qnt 生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
+npm run verify:model  # 穷举检查协议性质（四个小场景），需要 Java 17
 ```
+
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本（规范 §6.2 第 6 条），改动信箱、停止或崩溃恢复规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。

@@ -751,7 +751,9 @@ export async function startAgentHostDaemon(opts: {
   const reconnectWakeQueue = await runtime.runPromise(Queue.unbounded<boolean>());
   let connectGeneration = 0;
 
+  /** 应答只回到请求来自的那条连接：换连接后网关不再等它，新连接上的同号请求也不能收到它。 */
   const handleControlRpcReq = (
+    ws: WebSocket,
     frame: Extract<SouthboundControlGatewayToHostFrame, { type: "SOUTH_RPC_REQ" }>,
   ): void => {
     const executeRpc = hostLock.withPermits(1)(
@@ -863,11 +865,17 @@ export async function startAgentHostDaemon(opts: {
       }),
     );
 
+    const respond = (
+      response: Extract<SouthboundControlHostToGatewayFrame, { type: "SOUTH_RPC_RES" }>,
+    ): void => {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(response));
+    };
+
     void runtime
       .runPromise(Effect.exit(executeRpc))
       .then((exit) => {
         if (exit._tag === "Success") {
-          sendControlFrame({
+          respond({
             type: "SOUTH_RPC_RES",
             rpcId: frame.rpcId,
             ok: true,
@@ -875,7 +883,7 @@ export async function startAgentHostDaemon(opts: {
             result: exit.value.result,
           });
         } else {
-          sendControlFrame({
+          respond({
             type: "SOUTH_RPC_RES",
             rpcId: frame.rpcId,
             ok: false,
@@ -1058,7 +1066,7 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "SOUTH_RPC_REQ") {
-          handleControlRpcReq(frame);
+          handleControlRpcReq(ws, frame);
         }
       });
 
