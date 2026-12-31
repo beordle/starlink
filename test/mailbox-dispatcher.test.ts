@@ -28,6 +28,7 @@ import {
   type MailboxCommand,
   type MailboxConsumeOutcome,
 } from "@starlink/gateway-contracts";
+import { registerTestAgent } from "@starlink/gateway-testkit";
 
 const ACCOUNT = "acc-1";
 const AGENT = "ag-1";
@@ -38,6 +39,7 @@ const setup = Effect.gen(function* () {
   let nowMs = 1_000;
   const now = () => nowMs;
   const ledger = new StatelessAgentGateway(undefined, { now });
+  registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
   let connection: ReturnType<StatelessAgentGateway["connectAgent"]> | null = null;
   const consumed: ConsumeCommandRequest[] = [];
   const reconciled: ReconcileCommandRequest[] = [];
@@ -364,6 +366,7 @@ test("T138：两个网关进程共用账本时，序号唯一、同会话至多�
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "amg-t138-"));
   const open = () => new StatelessAgentGateway(new DatabaseSync(path.join(dir, "gw.sqlite")));
   const pods = [open(), open()];
+  registerTestAgent(pods[0]!, { agentId: AGENT, accountId: ACCOUNT });
   try {
     const seqs = new Set<number>();
     for (let i = 0; i < 20; i++) {
@@ -403,6 +406,7 @@ test("T138：两个网关进程共用账本时，序号唯一、同会话至多�
 test("T144：只有路由列、没有正文时，认领顺序与明文时一致", () => {
   const claimOrder = (opaque: boolean) => {
     const ledger = new StatelessAgentGateway();
+    registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
     const commands: MailboxCommand[] = [
       createConversation("cv-1"),
       submitTurn("cv-1", "r1"),
@@ -450,9 +454,12 @@ test("T144：只有路由列、没有正文时，认领顺序与明文时一致"
 
 test("旧版账本升级后，存量指令仍按“先提交、后停止”派发", () => {
   const db = new DatabaseSync(":memory:");
-  // 409 版的表结构：没有 target_run_id 列和定序索引。
+  // 409 版的表结构：没有 target_run_id 列、定序索引和凭证。
   db.exec(
-    GATEWAY_CONTROL_SCHEMA_SQL.replace(/^\s*target_run_id.*\n/m, "").replace(/CREATE INDEX[^;]*;/, ""),
+    GATEWAY_CONTROL_SCHEMA_SQL.replace(/^\s*target_run_id.*\n/m, "")
+      .replace(/CREATE INDEX[^;]*;/, "")
+      .replace(/CREATE TABLE IF NOT EXISTS agent_credentials[^;]*;/, "")
+      .replace(/^\s*active_credential_id.*\n\s*display_name.*\n/m, "lease_expires_at_ms INTEGER NOT NULL DEFAULT 0\n"),
   );
   db.exec("PRAGMA user_version = 409");
   db.exec(`INSERT INTO agent_registry (agent_id, owner_account_id) VALUES ('${AGENT}', '${ACCOUNT}')`);
@@ -465,13 +472,18 @@ test("旧版账本升级后，存量指令仍按“先提交、后停止”派�
     insert.run(AGENT, i + 1, ACCOUNT, `c${i}`, command.kind, JSON.stringify(command)),
   );
   const ledger = new StatelessAgentGateway(db);
-  const handle = ledger.connectAgent({
-    agentId: AGENT,
-    accountId: ACCOUNT,
-    eventLogId: "log-1",
-    headPts: 0,
-    hasPendingApprovals: false,
-  });
+  const connect = () =>
+    ledger.connectAgent({
+      agentId: AGENT,
+      accountId: ACCOUNT,
+      eventLogId: "log-1",
+      headPts: 0,
+      hasPendingApprovals: false,
+    });
+  // 旧的归属是自报的，重新配对之前不可用；配对之后存量指令仍在。
+  assert.throws(connect, { code: "CREDENTIAL_REVOKED" });
+  registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
+  const handle = connect();
   assert.deepEqual(
     ledger.claimMailboxBatch(handle, LEASE_MS).entries.map((e) => e.mailboxSeq),
     [1, 3],

@@ -68,8 +68,11 @@ export function makeJwtClientAuthenticator(opts: {
           const granted = new Set(
             typeof payload["scope"] === "string" ? payload["scope"].split(" ") : [],
           );
+          const email = payload["email"];
           return {
             accountId,
+            verifiedEmail:
+              payload["email_verified"] === true && typeof email === "string" ? email : undefined,
             scopes: new Set<ClientScope>(CLIENT_SCOPES.filter((scope) => granted.has(scope))),
             expiresAtMs: payload.exp! * 1_000,
           };

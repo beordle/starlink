@@ -15,7 +15,7 @@ export interface TestIdentityProvider {
   ) => Promise<string>;
 }
 
-const ALL_SCOPES = "agent.read agent.write agent.approve agent.endpoint";
+const ALL_SCOPES = "agent.read agent.write agent.approve agent.endpoint agent.manage";
 
 export async function createTestIdentityProvider(): Promise<TestIdentityProvider> {
   const { publicKey, privateKey } = await generateKeyPair("EdDSA");

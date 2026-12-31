@@ -10,10 +10,15 @@ import { WebSocket } from "ws";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
 import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
-import { startAgentHostDaemon } from "@starlink/agent-host-runtime";
 import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
 import { CLIENT_SCOPES } from "@starlink/gateway-contracts";
-import { createTestIdentityProvider, waitForCondition } from "@starlink/gateway-testkit";
+import {
+  createTestIdentityProvider,
+  openSouthConnection,
+  registerTestAgent,
+  startEnrolledHost,
+  waitForCondition,
+} from "@starlink/gateway-testkit";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -66,11 +71,10 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b1-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -171,11 +175,10 @@ await runProbe(
   "B2 same-device-reconnect-push-eviction",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -248,7 +251,7 @@ await runProbe(
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
     try {
-      // Legitimate owner registers ag-victim under acc-owner:
+      registerTestAgent(gw.kernel, { agentId: "ag-victim", accountId: "acc-owner" });
       gw.kernel.enqueueMailboxCommand({
         accountId: "acc-owner",
         agentId: "ag-victim",
@@ -270,26 +273,20 @@ await runProbe(
       malformedWs.send("{not-valid-json");
       await new Promise((r) => setTimeout(r, 60));
 
-      // Attacker 2: valid JSON but cross-account hijack `SOUTH_HELLO` for `ag-victim`:
-      let closeCode = 0;
-      const attackerWs = await new Promise((resolve) => {
-        const w = new WebSocket(`${gw.wsBaseUrl}/southbound/control`);
-        w.on("close", (code) => {
-          closeCode = code;
-        });
-        w.once("open", () => resolve(w));
+      // Attacker 2: signs with its own valid key but claims to be `ag-victim`:
+      const evilKey = registerTestAgent(gw.kernel, {
+        agentId: "ag-attacker",
+        accountId: "acc-attacker",
       });
-      attackerWs.send(
-        JSON.stringify({
-          type: "SOUTH_HELLO",
-          agentId: "ag-victim",
-          accountId: "acc-attacker",
-          eventLogId: "evil-log",
-          headPts: 0,
-          hasPendingApprovals: false,
-        }),
-      );
-      await new Promise((r) => setTimeout(r, 80));
+      const attacker = await openSouthConnection(gw, "control");
+      attacker.send({
+        type: "SOUTH_HELLO",
+        proof: await attacker.sign(evilKey, { agentId: "ag-victim" }),
+        eventLogId: "evil-log",
+        headPts: 0,
+        hasPendingApprovals: false,
+      });
+      const { code: closeCode } = await attacker.closed;
 
       // Gateway must still be healthy (`200`), attacker rejected (`1008`), and `ag-victim`'s pending command still `1`!
       const health = await fetch(`${gw.httpBaseUrl}/healthz`);
@@ -308,11 +305,10 @@ await runProbe(
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
     let approvedCount = 0;
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: (inp) => {
@@ -435,11 +431,10 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b5-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -552,11 +547,10 @@ await runProbe(
       JSON.stringify({ ref_slow_restore: "sess_slow_restore_1" }),
     );
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -656,11 +650,10 @@ await runProbe(
   "B7 client-auto-reconnect-after-socket-drop",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -721,11 +714,10 @@ await runProbe(
   "B8 southbound-data-channel-cross-account-spoof-blocked",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-legit",
       accountId: "acc-owner",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -787,11 +779,10 @@ await runProbe(
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator, onlineLeaseMs: 120 });
     let approvedCount = 0;
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: (inp) => {
@@ -960,11 +951,10 @@ await runProbe(
   "B10 live-credential-revocation-kills-southbound-sockets",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-rev",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -1065,11 +1055,10 @@ await runProbe(
     });
 
     let host1 = null;
-    host1 = await startAgentHostDaemon({
+    host1 = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: hostDbPath,
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       customProvider: makeProvider(() => host1),
     });
@@ -1153,11 +1142,10 @@ await runProbe(
       // 2. Host comes back online after DR rotation (`:memory:` -> `L2`) and creates a brand-new task
       // that reuses `(cv-1, convSeq=3, card-same, ix-same)`!
       let host2 = null;
-      host2 = await startAgentHostDaemon({
+      host2 = await startEnrolledHost(gw, {
         agentId: "ag-1",
         accountId: "acc-1",
         dbPath: ":memory:",
-        gatewayWsBaseUrl: gw.wsBaseUrl,
         workspaceDir: tmp,
         customProvider: makeProvider(() => host2),
       });
@@ -1258,11 +1246,10 @@ await runProbe(
   "B12 concurrent-sync-agent-and-dr-rotation-serialization",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    let host = await startAgentHostDaemon({
+    let host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -1292,11 +1279,10 @@ await runProbe(
 
       // Rotate Host to a brand-new `:memory:` database (new `eventLogId = L2`, `too_long` reload!)
       await host.close();
-      host = await startAgentHostDaemon({
+      host = await startEnrolledHost(gw, {
         agentId: "ag-1",
         accountId: "acc-1",
         dbPath: ":memory:",
-        gatewayWsBaseUrl: gw.wsBaseUrl,
         workspaceDir: os.tmpdir(),
         customProvider: {
           startTurn: () => {},
@@ -1341,11 +1327,10 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b13-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -1442,11 +1427,10 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b14-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -1603,11 +1587,10 @@ await runProbe(
   "B15 ws-ticket-input-bounds-and-silent-socket-rpc-watchdog",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -1694,11 +1677,10 @@ await runProbe(
   "B16 wiped-disk-fresh-db-unique-event-log-id-prevents-silent-blindness",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    let host1 = await startAgentHostDaemon({
+    let host1 = await startEnrolledHost(gw, {
       agentId: "ag-reborn",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -1731,11 +1713,10 @@ await runProbe(
       await host1.close();
 
       // Recreate Host with a brand-new empty SQLite DB (`pts` resets to 1 < old `afterPts = 5`!):
-      const host2 = await startAgentHostDaemon({
+      const host2 = await startEnrolledHost(gw, {
         agentId: "ag-reborn",
         accountId: "acc-1",
         dbPath: ":memory:",
-        gatewayWsBaseUrl: gw.wsBaseUrl,
         workspaceDir: os.tmpdir(),
         customProvider: {
           startTurn: () => {},
@@ -1787,11 +1768,10 @@ await runProbe(
       deviceId: "ios-victim-offline",
       platform: "ios",
     });
-    const victimHost = await startAgentHostDaemon({
+    const victimHost = await startEnrolledHost(gw, {
       agentId: "ag-victim",
       accountId: "acc-victim",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -1814,31 +1794,23 @@ await runProbe(
       const victimLogId = victimHost.kernel.syncMeta.eventLogId;
 
       // Attacker connects legitimately as `ag-evil` under `acc-evil` (also receives `connectionGeneration = 1`!):
-      let attackerCloseCode = 0;
-      const evilWs = await new Promise((resolve) => {
-        const w = new WebSocket(`${gw.wsBaseUrl}/southbound/control`);
-        w.on("close", (code) => {
-          attackerCloseCode = code;
-        });
-        w.once("open", () => resolve(w));
+      const evil = await openSouthConnection(gw, "control");
+      const evilKey = registerTestAgent(gw.kernel, { agentId: "ag-evil", accountId: "acc-evil" });
+      evil.send({
+        type: "SOUTH_HELLO",
+        proof: await evil.sign(evilKey, { agentId: "ag-evil" }),
+        eventLogId: "elog_evil_1",
+        headPts: 0,
+        hasPendingApprovals: false,
       });
-      const welcomed = new Promise((resolve) => {
-        evilWs.once("message", (raw) => resolve(JSON.parse(String(raw))));
-      });
-      evilWs.send(
-        JSON.stringify({
-          type: "SOUTH_HELLO",
-          agentId: "ag-evil",
-          accountId: "acc-evil",
-          eventLogId: "elog_evil_1",
-          headPts: 0,
-          hasPendingApprovals: false,
-        }),
+      await waitForCondition(
+        "attacker connected as itself",
+        () => evil.frames.some((f) => f.type === "SOUTH_WELCOME"),
+        Boolean,
       );
-      await welcomed;
 
       // Attacker attempts to inject a fake `SOUTH_PUSH_SIGNALS` AND a fake `SOUTH_COMMITTED_BATCH` into `acc-victim`!
-      evilWs.send(
+      evil.ws.send(
         JSON.stringify({
           type: "SOUTH_PUSH_SIGNALS",
           agentId: "ag-victim",
@@ -1857,7 +1829,7 @@ await runProbe(
           ],
         }),
       );
-      evilWs.send(
+      evil.ws.send(
         JSON.stringify({
           type: "SOUTH_COMMITTED_BATCH",
           agentId: "ag-victim",
@@ -1910,7 +1882,7 @@ await runProbe(
         }),
       );
       await new Promise((r) => setTimeout(r, 100));
-      evilWs.close();
+      evil.ws.close();
 
       const spoofedConvOnVictim = victimPhone
         .getSnapshot()
@@ -1918,7 +1890,10 @@ await runProbe(
       const spoofedPushesToVictim = gw.kernel.sentSystemPushes.filter(
         (p) => p.signal.accountId === "acc-victim",
       ).length;
-      return { attackerCloseCode, spoofedConvOnVictim, spoofedPushesToVictim };
+      const attributedToAttacker = gw.kernel.sentSystemPushes.every(
+        (p) => p.signal.accountId === "acc-evil",
+      );
+      return { attributedToAttacker, spoofedConvOnVictim, spoofedPushesToVictim };
     } finally {
       await victimPhone.close();
       await victimHost.close();
@@ -1926,7 +1901,7 @@ await runProbe(
     }
   },
   (r) =>
-    r.attackerCloseCode === 1008 &&
+    r.attributedToAttacker &&
     r.spoofedConvOnVictim === false &&
     r.spoofedPushesToVictim === 0,
 );
@@ -1937,11 +1912,10 @@ await runProbe(
   "B18 host-daemon-auto-reconnects-southbound-and-drains-offline-work",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-reconn",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       reconnectDelayMs: 80,
       customProvider: {
@@ -2024,11 +1998,10 @@ await runProbe(
   "B19 multi-tab-same-device-id-concurrent-live-push",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -2108,11 +2081,10 @@ await runProbe(
   "B20 notify-data-arrival-mid-get-difference-rpc-no-cursor-crash",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -2205,6 +2177,7 @@ await runProbe(
       deviceId: "dev-b21",
     });
     await phone.connect();
+    const b21Key = registerTestAgent(gw.kernel, { agentId: "ag-b21", accountId: "acc-1" });
     // Submit offline command while Host is offline:
     await phone.submitMailboxCommand({
       agentId: "ag-b21",
@@ -2217,21 +2190,15 @@ await runProbe(
       },
     });
 
-    // Connect a raw Southbound Control socket for `ag-b21` that sends `SOUTH_HELLO` and then NEVER replies to `host.consumeMailboxCommand`:
-    const wedgedHostWs = await new Promise((resolve) => {
-      const w = new WebSocket(`${gw.wsBaseUrl}/southbound/control`);
-      w.once("open", () => resolve(w));
+    // A raw Southbound Control socket for `ag-b21` completes the handshake, then NEVER replies to `host.consumeMailboxCommand`:
+    const wedged = await openSouthConnection(gw, "control");
+    wedged.send({
+      type: "SOUTH_HELLO",
+      proof: await wedged.sign(b21Key, { agentId: "ag-b21" }),
+      eventLogId: "elog_b21_1",
+      headPts: 0,
+      hasPendingApprovals: false,
     });
-    wedgedHostWs.send(
-      JSON.stringify({
-        type: "SOUTH_HELLO",
-        agentId: "ag-b21",
-        accountId: "acc-1",
-        eventLogId: "elog_b21_1",
-        headPts: 0,
-        hasPendingApprovals: false,
-      }),
-    );
 
     try {
       // Wait 240ms (> 140ms `onlineLeaseMs`) -> drain MUST timeout and mark `cmd-b21-1` as `dispatched_unconfirmed`!
@@ -2257,7 +2224,7 @@ await runProbe(
         cancelResultOrCode,
       };
     } finally {
-      wedgedHostWs.terminate();
+      wedged.ws.terminate();
       await phone.close();
       await gw.close();
     }
@@ -2274,11 +2241,10 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b22-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -2386,11 +2352,10 @@ await runProbe(
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b23-"));
     const hangOnceFile = path.join(tmp, "hang-once.flag");
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -2589,11 +2554,10 @@ await runProbe(
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b25-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -2675,11 +2639,10 @@ await runProbe(
       JSON.stringify({ ref_stale_sess: "sess_expired_999" }),
     );
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: tmp,
       acpCommand: process.execPath,
       acpArgs: ["--no-warnings", ADVERSARIAL_ACP_PEER],
@@ -2759,11 +2722,10 @@ await runProbe(
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
     let startedTurns = 0;
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-crit",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {
@@ -2850,11 +2812,10 @@ await runProbe(
   "B28 in-flight-epoch-rotation-during-read-rpc-rejects-cross-epoch-result",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    let host1 = await startAgentHostDaemon({
+    let host1 = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -2905,11 +2866,10 @@ await runProbe(
             const parsed = JSON.parse(str);
             void (async () => {
               await host1.close();
-              host2 = await startAgentHostDaemon({
+              host2 = await startEnrolledHost(gw, {
                 agentId: "ag-1",
                 accountId: "acc-1",
                 dbPath: ":memory:",
-                gatewayWsBaseUrl: gw.wsBaseUrl,
                 workspaceDir: os.tmpdir(),
                 customProvider: {
                   startTurn: () => {},
@@ -2955,11 +2915,10 @@ await runProbe(
       // Deterministic simulation: pause Northbound `run.getPromptDetail` inside Gateway for 160ms while `host1 -> host2`
       // rotates and `phone.syncAgent("ag-1")` updates local cursor to `L2`!
       await host1.close();
-      host2 = await startAgentHostDaemon({
+      host2 = await startEnrolledHost(gw, {
         agentId: "ag-1",
         accountId: "acc-1",
         dbPath: ":memory:",
-        gatewayWsBaseUrl: gw.wsBaseUrl,
         workspaceDir: os.tmpdir(),
         customProvider: {
           startTurn: () => {},
@@ -3034,11 +2993,10 @@ await runProbe(
   "B29 chat-list-load-older-contract-and-multi-agent-hole-pagination",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const hostA = await startAgentHostDaemon({
+    const hostA = await startEnrolledHost(gw, {
       agentId: "ag-A",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -3048,11 +3006,10 @@ await runProbe(
         inspectTurnAfterCrash: () => ({ status: "unknown" }),
       },
     });
-    const hostB = await startAgentHostDaemon({
+    const hostB = await startEnrolledHost(gw, {
       agentId: "ag-B",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: () => {},
@@ -3157,11 +3114,10 @@ await runProbe(
   "B30 client-live-output-stream-ring-cap-and-settled-run-pruning",
   async () => {
     const gw = await startLiveGatewayServer({ clientAuthenticator });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-1",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       customProvider: {
         startTurn: (inp) => {
@@ -3348,11 +3304,10 @@ await runProbe(
       deviceId: "iphone-locked",
       platform: "ios",
     });
-    const host = await startAgentHostDaemon({
+    const host = await startEnrolledHost(gw, {
       agentId: "ag-push",
       accountId: "acc-1",
       dbPath: ":memory:",
-      gatewayWsBaseUrl: gw.wsBaseUrl,
       workspaceDir: os.tmpdir(),
       reconnectDelayMs: 90,
       customProvider: {

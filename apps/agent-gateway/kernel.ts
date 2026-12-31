@@ -13,7 +13,6 @@ import {
   assertRoutingIdentifierBounds,
   isTerminalMailboxStatus,
   resolveMailboxTransitionRule,
-  type AgentAuthorityLease,
   type CommandKind,
   type MailboxClaim,
   type MailboxCommand,
@@ -34,6 +33,7 @@ import {
   type MailboxLane,
   type MailboxRoute,
 } from "@starlink/gateway-contracts";
+import { AgentRegistry } from "./agentRegistry.ts";
 
 export interface ConnectedDeviceSession {
   readonly deviceId: string;
@@ -194,6 +194,7 @@ export class PublishShedder {
  */
 export class StatelessAgentGateway {
   readonly controlDb: DatabaseSync;
+  readonly registry: AgentRegistry;
   private redisGenState = new Map<string, { cur: number; ceil: number }>();
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
@@ -204,11 +205,6 @@ export class StatelessAgentGateway {
   public readonly sentSystemPushes: SystemPushDelivery[] = [];
   private readonly dispatchedPushDedupe = new Set<string>();
   public readonly activeTunnelStreams = new Map<string, Set<number>>();
-  private onAgentRevokedCallback?: (agentId: string) => void;
-
-  setOnAgentRevoked(cb: (agentId: string) => void): void {
-    this.onAgentRevokedCallback = cb;
-  }
   private readonly previewTickets = new Map<
     string,
     { accountId: string; agentId: string; expiresAtMs: number }
@@ -226,6 +222,7 @@ export class StatelessAgentGateway {
     this.controlDb = controlDb ?? new DatabaseSync(":memory:");
     this.now = opts?.now ?? Date.now;
     this.initControlSchema();
+    this.registry = new AgentRegistry(this.controlDb);
   }
 
   private initControlSchema(): void {
@@ -257,6 +254,15 @@ export class StatelessAgentGateway {
            WHERE command_kind IN ('turn.submit', 'turn.interrupt') AND command_json IS NOT NULL;
         `);
       }
+      if (existingVersion > 0 && existingVersion < 411) {
+        // 411：旧的登记行都来自自报身份，没有凭证，不可信，一律停用，宿主机须重新登记（规范 §6.6）。
+        this.controlDb.exec(`
+          ALTER TABLE agent_registry ADD COLUMN active_credential_id TEXT;
+          ALTER TABLE agent_registry ADD COLUMN display_name TEXT;
+          ALTER TABLE agent_registry DROP COLUMN lease_expires_at_ms;
+          UPDATE agent_registry SET revoked = 1, lease_holder_id = NULL;
+        `);
+      }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
       this.controlDb.exec(`PRAGMA user_version = ${GATEWAY_CONTROL_SCHEMA_VERSION}`);
       this.controlDb.exec("COMMIT");
@@ -278,98 +284,11 @@ export class StatelessAgentGateway {
     }
   }
 
-  private ensureAgentRegistered(agentId: string, accountId: string): void {
-    this.controlDb
-      .prepare(
-        "INSERT OR IGNORE INTO agent_registry (agent_id, owner_account_id) VALUES (?, ?)",
-      )
-      .run(agentId, accountId);
-  }
-
-  acquireAuthorityLease(input: {
-    agentId: string;
-    accountId: string;
-    holderInstanceId: string;
-    nowMs: number;
-    ttlMs: number;
-  }): AgentAuthorityLease {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    assertRoutingIdentifierBounds("holderInstanceId", input.holderInstanceId);
-    this.controlDb.exec("BEGIN IMMEDIATE");
-    try {
-      this.ensureAgentRegistered(input.agentId, input.accountId);
-      const row = this.controlDb
-        .prepare("SELECT * FROM agent_registry WHERE agent_id = ?")
-        .get(input.agentId) as Record<string, unknown>;
-      if (String(row.owner_account_id) !== input.accountId) {
-        throw new ProtocolInvariantError(
-          "AUTH_FORBIDDEN",
-          `Cross-account lease acquisition denied for ${input.agentId}`,
-          false,
-        );
-      }
-      if (Number(row.revoked) === 1) {
-        throw new ProtocolInvariantError(
-          "CREDENTIAL_REVOKED",
-          `Cannot acquire authority lease for revoked agent ${input.agentId}`,
-          false,
-        );
-      }
-      const nextEpoch = Number(row.authority_epoch) + 1;
-      const expiresAtMs = input.nowMs + input.ttlMs;
-      this.controlDb
-        .prepare(
-          `UPDATE agent_registry
-           SET authority_epoch = ?, lease_holder_id = ?, lease_expires_at_ms = ?
-           WHERE agent_id = ?`,
-        )
-        .run(nextEpoch, input.holderInstanceId, expiresAtMs, input.agentId);
-      this.controlDb.exec("COMMIT");
-      return {
-        agentId: input.agentId,
-        authorityEpoch: nextEpoch,
-        holderInstanceId: input.holderInstanceId,
-        expiresAtMs,
-      };
-    } catch (err) {
-      this.controlDb.exec("ROLLBACK");
-      throw err;
-    }
-  }
-
-  isAuthorityLeaseValid = (lease: AgentAuthorityLease, nowMs: number): boolean => {
-    const row = this.controlDb
-      .prepare(
-        "SELECT revoked, authority_epoch, lease_holder_id, lease_expires_at_ms FROM agent_registry WHERE agent_id = ?",
-      )
-      .get(lease.agentId) as Record<string, unknown> | undefined;
-    if (!row) return false;
-    return (
-      Number(row.revoked) === 0 &&
-      Number(row.authority_epoch) === lease.authorityEpoch &&
-      String(row.lease_holder_id) === lease.holderInstanceId &&
-      nowMs < Number(row.lease_expires_at_ms)
-    );
-  };
-
-  private allocateConnectionGeneration(agentId: string, accountId: string): number {
-    assertRoutingIdentifierBounds("accountId", accountId);
-    assertRoutingIdentifierBounds("agentId", agentId);
-    this.ensureAgentRegistered(agentId, accountId);
+  private allocateConnectionGeneration(agentId: string): number {
     let state = this.redisGenState.get(agentId);
     if (!state || state.cur >= state.ceil) {
-      this.controlDb.exec("BEGIN IMMEDIATE");
-      const row = this.controlDb
-        .prepare("SELECT allocated_gen_ceiling FROM agent_registry WHERE agent_id = ?")
-        .get(agentId) as { allocated_gen_ceiling: number };
-      const oldCeil = Number(row.allocated_gen_ceiling);
-      const newCeil = oldCeil + PROTOCOL_LIMITS.GEN_ALLOCATION_STEP;
-      this.controlDb
-        .prepare("UPDATE agent_registry SET allocated_gen_ceiling = ? WHERE agent_id = ?")
-        .run(newCeil, agentId);
-      this.controlDb.exec("COMMIT");
-      state = { cur: oldCeil, ceil: newCeil };
+      const reserved = this.registry.reserveConnectionGenerations(agentId);
+      state = { cur: reserved.from, ceil: reserved.to };
     }
     state.cur += 1;
     this.redisGenState.set(agentId, state);
@@ -386,22 +305,6 @@ export class StatelessAgentGateway {
       list.push(input);
       this.registeredPushDevices.set(input.accountId, list);
     }
-  }
-
-  configureAgentRegistration(input: {
-    agentId: string;
-    accountId: string;
-    hostMode: "local_hosted" | "cloud_managed";
-    capabilities: readonly string[];
-  }): void {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    this.ensureAgentRegistered(input.agentId, input.accountId);
-    this.controlDb
-      .prepare(
-        "UPDATE agent_registry SET host_mode = ?, endpoint_allowlist_json = ?, revoked = 0 WHERE agent_id = ?",
-      )
-      .run(input.hostMode, JSON.stringify(input.capabilities), input.agentId);
   }
 
   private syncActiveApprovalState(accountId: string, agentId: string, hasPending: boolean): void {
@@ -517,15 +420,7 @@ export class StatelessAgentGateway {
       assertRoutingIdentifierBounds("providerInstanceId", command.providerInstanceId);
     }
 
-    const reg = this.controlDb
-      .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
-      .get(input.agentId) as { owner_account_id: string; revoked: number } | undefined;
-    if (reg && reg.owner_account_id !== input.accountId) {
-      throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false);
-    }
-    if (reg && Number(reg.revoked) === 1) {
-      throw new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent has been revoked", false);
-    }
+    this.registry.requireUsable(input.accountId, input.agentId);
 
     const rxNowMs = this.now();
     const payloadSha256 = computeCommandPayloadSha256(command);
@@ -591,7 +486,6 @@ export class StatelessAgentGateway {
 
   /** 为新指令分配 `mailbox_seq`，并回收同一 ID 已过保留期的墓碑。必须在写事务内调用。 */
   private allocateMailboxSeq(input: SubmitMailboxCommandInput, nowMs: number): number {
-    this.ensureAgentRegistered(input.agentId, input.accountId);
     this.controlDb
       .prepare(
         `DELETE FROM mailbox_commands
@@ -1526,12 +1420,9 @@ export class StatelessAgentGateway {
     }
     this.controlDb.exec("BEGIN IMMEDIATE");
     let purgedCount = 0;
+    let disconnectRevoked: () => void;
     try {
-      this.controlDb
-        .prepare(
-          "UPDATE agent_registry SET revoked = 1, lease_holder_id = NULL, lease_expires_at_ms = 0 WHERE agent_id = ?",
-        )
-        .run(agentId);
+      disconnectRevoked = this.registry.revokeInTx(agentId, this.now());
       // Only never-delivered `pending` commands can be truthfully recorded as `cancelled`.
       // Already-dispatched (`claimed` / `dispatched_unconfirmed`) commands scrub `command_json = NULL` and stay `dispatched_unconfirmed`! (Probe C)
       const cancelRule = resolveMailboxTransitionRule("cancel_pending_by_user_or_revoke", {
@@ -1577,7 +1468,7 @@ export class StatelessAgentGateway {
     const streams = this.activeTunnelStreams.get(agentId);
     const abortedTunnelStreams = streams ? streams.size : 0;
     this.activeTunnelStreams.delete(agentId);
-    this.onAgentRevokedCallback?.(agentId);
+    disconnectRevoked();
     return {
       closedLiveConnection,
       abortedTunnelStreams,
@@ -1608,17 +1499,8 @@ export class StatelessAgentGateway {
   }): AgentConnectionHandle {
     assertRoutingIdentifierBounds("accountId", input.accountId);
     assertRoutingIdentifierBounds("agentId", input.agentId);
-    const preReg = this.controlDb
-      .prepare("SELECT owner_account_id, revoked FROM agent_registry WHERE agent_id = ?")
-      .get(input.agentId) as { owner_account_id: string; revoked: number } | undefined;
-    if (preReg && preReg.owner_account_id !== input.accountId) {
-      throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Agent owner mismatch", false);
-    }
-    if (preReg && Number(preReg.revoked) === 1) {
-      throw new ProtocolInvariantError("CREDENTIAL_REVOKED", "Agent credential revoked", false);
-    }
-    this.ensureAgentRegistered(input.agentId, input.accountId);
-    const nextGen = this.allocateConnectionGeneration(input.agentId, input.accountId);
+    this.registry.requireUsable(input.accountId, input.agentId);
+    const nextGen = this.allocateConnectionGeneration(input.agentId);
     const old = this.activeAgentRoutes.get(input.agentId);
     if (old) {
       old.active = false;

@@ -15,6 +15,8 @@ export const CLIENT_SCOPES = [
   "agent.approve",
   /** 访问 `/a/{agentId}/*` 反向代理。 */
   "agent.endpoint",
+  /** 批准配对、解绑 Agent，即决定哪台机器能收到用户的指令。 */
+  "agent.manage",
 ] as const;
 
 export type ClientScope = (typeof CLIENT_SCOPES)[number];
@@ -28,6 +30,8 @@ export interface ClientAuthorization {
 /** 已验证的调用者。`accountId` 只能来自凭证，不能来自请求内容。 */
 export interface ClientPrincipal extends ClientAuthorization {
   readonly accountId: string;
+  /** 账号系统核实过的邮箱；只用于让用户辨认账号，不参与授权。 */
+  readonly verifiedEmail?: string;
 }
 
 /** 授权到期时网关关闭北向连接所用的代码；客户端应换取新凭证后重连。 */
