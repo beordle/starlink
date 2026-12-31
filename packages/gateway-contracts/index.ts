@@ -7,6 +7,7 @@
 export * from "./agentAuth.ts";
 export * from "./clientAuth.ts";
 export * from "./contracts.ts";
+export * from "./endpointStream.ts";
 export * from "./mailboxOrdering.ts";
 export * from "./protocolVersion.ts";
 export * from "./schema.ts";
@@ -456,18 +457,7 @@ export type SouthboundControlGatewayToHostFrame =
 
 // ---------------- Southbound Data / Forward WSS (Agent Host <-> Gateway) ----------------
 
-export type ForwardStreamMode = "interactive" | "batch" | "endpoint_http";
-
-export type ForwardStreamResetCode =
-  | "CANCELLED"
-  | "SLOW_CONSUMER"
-  | "STALE_ROUTE"
-  | "QUOTA_EXCEEDED"
-  | "PROTOCOL_ERROR"
-  | "DRAIN_DEADLINE"
-  | "CREDENTIAL_REVOKED"
-  | "UPSTREAM_ERROR";
-
+/** Data 连接上的短消息；Endpoint 流不在其中，见 `endpointStream.ts`。 */
 export type SouthboundDataFrame =
   | SouthboundChallengeFrame
   | {
@@ -475,9 +465,12 @@ export type SouthboundDataFrame =
       readonly proof: string;
       readonly workerConnSeq?: number;
       readonly requestId?: string;
+      /** 缺省表示不支持流式转发的旧版本。 */
+      readonly streamProtocol?: number;
     }
   | {
       readonly type: "DATA_WELCOME";
+      readonly streamProtocol?: number;
       readonly connId: string;
       readonly gatewayId: string;
       readonly bootId: string;
@@ -491,72 +484,10 @@ export type SouthboundDataFrame =
       readonly chunk: string;
     }
   | {
-      readonly type: "FWD_PING";
-      readonly nonce: string;
-    }
-  | {
-      readonly type: "FWD_PONG";
-      readonly nonce: string;
-    }
-  | {
       readonly type: "FWD_DRAIN";
       readonly earliestRedialAtMs: number;
       readonly spreadMs: number;
       readonly hardCloseAtMs: number;
-    }
-  | {
-      readonly type: "FWD_STREAM_OPEN";
-      readonly streamId: number;
-      readonly requestId: string;
-      readonly mode: ForwardStreamMode;
-      readonly expectedWorkerConnSeq?: number;
-      readonly authorityEpoch?: number;
-      readonly remainingBudgetMs: number;
-      readonly httpMethod?: string;
-      readonly subpath?: string;
-      readonly headers?: Readonly<Record<string, string>>;
-    }
-  | {
-      readonly type: "FWD_STREAM_OPEN_OK";
-      readonly streamId: number;
-      readonly httpStatus?: number;
-      readonly contentType?: string;
-      readonly headers?: Readonly<Record<string, string>>;
-    }
-  | {
-      readonly type: "FWD_STREAM_OPEN_ERR";
-      readonly streamId: number;
-      readonly code:
-        | "STALE_ROUTE"
-        | "AUTH_FORBIDDEN"
-        | "EPOCH_FENCED"
-        | "QUOTA_EXCEEDED"
-        | "ENDPOINT_DENIED"
-        | "UPSTREAM_ERROR";
-      readonly message: string;
-      readonly activeWorkerConnSeq?: number;
-    }
-  | {
-      readonly type: "FWD_STREAM_DATA";
-      readonly streamId: number;
-      readonly chunkSeq: number;
-      readonly payloadBase64: string;
-      readonly byteLength: number;
-    }
-  | {
-      readonly type: "FWD_STREAM_CREDIT";
-      readonly streamId: number;
-      readonly grantBytes: number;
-    }
-  | {
-      readonly type: "FWD_STREAM_EOF";
-      readonly streamId: number;
-    }
-  | {
-      readonly type: "FWD_STREAM_RST";
-      readonly streamId: number;
-      readonly code: ForwardStreamResetCode;
-      readonly message: string;
     };
 
 // ---------------- Pure UI Facade Contract (Zero Effect Types) ----------------
