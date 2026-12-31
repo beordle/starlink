@@ -37,7 +37,7 @@ import {
   type MailboxCommand,
   type MailboxConsumeOutcome,
 } from "@starlink/gateway-contracts";
-import { registerTestAgent } from "@starlink/gateway-testkit";
+import { connectTestAgent, registerTestAgent } from "@starlink/gateway-testkit";
 
 const SPEC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../specs/mailbox.qnt");
 const TRACES = Number(process.env.QUINT_TRACES ?? 400);
@@ -302,13 +302,7 @@ class World {
   }
 
   async connect(): Promise<void> {
-    const next = this.ledger.connectAgent({
-      agentId: AGENT,
-      accountId: ACCOUNT,
-      eventLogId: "log-1",
-      headPts: 0,
-      hasPendingApprovals: false,
-    });
+    const next = connectTestAgent(this.ledger, { agentId: AGENT, eventLogId: "log-1" });
     this.failInFlight();
     this.connection = next;
     await this.runtime.runPromise(this.dispatcher.dispatchReady(AGENT));

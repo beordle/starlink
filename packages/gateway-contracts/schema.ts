@@ -8,7 +8,7 @@
  */
 
 export const AGENT_HOST_SCHEMA_VERSION = 411;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 412;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 413;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 410;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS agent_registry (
   host_mode               TEXT NOT NULL DEFAULT 'local_hosted',
   revoked                 INTEGER NOT NULL DEFAULT 0,
   endpoint_allowlist_json TEXT NOT NULL DEFAULT '["chat"]',
-  allocated_gen_ceiling   INTEGER NOT NULL DEFAULT 0,
+  connection_generation   INTEGER NOT NULL DEFAULT 0,
   authority_epoch         INTEGER NOT NULL DEFAULT 0,
   lease_holder_id         TEXT,
   active_credential_id    TEXT,

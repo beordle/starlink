@@ -204,7 +204,6 @@ export class PublishShedder {
 export class StatelessAgentGateway {
   readonly controlDb: DatabaseSync;
   readonly registry: AgentRegistry;
-  private redisGenState = new Map<string, { cur: number; ceil: number }>();
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
   private readonly registeredPushDevices = new Map<
@@ -285,6 +284,12 @@ export class StatelessAgentGateway {
         // 412：凭证来源增加 'launch'。SQLite 不能修改 CHECK，只能重建表。
         this.controlDb.exec("ALTER TABLE agent_credentials RENAME TO agent_credentials_411");
       }
+      if (existingVersion > 0 && existingVersion < 413) {
+        // 413：连接代次由数据库逐次签发。原先预留的上限不小于任何已签发的代次，直接沿用即可保证不回退。
+        this.controlDb.exec(
+          "ALTER TABLE agent_registry RENAME COLUMN allocated_gen_ceiling TO connection_generation",
+        );
+      }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
       if (existingVersion === 411) {
         this.controlDb.exec(`
@@ -310,17 +315,6 @@ export class StatelessAgentGateway {
       this.controlDb.exec("ROLLBACK");
       throw err;
     }
-  }
-
-  private allocateConnectionGeneration(agentId: string): number {
-    let state = this.redisGenState.get(agentId);
-    if (!state || state.cur >= state.ceil) {
-      const reserved = this.registry.reserveConnectionGenerations(agentId);
-      state = { cur: reserved.from, ceil: reserved.to };
-    }
-    state.cur += 1;
-    this.redisGenState.set(agentId, state);
-    return state.cur;
   }
 
   registerMobilePushToken(input: {
@@ -647,11 +641,11 @@ export class StatelessAgentGateway {
   ):
     | { readonly accepted: CommandSubmitResult }
     | { readonly claim: MailboxClaim; readonly entry: ClaimedMailboxEntry } {
-    this.assertCurrentConnection(handle);
     const { command } = input;
     const registered = this.writeTx(() => {
       const admission = this.admitCommand(input);
       if ("existing" in admission) return { accepted: admission.existing };
+      this.assertCurrentConnection(handle);
       const { admitted } = admission;
       const mailboxSeq = this.allocateMailboxSeq(input, admitted.rxNowMs);
       const claim = this.newClaim(handle, admitted.rxNowMs, leaseMs);
@@ -754,12 +748,12 @@ export class StatelessAgentGateway {
     }));
   }
 
+  /** 必须在写事务内调用：别的副本随时可能接管这台 Agent，本进程的记忆不能作为依据。 */
   private assertCurrentConnection(handle: AgentConnectionHandle): void {
-    const cur = this.activeAgentRoutes.get(handle.agentId);
-    if (!cur || !handle.active || cur.connectionGeneration !== handle.connectionGeneration) {
+    if (!handle.active || !this.registry.isCurrentConnection(handle)) {
       throw new ProtocolInvariantError(
         "STALE_CONNECTION_GENERATION",
-        `Connection gen ${handle.connectionGeneration} superseded by ${cur?.connectionGeneration ?? "none"}`,
+        `Connection gen ${handle.connectionGeneration} is no longer current`,
         true,
       );
     }
@@ -1062,9 +1056,9 @@ export class StatelessAgentGateway {
     handle: AgentConnectionHandle,
     leaseMs: number,
   ): { readonly claim: MailboxClaim; readonly entries: readonly ClaimedMailboxEntry[] } {
-    this.assertCurrentConnection(handle);
     const nowMs = this.now();
     const { claim, claimedRows } = this.writeTx(() => {
+      this.assertCurrentConnection(handle);
       const claim = this.newClaim(handle, nowMs, leaseMs);
       const open = this.openMailboxRows(handle.agentId);
       const slots = freeSlots(this.laneSlots, open, claim, nowMs);
@@ -1180,10 +1174,10 @@ export class StatelessAgentGateway {
       mailboxSeq: number;
     },
   ): { dispatchedEventLogId: string; liveHostEventLogId: string } {
-    this.assertCurrentConnection(handle);
     const liveHostEventLogId = handle.eventLogId;
     this.controlDb.exec("BEGIN IMMEDIATE");
     try {
+      this.assertCurrentConnection(handle);
       const upd = this.controlDb
         .prepare(
           `UPDATE mailbox_commands
@@ -1518,17 +1512,15 @@ export class StatelessAgentGateway {
     }
   }
 
+  /** 让 `registry.openConnection` 授予的连接在本副本上生效。 */
   connectAgent(input: {
     agentId: string;
     accountId: string;
+    connectionGeneration: number;
     eventLogId: string;
     headPts: number;
     hasPendingApprovals: boolean;
   }): AgentConnectionHandle {
-    assertRoutingIdentifierBounds("accountId", input.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    this.registry.requireUsable(input.accountId, input.agentId);
-    const nextGen = this.allocateConnectionGeneration(input.agentId);
     const old = this.activeAgentRoutes.get(input.agentId);
     if (old) {
       old.active = false;
@@ -1537,7 +1529,7 @@ export class StatelessAgentGateway {
     const handle: AgentConnectionHandle = {
       agentId: input.agentId,
       accountId: input.accountId,
-      connectionGeneration: nextGen,
+      connectionGeneration: input.connectionGeneration,
       eventLogId: input.eventLogId,
       headPts: input.headPts,
       active: true,

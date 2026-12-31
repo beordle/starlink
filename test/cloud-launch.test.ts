@@ -455,6 +455,7 @@ test("旧版数据库升级后保留凭证与身份", async () => {
     .prepare("SELECT sql FROM sqlite_master WHERE name = 'agent_credentials'")
     .get() as { sql: string };
   gatewayDb.exec(`
+    ALTER TABLE agent_registry RENAME COLUMN connection_generation TO allocated_gen_ceiling;
     ALTER TABLE agent_credentials RENAME TO tmp;
     ${sql.replace(", 'launch'", "")};
     INSERT INTO agent_credentials SELECT * FROM tmp;

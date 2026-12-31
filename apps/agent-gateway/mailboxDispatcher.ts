@@ -358,15 +358,23 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
 
   const submit: MailboxDispatcher["submit"] = (input) =>
     Effect.gen(function* () {
+      const enqueue = attempt(() => ledger.enqueueMailboxCommand(input)).pipe(
+        Effect.tap(() => dispatchReady(input.agentId)),
+      );
       const connection = hosts.activeConnection(input.agentId);
-      if (!connection) {
-        const accepted = yield* attempt(() => ledger.enqueueMailboxCommand(input));
-        yield* dispatchReady(input.agentId);
-        return accepted;
-      }
-      const registered = yield* attempt(() =>
+      if (!connection) return yield* enqueue;
+      const registering = attempt(() =>
         ledger.registerOnlineCommand(connection, input, leaseMs + LEASE_MARGIN_MS),
       );
+      const registered = yield* COMMAND_POLICIES[input.command.kind].offlineAllowed
+        ? // Agent 已连到别的副本，这条连接只是还没关闭：对本副本而言它就是离线。
+          registering.pipe(
+            Effect.catchIf(
+              (err) => err.code === "STALE_CONNECTION_GENERATION",
+              () => Effect.map(enqueue, (accepted) => ({ accepted })),
+            ),
+          )
+        : registering;
       if ("accepted" in registered) return registered.accepted;
       return yield* toSubmitResult(
         yield* run(connection, registered.claim, registered.entry, true),

@@ -343,16 +343,19 @@ export async function startLiveGatewayServer(opts: {
     failPendingRpcs(session, err);
   };
 
+  /** 停用一条 Control 连接并断开它；在途指令按结果未知处理。 */
+  const dropControlSession = (session: RemoteAgentControlSession, err: ProtocolInvariantError): void => {
+    controlSessions.delete(session.agentId);
+    retireControlSession(session, err);
+    kernel.disconnectAgent(session.agentId, session.handle.connectionGeneration);
+    closeSouthSocket(session.ws, err);
+  };
+
   /** 凭证失效后立即断开仍在使用它的两种连接，并中止在途的 Endpoint 流（B10）。 */
   const disconnectCredential = ({ agentId, credentialId, reason }: CredentialEnded): void => {
     const err = new ProtocolInvariantError(reason, "Agent credential is no longer valid", false);
     const ctrl = controlSessions.get(agentId);
-    if (ctrl?.credentialId === credentialId) {
-      controlSessions.delete(agentId);
-      retireControlSession(ctrl, err);
-      kernel.disconnectAgent(agentId, ctrl.handle.connectionGeneration);
-      closeSouthSocket(ctrl.ws, err);
-    }
+    if (ctrl?.credentialId === credentialId) dropControlSession(ctrl, err);
     const sockets = dataSocketsByAgent.get(agentId);
     for (const [ws, binding] of sockets ?? []) {
       if (binding.credentialId !== credentialId) continue;
@@ -384,7 +387,8 @@ export async function startLiveGatewayServer(opts: {
     }
   });
 
-  const recheckCredentials = (): void => {
+  /** 周期复核本副本持有的连接：凭证可能已在别的副本上失效，Agent 也可能已连到别的副本。 */
+  const recheckConnections = (): void => {
     const inUse = new Map<string, string>();
     for (const s of controlSessions.values()) inUse.set(s.credentialId, s.agentId);
     for (const [agentId, sockets] of dataSocketsByAgent) {
@@ -395,7 +399,19 @@ export async function startLiveGatewayServer(opts: {
         const checkedAtMs = performance.now();
         kernel.registry.requireActiveCredential(credentialId);
         const ctrl = controlSessions.get(agentId);
-        if (ctrl?.credentialId === credentialId) ctrl.credentialCheckedAtMs = checkedAtMs;
+        if (ctrl?.credentialId !== credentialId) continue;
+        if (kernel.registry.isCurrentConnection(ctrl.handle)) {
+          ctrl.credentialCheckedAtMs = checkedAtMs;
+          continue;
+        }
+        dropControlSession(
+          ctrl,
+          new ProtocolInvariantError(
+            "STALE_CONNECTION_GENERATION",
+            "This agent is now connected elsewhere",
+            true,
+          ),
+        );
       } catch (err) {
         // 控制面暂不可用时保留连接，下次再查。
         if (!(err instanceof ProtocolInvariantError)) return;
@@ -407,7 +423,7 @@ export async function startLiveGatewayServer(opts: {
       }
     }
   };
-  const recheckTimer = setInterval(recheckCredentials, opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS);
+  const recheckTimer = setInterval(recheckConnections, opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS);
   recheckTimer.unref?.();
 
   const southUpgrades = new SourceRateLimiter({
@@ -1032,10 +1048,11 @@ export async function startLiveGatewayServer(opts: {
     if (ws.readyState !== ws.OPEN) return;
     const { agentId, accountId, workerBootId } = identity;
     const credentialCheckedAtMs = performance.now();
-    const { authorityEpoch } = kernel.registry.acquireLease(identity);
+    const { authorityEpoch, connectionGeneration } = kernel.registry.openConnection(identity);
     const handle: AgentConnectionHandle = kernel.connectAgent({
       agentId,
       accountId,
+      connectionGeneration,
       eventLogId: hello.eventLogId,
       headPts: hello.headPts,
       hasPendingApprovals: hello.hasPendingApprovals,

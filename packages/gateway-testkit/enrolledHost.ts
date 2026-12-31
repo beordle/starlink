@@ -42,6 +42,24 @@ interface TestRegistry {
   }): unknown;
 }
 
+interface TestLedger<Handle> {
+  readonly registry: Pick<TestRegistry, "find"> & {
+    openConnection(input: { readonly credentialId: string; readonly workerBootId: string }): {
+      readonly agentId: string;
+      readonly accountId: string;
+      readonly connectionGeneration: number;
+    };
+  };
+  connectAgent(input: {
+    agentId: string;
+    accountId: string;
+    connectionGeneration: number;
+    eventLogId: string;
+    headPts: number;
+    hasPendingApprovals: boolean;
+  }): Handle;
+}
+
 interface TestGateway {
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;
@@ -63,6 +81,32 @@ function generateTestKey(): HostKey {
     privateJwk: { ...publicJwk, d: privateJwk.d! },
     createdAtMs: Date.now(),
   };
+}
+
+/** 不经过 WebSocket，以当前凭证为已登记的 Agent 建立一条南向连接。 */
+export function connectTestAgent<Handle>(
+  ledger: TestLedger<Handle>,
+  input: {
+    readonly agentId: string;
+    readonly eventLogId: string;
+    readonly workerBootId?: string;
+    readonly credentialId?: string;
+  },
+): Handle {
+  const credentialId =
+    input.credentialId ?? ledger.registry.find(input.agentId)?.activeCredentialId ?? "none";
+  const { agentId, accountId, connectionGeneration } = ledger.registry.openConnection({
+    credentialId,
+    workerBootId: input.workerBootId ?? "boot-1",
+  });
+  return ledger.connectAgent({
+    agentId,
+    accountId,
+    connectionGeneration,
+    eventLogId: input.eventLogId,
+    headPts: 0,
+    hasPendingApprovals: false,
+  });
 }
 
 /** 以指定的 `agentId` 登记；已由本工具登记过时返回同一把密钥。 */
