@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.1（在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。v6.1 目前只改规范，代码仍实现 v6.0；差异清单见 §6.1 末尾，对应验收项 `T134–T144` 尚未实现）
+- **文档版本**：v6.2（在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。v6.1 与 v6.2 目前只改规范，代码仍实现 v6.0；差异清单见 §6.1 末尾，对应验收项 `T134–T158` 尚未实现）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -18,13 +18,13 @@
 3. [总体系统拓扑、多集群 K8s `Home Cell` 架构、SSOT 归属与七包工程结构](#3-总体系统拓扑ssot-单一真源归属与五包工程结构)
 4. [领域建模、五类权威代次、`CommandPolicy` 与 Wire 压缩（`packages/gateway-contracts`）](#4-领域建模五类权威代次commandpolicy-与-wire-压缩packagesgateway-contracts)
 5. [Agent 端权威运行时：`EventSink`、`RunAttempt`、`EffectOutbox`、`SOUTH_PUB_ACK` 与三层引擎适配（`packages/agent-host-runtime`）](#5-agent-端权威运行时eventsinkrunattempteffectoutbox-与三层引擎适配packagesagent-host-runtime)
-6. [云端轻网关：`Durable Command Mailbox`、一次性票据、削峰与路由（`apps/agent-gateway`）](#6-云端轻网关durable-command-mailbox一次性票据削峰与路由appsagent-gateway)
+6. [云端轻网关：`Durable Command Mailbox`、一次性票据、宿主机登记、削峰与路由（`apps/agent-gateway`）](#6-云端轻网关durable-command-mailbox一次性票据宿主机登记削峰与路由appsagent-gateway)
 7. [客户端运行时：物理分库 `RowStore`、显式空洞与 150ms 亮屏竞速重连（`packages/gateway-client-runtime`）](#7-客户端运行时物理分库-rowstore显式空洞与-150ms-亮屏竞速重连packagesgateway-client-runtime)
 8. [端到端差分同步、64KiB 帧预算、旁路输出与系统通知（含 iOS 灵动岛聚合）](#8-端到端差分同步64kib-帧预算旁路输出与系统通知含-ios-灵动岛聚合)
 9. [`Starlink-Forward` 多集群反向隧道织网：`1+0` 按需建连、`N/R` 机群防雪崩、四级流控、Redis 回滚免疫、`105s` 优雅摘流与 BYOM 安全规范](#9-南向控制数据双通道反向连接与-agent-endpoint-安全规范)
-10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#34）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
+10. [关键分布式陷阱与防御机制速查表（供 Reviewer 重点挑刺，#1–#35）](#10-关键分布式陷阱与防御机制速查表供-reviewer-重点挑刺)
 11. [基于 `Effect v4` 的传输无关 `Layer` 架构、JS 控制面/数据面性能纪律与五层全自动化测试基座](#11-基于-effect-ts-的可替换-layer-架构与五层全自动化测试基座学习-t3code-工程精髓)
-12. [全量协议一致性与故障注入验收矩阵（`T01–T144` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t144与收敛研发优先级)
+12. [全量协议一致性与故障注入验收矩阵（`T01–T158` + `S0-1..S0-4` + `VF1–VF10` + `B1–B32`）与收敛研发优先级](#12-协议一致性验收矩阵t01t158与收敛研发优先级)
 
 ---
 
@@ -201,6 +201,7 @@ flowchart LR
 | **指令之间谁必须先于谁** | **纯函数 `mailboxPredecessors`（§6.2 第 3 条），输入只有信箱行的路由列** | 定序域是 `(agentId, conversationId)`，不是整台 Agent；客户端发件箱、网关信箱共用同一规则，Host 只裁决到达时的业务有效性，不另建一套排队规则 |
 | **某账号的信箱此刻由哪个 Cell 写入** | **控制面 SQL `mailbox_ownership(mailbox_epoch, owner_cell_id)`** | 信箱属于账号，不属于集群；Cell 只是持有当前写入权的执行者。切换必须先推进 `mailbox_epoch`，旧 Cell 随即失去写入与派发资格（§6.4） |
 | **账号鉴权、一次性 `wsTicket`、`connectionGeneration`、`AgentAuthorityLease`、`endpoint_allowlist`** | **Cloud Gateway `agent_registry`** | 连接切换不改会话身份；凭据吊销毫秒级下发 `FRM_FIN` 强断双通道连接；网关只管隧道路径白名单 `endpoint_allowlist_json`，与 Agent 本地引擎能力矩阵物理正交 |
+| **Agent 属于哪个账号、哪把密钥有效** | **控制面 `agent_registry(owner_account_id, active_credential_id)`** | 只能由登记流程写入，连接与指令提交不得顺带建行；私钥只在 Host 的 `HostKeyStore` 中，不进 SQLite（§6.6） |
 | **本机已注册引擎实例的驱动类型与能力声明** | **`provider_instances(provider_instance_id, provider_kind, capabilities_json)`** | 按实例归一化存储，避免同一实例下数千条会话冗余拷贝且不一致的 `capabilities_json` |
 | **会话“下一轮新执行”默认发往哪个引擎与会话** | **`conversations(default_provider_instance_id, default_native_thread_ref)`** | 可在跨引擎接力或对话回滚重开 session 时原子换绑，**绝不用于反查历史执行的归属** |
 | **会话后续排队是否因异常事故暂停（`queueHeld`）** | **纯因果推导 `isConversationQueueHeld(convId)`** | **`conversations` 表无 `queue_held` 列**！`isConversationQueueHeld` 与 `resumeConversationQueue` 共用**同一条阻塞事故 SQL 谓词**（`incident_resolved_at_ms IS NULL AND (status IN ('unknown','needs_user_confirmation') OR (status='failed' AND (failure_reason='CRASH_LOOP_ABORTED' OR side_effect_may_have_started=1)))`）；无活跃事故时调用恢复为严格空操作，绝不提前豁免未来崩溃（`T48`） |
@@ -234,7 +235,7 @@ apps/
 
 | 代次 / 标识 | 签发者与持久化机制 | 解决的一致性问题 |
 | --- | --- | --- |
-| **`authorityEpoch: number`**（`AgentAuthorityLease`） | 控制面 `agent_registry` 持久化签发单写者租约 `{ agentId, authorityEpoch, holderInstanceId, expiresAtMs }` | **防跨实例克隆脑裂（`T13`）**：云端实例迁移时，同一时刻仅持有有效最高 `authorityEpoch` 的唯一实例可认领副作用、写共享存储与连网关 |
+| **`authorityEpoch: number`**（`AgentAuthorityLease`） | 控制面 `agent_registry` 持久化签发单写者租约 `{ agentId, authorityEpoch, holderInstanceId, expiresAtMs }` | **防跨实例克隆脑裂（`T13`）**：云端实例迁移时，同一时刻仅持有有效最高 `authorityEpoch` 的唯一实例可认领副作用、写共享存储与连网关。更换密钥（轮换除外）或 Host 进程重启时递增，同一进程断线重连时不变（§6.6） |
 | **`connectionGeneration: number`** | 网关先在持久库以步长 `+100` 抬升 `allocated_gen_ceiling`，再在 Redis 内单调递增签发 | **防闪断旧连接串包与 Redis 重启回退（`T06`）**：旧连接被换代后即刻收 `FRM_FIN` 强关且无法再领取任务；Redis 内存全丢也不会发生代次回退 |
 | **`runAttemptId: string`** | Agent 本地 `EventSink` 为每次 Run 执行尝试签发 | **防旧执行尝试篡改状态（`T06`）**：Provider 回报必须经 `writeIfRunCurrent(runId, runAttemptId)` 核验，连接重连不误杀本机合法运行中的任务 |
 | **`eventLogId: string`** | Agent 本地 `EventSink` 在建库或从异步灾备快照恢复时旋转生成 UUID | **防历史回退串读与灾备回滚双跑（`T12`、`T27`）**：与 `pts` 组成不可分割的 `(agentId, eventLogId, pts)` 游标，旋转时强制客户端清理该 Agent 旧时间线与空洞 |
@@ -1125,7 +1126,7 @@ export type NormalizedProviderEvent =
 
 ---
 
-## 6. 云端轻网关：`Durable Command Mailbox`、一次性票据、削峰与路由（`apps/agent-gateway`）
+## 6. 云端轻网关：`Durable Command Mailbox`、一次性票据、宿主机登记、削峰与路由（`apps/agent-gateway`）
 
 ### 6.1 网关极简控制面持久化 Schema（零聊天历史表 · 由 `schema.ts` 自动同步生成）
 
@@ -1175,8 +1176,8 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 ```
 <!-- GENERATED:GATEWAY_CONTROL_SCHEMA_SQL:END -->
 
-#### v6.1 契约与 Schema 差异清单（规范已定，代码未落实）
-本文中 `GENERATED` 区块由源码生成，仍反映 v6.0 代码，不手工改写。落地 v6.1 时应先改 `contracts.ts` / `schema.ts` 并按三端各自的 `user_version` 做事务迁移，再重新生成这些区块，最后删除本清单。
+#### v6.1 / v6.2 契约与 Schema 差异清单（规范已定，代码未落实）
+本文中 `GENERATED` 区块由源码生成，仍反映 v6.0 代码，不手工改写。落地时应先改 `contracts.ts` / `schema.ts` 并按三端各自的 `user_version` 做事务迁移，再重新生成这些区块，最后删除本清单。
 
 | 位置 | 变更 | 用途 |
 | --- | --- | --- |
@@ -1189,6 +1190,15 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 | `SOUTH_WELCOME`、北向握手响应、`command.submit` 应答 | 携带 `mailboxEpoch` | Host 围栏；客户端发现归属切换 |
 | `host.consumeMailboxCommand` | 携带 `requiresReconfirmation` | 有损切换后不自动执行 |
 | 客户端 `local_pending_commands` | `status` 增加 `accepted`；增加 `accepted_mailbox_epoch INTEGER`；记录保留到指令进入终态 | §6.4 补投 |
+| `agent_registry` | 增加 `active_credential_id TEXT`、`display_name TEXT`；`lease_holder_id` 改存 `workerBootId`。删除各入口顺带建行的 `ensureAgentRegistered`，以及 `configureAgentRegistration` 中的 `revoked = 0` | §6.6 |
+| `agent_credentials`（新表） | `credential_id` 主键、`agent_id`、`public_key_jwk`、`origin ('pairing' \| 'launch' \| 'rotation')`、`created_at_ms`、`ended_at_ms`、`end_reason` | §6.6 密钥历史 |
+| `agent_launches`（新表） | `agent_id` 主键（只保留最近一次）、`launch_id`、`grant_sha256`、`data_origin`、`redeemable_at_ms`、`expires_at_ms`、`redeemed_credential_id` | §6.6 云端启动授权 |
+| 南向帧 | 增加 `SOUTH_CHALLENGE` 与轮换帧；`SOUTH_PING` 增加 `ackedPongNonce`；`SOUTH_HELLO` / `DATA_HELLO` 增加 `proof`；`SOUTH_WELCOME` 增加 `authorityEpoch`；全部南向帧删除 `accountId`，`agentId` 只留在 `proof` 中；删除 `dialTicket` 与 `SouthboundDialTicketClaims` | §6.6 握手 |
+| `ByomSecurityGate` | 删除票据签发与核销，保留开流授权、SSRF 拦截与脱敏审计 | 由 §6.6 握手取代 |
+| Host 启动参数 | 删除 `--agent-id`、`--account-id`、`controlDialTicketProvider`；增加 `enroll` 子命令、`HostKeyStore` 与启动授权来源 | §6.6 |
+| 北向权限 | 增加 `agent.manage` | §6.6 批准配对、解绑 |
+
+已有的 `agent_registry` 行都来自自报身份，没有凭证，升级后须重新登记，不做自动迁移。
 
 ### 6.2 单表 `mailbox_commands` 完整状态机与端到端 `COMMAND_POLICIES` 时钟契约（`T14`、`T20`、`T21`、`T25`、`T26`、`T38`、`T39`、`T44`、`T49`）
 1. **`COMMAND_POLICIES` 单一真源准入、可注入网关权威时钟与端到端 `clientElapsedMs` 预算封顶（`T44`、`T49`）**：
@@ -1285,6 +1295,131 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 **对外说法**：不得宣称“端到端加密”或“运营方无法看到内容”。本机托管的准确说法是“聊天历史保存在你的设备上，内容经由我们的网关转发，网关可以读取”。
 
 **未采用的方案**：① 首版全面端到端加密：配对、换机、恢复码与密钥轮换都要首版完成；② 先留密文信封、以后再启用：须提前改动协议与幂等摘要。**接受的代价**：以后若要补做端到端加密，信箱、推送、幂等摘要与老客户端都要迁移，应作为一次协议大版本升级处理。
+
+### 6.6 宿主机登记与南向鉴权（v6.2，`T145–T158`）
+**要解决的问题**：v6.0 中 Host 在 `SOUTH_HELLO` 里自报 `accountId` 与 `agentId`，网关首次见到某个 `agentId` 就登记给自报的账号；拨号票据虽已实现，但默认不强制，也没有说明 Host 凭什么领取。结果是能连到网关的人可以冒充 Agent。
+
+**原则**：
+- **一台 Agent 的身份是一对密钥。** 私钥在 Host 上生成，不离开 Host；网关只保存公钥，因此网关数据库泄露后也无法冒充 Agent；
+- **账号只从登记记录得出。** Host 不再上报 `accountId`，网关由凭证查到 Agent，再由 Agent 查到账号；
+- **同一时刻一台 Agent 只有一把有效密钥。** 两种部署模式只在“谁有权批准绑定密钥”上不同，绑定之后的连接、轮换与吊销完全相同。
+
+#### 1. 归属
+| 事实 | 唯一所有者 | 说明 |
+| --- | --- | --- |
+| Agent 属于哪个账号 | `agent_registry.owner_account_id` | 只在登记时写入一次，之后不可更改。换账号须清空 Host 数据目录，登记为新 Agent |
+| 哪把密钥有效 | `agent_registry.active_credential_id` | 单一指针天然保证至多一把；`agent_credentials` 只追加历史与失效原因，不另存“是否有效” |
+| 私钥 | Host 的 `HostKeyStore` | **绝不写入 Host SQLite**，否则会随备份、Litestream 与磁盘快照扩散 |
+| 本机是哪台 Agent（`agentId`） | Host SQLite | 由网关生成（128 位随机数），登记成功后写入。身份跟随数据，Host 启动参数不再接受 `agentId` 与 `accountId` |
+| 哪个云端实例应当运行某台 Agent | 云端编排方 | 网关只执行编排方的决定，不自行推断 |
+
+`credentialId` 取公钥的 JWK 指纹（RFC 7638，SHA-256）。签名算法接受 `EdDSA`（Ed25519，默认）与 `ES256`（便于使用硬件密钥）。
+
+#### 2. 唯一的绑定操作 `activateCredential`
+所有登记途径最终都调用这一个控制面事务：核对账号归属 → 写入 `agent_credentials` → 将 `active_credential_id` 指向新密钥（旧密钥随即失效）→ 清空租约 → 提交后断开旧密钥的全部连接。除轮换外，同时递增 `authority_epoch`。
+- 对同一公钥重复调用返回首次结果，因此应答丢失后可以安全重试；已失效的公钥不能重新激活；
+- **`agent_registry` 的行只能由登记流程创建。** 南向连接、租约申请、客户端提交指令都不得顺带建行，未知 `agentId` 返回 `AGENT_NOT_FOUND`。否则任何已登录用户都能抢先占用一个 `agentId`。
+
+#### 3. 本机托管：配对
+用户在电脑上运行 `starlink-host enroll`，用手机 App 扫码批准。流程参照 RFC 8628（设备授权），但不下发令牌，只绑定公钥：
+
+```mermaid
+sequenceDiagram
+    participant H as Host（用户电脑）
+    participant G as 网关
+    participant A as App（已登录）
+    H->>H: 生成密钥对，私钥存入 HostKeyStore
+    H->>G: POST /v1/agent-enrollments（公钥、机器名、已有 agentId；用私钥签名）
+    G-->>H: enrollmentId、userCode、二维码地址（10 分钟有效）
+    H->>H: 显示二维码、userCode 与密钥指纹短码
+    A->>G: 按 userCode 查看（需 agent.manage）
+    G-->>A: 机器名、系统、来源地区、指纹短码
+    A->>G: 批准
+    H->>G: 每 5 秒查询结果
+    G-->>H: 已批准，附批准账号的脱敏名称
+    H->>H: 用户在电脑上确认该账号
+    H->>G: 确认（用私钥签名）
+    G->>G: activateCredential
+    G-->>H: agentId、credentialId
+```
+
+- **两端都要确认，各防一种攻击**：App 端确认指纹，防止用户被诱导批准攻击者的机器；电脑端确认账号，防止看到 `userCode` 的人抢先批准，把这台电脑接到他自己的账号下，从而能在上面执行命令。后者更严重，因此电脑端确认不可跳过；无人值守时须以 `--expect-account <accountId>` 事先指定账号，不匹配即失败；
+- `userCode` 为 1 位 Cell 路由字符加 8 位随机字符（取自 RFC 8628 建议的 20 个辅音字母，约 34.5 位熵），只能被批准一次。每个账号 10 分钟内最多输错 5 次，来源 IP 另行限流；
+- 待批准的登记尚不属于任何账号，因此只存在受理它的 Cell 的 Redis 中，边缘层按路由字符转发；确认后由该 Cell 调用账号所属 Cell 的 `activateCredential`。Redis 丢失时用户重新配对即可；
+- 激活成功后，向该账号的全部设备推送“新机器已接入”。
+
+**重新配对**：
+
+| Host 上的情况 | 处理 |
+| --- | --- |
+| 没有数据库 | 登记为新 Agent |
+| 有数据库，有密钥（例如被解绑后重新接入） | 生成新密钥，恢复原 Agent；App 明示“将取代现有机器” |
+| 有数据库，没有密钥（换机、从备份恢复） | 同上，且 Host 无法证明本地数据是最新的，因此按 §5.3 灾备恢复引导启动：轮换 `eventLogId`，未完成任务等用户确认 |
+| 数据库属于其他账号 | 拒绝，返回 `AGENT_OWNED_BY_OTHER_ACCOUNT` |
+
+#### 4. 云端托管：一次性启动授权
+云端实例没有人在旁边批准，由编排方授权。编排方以服务身份调用网关：访问令牌的验证方式与北向相同（JWT/JWKS），但使用**独立的签发方与受众**，且只能操作 `host_mode = 'cloud_managed'` 的 Agent。未配置编排方时，这组接口不启用。
+
+1. **每次启动、唤醒、迁移或从快照恢复，编排方都先调用** `POST /v1/agents/{agentId}/launches`，声明 `launchId`、`previousInstance`（`terminated` 或 `unknown`）与 `dataOrigin`（`same_volume` 或 `restored_backup`）；
+2. 网关在一个事务中**立即使旧密钥失效**、递增 `authority_epoch`、断开旧连接，并返回一次性 `launchGrant`（256 位随机数，10 分钟有效）。网关只保存其哈希；同一 Agent 只有最近一次授权有效；
+3. 编排方通过不进入快照的通道（实例元数据服务等）把 `launchGrant` 交给新实例。实例在内存中生成新密钥，以 `POST /v1/agent-launches/redeem` 兑换，网关执行 `activateCredential`。同一公钥重复兑换返回相同结果，不同公钥兑换已用过的授权则被拒绝；
+4. `dataOrigin = 'restored_backup'` 时，Host 按 §5.3 灾备恢复引导启动。
+
+| 场景 | 为什么安全 |
+| --- | --- |
+| **休眠后唤醒** | 每次唤醒都是一次新启动，使用新密钥，休眠前的密钥已失效 |
+| **迁移** | 先使旧实例失效，再让新实例接入，中间短暂离线；指令在信箱中等待 |
+| **从磁盘快照恢复，或同一快照启动多个实例** | 密钥不在磁盘上，只有拿到最新 `launchGrant` 的实例能接入 |
+| **从内存快照恢复** | 内存会连同密钥和进程标识一起复制。因此做内存快照前，编排方必须先让 Host 进入挂起准备：停止认领副作用、放弃租约、清除内存与 tmpfs 中的密钥。恢复后的进程只能重新领取授权。不支持对未做准备的 Host 做内存快照 |
+| **实例内仅 Host 进程崩溃** | 密钥保存在实例的 tmpfs 中，重启后继续使用；tmpfs 也丢失时，由编排方重新启动 |
+
+**旧实例失联但仍在运行时**，网关无法远程停掉它，只能拒绝它连接。因此：
+- `cloud_managed` 的 Host 只在租约有效期内认领新的外部副作用。租约 `60s`，由 `SOUTH_PING` 续期，不写 SQL 或 Redis。`SOUTH_PING` 以 `ackedPongNonce` 带上网关最近收到的 `SOUTH_PONG` 的 `nonce`，Host 以自己发出那次 `SOUTH_PONG` 的单调时刻起算，因此网络延迟只会缩短租约。租约过期后停止认领，已在运行的任务照常落盘；
+- 网关只为 `30s` 内复核过凭证的连接续租（见第 6 点的传播上界）。Pod 连不上控制面时停止续租，云端 Agent 随之暂停新任务；这是防止双跑的代价；
+- `previousInstance = 'unknown'` 时，新授权在 `90s`（传播上界 `30s` + 租约 `60s`）后才能兑换，期间返回可重试的 `PREVIOUS_LEASE_ACTIVE`，`terminated` 时立即可兑换。编排方对 `terminated` 的真实性负责；
+- `local_hosted` 不受此限制：Mac 断网后仍应继续执行本机任务，它也没有编排方会启动第二个实例。
+
+#### 5. 连接握手：网关出题，Host 签名
+Control 与 Data 两条连接使用同一套握手，**取代 v6.0 的 HMAC 拨号票据**：
+
+1. WebSocket 建立后，网关先发 `SOUTH_CHALLENGE { nonce }`（256 位随机数，只存在这条连接的内存中）；
+2. Host 在 `SOUTH_HELLO` / `DATA_HELLO` 中带上 `proof`：以当前私钥签名的 JWS，头部 `typ = "starlink-south-proof+jwt"`、`kid = credentialId`，正文为 `{ aud, pool, nonce, agentId, workerBootId }`。`aud` 是 Host 配置中的网关地址，`pool` 为 `control` 或 `forward`；
+3. 网关核对签名、`aud`、`pool` 与 `nonce`，再确认该凭证正是 `active_credential_id`、Agent 未解绑；Data 连接还要求 `workerBootId` 等于当前租约持有者。全部通过后才分配连接代次、登记路由并应答；
+4. `SOUTH_WELCOME` 携带 `authorityEpoch`，Host 将其最大值持久化到 `min_fenced_authority_epoch`，拒绝更小的代次。
+
+- 签名只对这条连接的 `nonce` 有效，截获后无法重放；`aud` 使其他站点骗到的签名对真网关无效。校验不依赖 Host 的系统时钟，也不需要跨 Pod 共享防重放集合或 HMAC 密钥，Data 连接落到任何 Pod 都能独立校验；
+- **身份属于连接**：握手之后的帧不再携带 `agentId` 与 `accountId`，网关一律使用握手得到的身份；
+- 连接地址中的 `?agentId=` 仅供边缘层选择 Cell，不作为身份依据，与 `proof` 不一致时拒绝；
+- 未通过握手的连接：`10s` 内必须完成，首帧不超过 `8KiB`，不登记路由、不写库；升级请求按来源 IP 限流，单租户限流（§9.3）在握手通过后计入；
+- **没有关闭鉴权的开关**。测试与本地开发由 `gateway-testkit` 生成密钥并走同一流程。
+
+**同一把密钥出现在两台机器上**（例如整盘克隆）：凭证相同而 `workerBootId` 不同的新连接到来时，网关先向旧连接发一次 `SOUTH_PING`。`2s` 内没有应答，视为旧进程已退出，由新连接接管并递增 `authority_epoch`；有应答则说明两个进程同时在运行，保留旧连接，以 `AGENT_ALREADY_RUNNING` 拒绝新连接，并提示用户重新配对其中一台。`workerBootId` 相同则是普通断线重连，直接接管，`authority_epoch` 不变。
+
+#### 6. 轮换、解绑与断开
+- **轮换**：Host 先把新私钥持久化为“待生效”，再在已鉴权的 Control 连接上发送新公钥，并用新私钥对本连接的 `nonce` 签名。成功后切换；中途崩溃则重启后先用新密钥连接，返回 `CREDENTIAL_UNKNOWN` 时改用旧密钥。`local_hosted` 默认每 90 天轮换一次；`cloud_managed` 每次启动都换新密钥，无需轮换；
+- **解绑**（`DELETE /v1/agents/{agentId}`，需 `agent.manage`）：置 `revoked = 1` 并清空 `active_credential_id`，其余沿用 §6.3 第 2 条。只有所有者重新配对才能解除 `revoked`，其他代码路径不得将其清零；
+- **传播上界**：失效事件在 Cell 内广播并立即断开连接。广播可能丢失，因此每个 Pod 每 `30s` 批量复核在线连接的 `active_credential_id`，最迟 `30s` 断开；
+- **Host 如何应对断开**：
+
+| 关闭码 | 原因 | Host 的动作 |
+| --- | --- | --- |
+| `4403` | `CREDENTIAL_SUPERSEDED`、`CREDENTIAL_REVOKED`、`CREDENTIAL_UNKNOWN` | 停止重连与认领副作用，保留本地数据。云端实例检查是否有新的 `launchGrant`；本机提示用户重新配对。轮换中的 `CREDENTIAL_UNKNOWN` 按上文先试旧密钥 |
+| `4409` | `AGENT_ALREADY_RUNNING` | 退避重试，并在本机提示 |
+| 其他 | 网络、限流、控制面不可用等 | 按 §9.3 退避重试。**不得把控制面故障报告为凭证无效**，否则一次数据库故障会让全部机器要求重新配对 |
+
+- **Cell 切换**：配对、轮换与解绑和吊销一样，须在跨地域副本持久化后才返回成功（§6.4 第 6 条）。云端启动频繁，不等待跨地域副本，否则任一地域故障都会使实例无法唤醒；代价是有损切换后 `cloud_managed` 的凭证一律失效，由编排方重新启动实例。
+
+#### 7. 与客户端权限的衔接
+北向权限在 `agent.read / agent.write / agent.approve / agent.endpoint` 之外增加 **`agent.manage`**：查看与批准配对、解绑 Agent。它单独成项，因为批准配对决定哪台机器能收到用户的指令。Host 凭证只能用于南向握手，不能换取 `wsTicket` 或访问 `/a/{agentId}/*`；用户令牌也不能用于南向连接。
+
+审计记录登记、批准、激活、轮换、解绑与每次拒绝的原因，只含 `agentId`、`credentialId` 与来源，不含 `userCode`、`launchGrant`、签名与 `nonce`。
+
+#### 8. 防不住什么
+- 攻击者已在用户电脑上取得同一系统用户的权限时，可以直接使用密钥。硬件密钥只能防止密钥被带走；
+- 密钥文件被复制且原机器离线时，攻击者可以接入，直到用户重新配对或解绑。原机器上线后会收到 `4409` 或 `4403` 并提示用户；
+- 编排方被攻破即等于全部云端 Agent 被攻破，但不影响本机托管的 Agent。
+
+**未采用的方案**：① 继续使用 HMAC 拨号票据：仍需另一种凭证去领票，还要在 Pod 间共享密钥与防重放集合，首次连接还多一次往返；② 长期 Bearer 令牌：网关侧存有可冒用的秘密，且会随日志与备份泄露；③ mTLS：TLS 在边缘终结，证书身份须由边缘转述给网关，信任面更大，还要运营一套 CA；④ 在 App 生成长配对码再粘贴到电脑：手机上看到的码难以输入电脑，且无法核对机器身份；⑤ 云端实例跨启动保留同一密钥：密钥会进入快照，无法区分克隆。
 
 ---
 
@@ -1504,8 +1639,9 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
    - Worker 本地由 `WorkerActiveConnectionFence` 单串行点管理活跃连接：切换至新连接 `B(seq=2)` 后，即便 Redis 主从故障切换将目录回滚至仍未关闭的旧连接 `A(seq=1)`，Worker 对落到 `A` 上的新 `FWD_STREAM_OPEN` **100% 拒绝返回 `STALE_ROUTE(activeWorkerConnSeq=2)`** 并立即触发 `B` 重新注册自愈路由，旧连接 `A` 仅排空存量流后退出。
 2. **K8s `terminationGracePeriodSeconds: 105` 四阶段幂等摘流（`PodDrainStateMachine`，`VF8`）**：
    - `preStop` 与 `SIGTERM` 共用幂等 `initiateDrain(nowMs)`（重复触发绝不重置截止时间）：**`0s`** `/healthz` 立即返 `503` 摘除 LB `readiness` 并拒绝一切新 WS 升级与新 `OPEN`；**`0~30s`** 按活跃连接分批下发 `SOUTH_DRAIN / FWD_DRAIN(earliestRedialAtMs, spreadMs, hardCloseAtMs)`（`0` 活跃流空闲连接即刻释放）；**`30~75s`** 仅服务存量流；**`75~90s`** 对未完结残余流显式发 `DRAIN_DEADLINE`、关闭全部 Socket 并执行 CAS 注销，留足 **`15~30s`** 安全余量早于 K8s `105s` `SIGKILL`。
-3. **BYOM 加密挑战拨号票据与 `Agent Endpoint` 安全红线（`T19 / B8 / B17 / B25 / VF9`）**：
-   - **一次性 `HMAC-SHA256` 挑战票据（`ByomSecurityGate`）**：票据签名绑定服务端凭据推导的 `(accountId, agentId, targetClusterId, pool, challengeNonce, expiresAtMs)`，单次核销的 `consumedChallenges` 防重放集独立于可回滚路由目录；**严禁客户端请求头/参数指定内网 Pod IP 或任意拨号目标**（`ARBITRARY_TARGET_FORBIDDEN` 防 SSRF），**严禁跨租户复用同一 Worker 隧道开流**（`AUTH_FORBIDDEN`），安全审计日志强制剥离一切密钥、原始票据、命令正文、终端输入输出与文件块；
+3. **南向身份与 `Agent Endpoint` 安全红线（`T19 / B8 / B17 / B25 / VF9`）**：
+   - **南向身份（v6.2 起见 §6.6）**：Control 与 Data 连接都由 Host 用登记过的私钥签名网关下发的一次性 `nonce`，账号由登记记录得出。v6.0 代码中的 `HMAC-SHA256` 拨号票据由此取代；
+   - **开流门禁（`ByomSecurityGate`）**：**严禁客户端请求头/参数指定内网 Pod IP 或任意拨号目标**（`ARBITRARY_TARGET_FORBIDDEN` 防 SSRF），**严禁跨租户复用同一 Worker 隧道开流**（`AUTH_FORBIDDEN`），安全审计日志强制剥离一切密钥、原始票据、命令正文、终端输入输出与文件块；
    - **一期 `Agent Endpoint`（`/a/{agentId}/{subpath}`）禁 HTML 防同源 XSS + 未鉴权前置拦截**：未授权/越权/SSRF 请求在唤醒按需 `Forward` 隧道**之前**即 `403` 拦截（攻击者无法借无效请求唤醒闲置机器）；POSIX 路径归一化拦截 `..`，上游返回 `text/html` 或 `application/xhtml+xml` 一律拦截返 `406 HTML_REQUIRES_PREVIEW_ORIGIN` 并强制 `Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`；Host 侧 ACP `fs/read_text_file` 与 `fs/write_text_file` 强制 `fs.realpathSync` 工作区沙箱校验（`B25`）。
 
 ---
@@ -1545,9 +1681,10 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 | 29 | 网关 `SIGKILL` 崩溃未来得及清路由表；百万心跳打爆 Redis 写入；或 Redis 主从切换把路由从 `B` 回滚到仍存活的旧连接 `A`（`A -> B -> A` 双活脑裂） | `(clusterId, gatewayId, bootId, connId)` 四元组 + 网关进程独立 `(gatewayId, bootId)` 租约（心跳 **`0` 次 Redis 写**）；Worker `WorkerActiveConnectionFence` 单串行点拒收 `A` 上 `100%` 新 `OPEN(STALE_ROUTE)` 并触发 `B` 自愈覆盖路由 | `VF5, VF6` |
 | 30 | NAT 静默丢包导致 `Control WSS` 半开黑洞，Host `ws.send` 写入死内核缓冲区即提前推进 `published_pts` 与 `push_outbox.dispatched=1` 永久吞掉手机锁屏审批通知 | `SOUTH_WELCOME` 后才挂载监听器 + `deferPublicationAck: true`（仅收到网关 `SOUTH_PUB_ACK` 才推进水位）+ 双向 `20s ± 10%` `SOUTH_PING/PONG` 满 2 次丢 `Pong` 强断半开连接并自动重连补发 | `B32, VF7, VF10` |
 | 31 | K8s 滚动升级时 `preStop` 与 `SIGTERM` 重复重置截止时间，或瞬间踢断所有长连接引发重连尖峰与在途流大面积报错 | `105s` 四阶段幂等 `PodDrainStateMachine`（`0s` 摘除 `readiness` 拒新流 → `0~30s` 分批 `DRAIN` 抖动迁移 → `30~75s` 排空存量流 → `75~90s` `DRAIN_DEADLINE` 收尾早于 `105s` `SIGKILL`） | `VF8` |
-| 32 | 恶意租户在共享或伪造南向连接上注入跨账号 `SOUTH_COMMITTED_BATCH / PushSignal / DATA_OUTPUT_CHUNK`、重放拨号票据、传内网 Pod IP 探测 SSRF、或借 ACP `fs/*` 软链逃逸工作区 | 南向全帧会话身份硬绑定（`1008 AUTH_FORBIDDEN`）+ `ByomSecurityGate` 一次性 `HMAC-SHA256` `challengeNonce` 票据与内网目标拦截（零敏感日志）+ ACP `fs.realpathSync` 沙箱与 `maxPayload` 防爆帧 | `B8, B17, B24, B25, VF9, VF10` |
+| 32 | 恶意租户在共享或伪造南向连接上注入跨账号 `SOUTH_COMMITTED_BATCH / PushSignal / DATA_OUTPUT_CHUNK`、重放拨号票据、传内网 Pod IP 探测 SSRF、或借 ACP `fs/*` 软链逃逸工作区 | 南向全帧会话身份硬绑定（`1008 AUTH_FORBIDDEN`）+ Host 密钥签名握手（§6.6，v6.0 代码为 HMAC 票据）与 `ByomSecurityGate` 内网目标拦截（零敏感日志）+ ACP `fs.realpathSync` 沙箱与 `maxPayload` 防爆帧 | `B8, B17, B24, B25, VF9, VF10` |
 | 33 | 某会话的一条指令迟迟无应答，按整台 Agent 排队使其他会话的“停止”一起等待；或为提速让停止无条件插队，结果停止先于目标提交到达而失效 | 定序域收窄到会话；停止只等待自己的目标 `turn.submit`，并使用专用在途名额；审批不得越过更早的停止 | `T134–T138` |
 | 34 | 网关已答复“已受理”后集群故障，备 Cell 用空信箱接管，指令滞留；旧 Cell 恢复后又重复派发；有损恢复让已撤回的任务复活 | 信箱属于账号并跨可用区同步持久化后才答复受理；`mailbox_epoch` 围栏旧 Cell；有损恢复出的任务一律待用户确认，客户端凭原 `clientCommandId` 补投 | `T139–T143` |
+| 35 | Host 自报账号即可冒充 Agent；云端实例从快照克隆后带着同一把密钥同时接入；攻击者看到配对码后抢先批准，把用户的电脑接到自己账号下 | 账号只由登记记录得出，每条连接都要签名一次性 `nonce`；密钥不进磁盘与快照，每次启动换新密钥并使旧密钥失效；配对须在 App 与电脑两端分别确认 | `T145–T158` |
 
 ---
 
@@ -1669,11 +1806,11 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ---
 
-## 12. 协议一致性验收矩阵（T01–T144）与收敛研发优先级
+## 12. 协议一致性验收矩阵（T01–T158）与收敛研发优先级
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，需随代码一起更新并重跑；`T134–T144` 为新增项，**尚未实现**。
+> **v6.1 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，需随代码一起更新并重跑；`T134–T144` 为 v6.1 新增项，`T145–T158` 为 v6.2 新增项，**均未实现**。`VF9` 与 `VF10` 中的拨号票据用例须在落地 §6.6 时改为签名握手。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |
@@ -1821,6 +1958,20 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T142** | **地域级有损切换：指令已在旧地域执行、已被另一设备撤回、尚未复制到备地域三种情况，原设备在线并触发补投** | 已执行者凭 Host 回执返回 `committed` 且零重跑；其余两种均进入待确认，用户确认前启动数为 `0`；同一 `clientCommandId` 不产生重复任务 |
 | **T143** | **吊销凭据返回成功后立即发生地域级有损切换** | 备地域仍拒绝该凭据；`authority_epoch` 不低于 Host 已见过的最大值 |
 | **T144** | **仅提供路由列、把正文替换为不透明字节后运行 `mailboxPredecessors` 与信箱状态机** | 定序、过期、撤回与切换结果和明文时完全一致，证明信箱正文静态加密后（§6.5），这些操作都无需解密 |
+| **T145** | **直连网关并自报他人的 `accountId` / `agentId`，或使用未登记的密钥** | 握手前不分配连接代次、不登记路由、不写库；以 `4403` 关闭 |
+| **T146** | **截获一次合法 `proof` 后，在另一条连接、另一个 `pool` 或另一个 `aud` 下使用** | 全部拒绝 |
+| **T147** | **Host 系统时钟快或慢 24 小时；Data 连接落到与 Control 不同的 Pod** | 握手均成功，结果不依赖 Host 时钟或 Pod 间共享状态 |
+| **T148** | **已登录用户向不存在的 `agentId` 提交指令，或申请其租约** | 返回 `AGENT_NOT_FOUND`，`agent_registry` 零新增行 |
+| **T149** | **攻击者抢先用自己的账号批准他人电脑上的 `userCode`** | 电脑端显示攻击者的账号；用户不确认，或与 `--expect-account` 不符时，不激活凭证，该电脑收到 `0` 条指令 |
+| **T150** | **配对确认、启动授权兑换与轮换分别在网关提交后丢失应答，随后重试或重启** | 结果与首次相同，至多一把有效密钥，Host 不会失去接入能力 |
+| **T151** | **本机有数据库但无密钥时重新配对；数据库属于其他账号时配对** | 前者恢复原 `agentId` 并轮换 `eventLogId`，未完成任务待确认；后者返回 `AGENT_OWNED_BY_OTHER_ACCOUNT` |
+| **T152** | **从同一磁盘快照启动两个云端实例，只有一个拿到最新 `launchGrant`；另测两者持同一授权** | 只有一个能接入；另一个被拒绝，启动任务数为 `0` |
+| **T153** | **做过挂起准备的 Host 从内存快照恢复，恢复前编排方已签发新启动授权** | 恢复后的进程没有可用密钥与租约，兑换新授权后才能认领副作用 |
+| **T154** | **旧云端实例与网关断开但仍在运行，编排方以 `previousInstance = 'unknown'` 启动新实例** | 旧实例最迟 `90s` 停止认领副作用，新实例在此之后才能兑换；即使失效广播丢失、`SOUTH_PING` 延迟到达，两者认领窗口也不重叠 |
+| **T155** | **两台机器持同一密钥先后接入，旧进程分别处于存活与已退出两种状态** | 存活时新连接收到 `AGENT_ALREADY_RUNNING` 且旧连接不受影响；已退出时新连接接管且 `authority_epoch` 递增 |
+| **T156** | **解绑 Agent 或更换密钥时，Cell 内失效广播丢失** | 持旧凭证的连接最迟 `30s` 断开；Host 收到 `4403` 后不再重连，本地数据保留 |
+| **T157** | **控制面数据库不可用时 Host 重连** | 以可重试错误关闭，Host 退避重试，不清除密钥、不要求重新配对 |
+| **T158** | **缺少 `agent.manage` 的用户令牌批准配对；用户令牌调用启动接口；编排方令牌操作 `local_hosted` Agent；Host 凭证换取 `wsTicket`** | 全部拒绝，且无状态变化 |
 
 ### 12.2 `Effect v4` 真多进程 + `Starlink-Forward` 故障注入与异步对抗实测矩阵（`@starlink/workspace` 实测全绿）
 
@@ -1858,6 +2009,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 - **收敛分期实施路线（可立即迁入主仓进入 Stage-1 生产工程落地）**：
   - **P0（已具备完整可执行参考实现，直接迁入正式包接 MySQL/PG + Redis + `uWebSockets.js`）**：`gateway-contracts` + `tunnel-forward`（`1+0` 按需单飞、`N/R` 退避、四级流控、四元组目录、`SOUTH_PUB_ACK`、`105s` 摘流、`ByomSecurityGate`）+ `agent-host-runtime`（14 表 SQLite WAL `EventSink` + `T3EffectAcpProvider` 通用标准 ACP v1/v2 引擎适配）+ `gateway-client-runtime`（Schema `410` `RowStore` + `150ms` 竞速重连）+ `gateway-testkit`（`S0-1..S0-4` + `VF1–VF10` + `B1–B32`）；
     - **P0 增补（v6.1）**：先落地 §6.2 的会话定序与停止/审批快车道（`T134–T138`、`T144`），并让客户端、网关共用同一个 `mailboxPredecessors`；信箱正文静态加密与解密权限收敛（§6.5）；
+    - **P0 增补（v6.2）**：落地 §6.6。先做密钥握手与本机配对（`T145–T151`、`T155–T158`），再做云端启动授权（`T152–T154`）。在此之前，网关的南向端口不得暴露到公网；
   - **P1（多集群 K8s 与真机弱网验收）**：先落地 §6.4 的信箱归属与切换（`T139–T143`），再开放多集群部署；国内/国际 K8s `Home Cell + Edge` 部署、`tc/netem` 真实丢包限速压测、APNs/FCM 真机锁屏审批推送闭环；
   - **P2（带宽与体验进阶）**：Wire `IdTable` 压缩开启、iOS `ActivityKit` 灵动岛聚合、`Stable Launcher` 自升级独立守护；
   - **P3（远期商业化扩展）**：跨实例共享块存储条件写自动迁移、`Cloud Read-Only Replica` 只读历史漫游副本。
