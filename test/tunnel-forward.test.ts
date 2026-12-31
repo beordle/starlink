@@ -836,7 +836,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
       );
 
       // Freeze `Control WSS` into a silent half-open TCP blackhole BEFORE Host commits an approval card + push signal:
-      gw.setSouthControlBlackholeForAgentForTest("ag-forward", true);
+      gw.blackholeSouthControlSocketForAgentForTest("ag-forward");
 
       host.kernel.consumeMailboxCommand({
         clientCommandId: "cmd-ho-turn",
@@ -881,12 +881,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         "publishedPts MUST NOT advance without SOUTH_PUB_ACK!",
       );
 
-      // Bidirectional `SOUTH_PING` misses 2 Pongs (~140ms) and terminates the dead half-open socket;
-      // lift blackhole so Host's auto-reconnect reaches healthy Gateway and replays unacked batch + push!
-      setTimeout(() => {
-        gw.setSouthControlBlackholeForAgentForTest("ag-forward", false);
-      }, 170);
-
+      // 网关连续两次收不到 Pong 就终止这条半开连接；宿主机自动重连到新连接，补发未确认的批次与推送。
       await waitForCondition(
         "half-open recovery delivers push & advances publishedPts via SOUTH_PUB_ACK",
         () => ({

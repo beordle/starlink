@@ -553,9 +553,8 @@ test("T155：同一把密钥在两处运行时保留先到的；先到的已失�
   assert.equal(epochOf(), epoch);
   assert.ok(onlySocket(gw) === firstWs);
 
-  gw.setSouthControlBlackholeForAgentForTest("ag-twin", true);
+  gw.blackholeSouthControlSocketForAgentForTest("ag-twin");
   const second = await start();
-  gw.setSouthControlBlackholeForAgentForTest("ag-twin", false);
   assert.equal(epochOf(), epoch + 1);
   // 旧进程若其实还活着，会得到提示而不是把新进程挤下线。
   await waitForCondition("old process told", () => firstNotices, (n) => n.includes("AGENT_ALREADY_RUNNING"));

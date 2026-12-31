@@ -154,7 +154,8 @@ export interface LiveGatewayServerHandle {
   ) => ReturnType<StatelessAgentGateway["revokeAgentCredential"]>;
   readonly terminateNorthboundSocketsForAccountForTest: (accountId: string) => number;
   readonly blackholeNorthboundSocketsForAccountForTest: (accountId: string) => number;
-  readonly setSouthControlBlackholeForAgentForTest: (agentId: string, blackholed: boolean) => void;
+  /** 让该 Agent 当前这条控制连接半开：宿主机发来的帧全部丢失、心跳得不到应答，直到被判死。新连接不受影响。 */
+  readonly blackholeSouthControlSocketForAgentForTest: (agentId: string) => void;
   readonly sendRawCorruptFrameToAccountForTest: (accountId: string, rawText: string) => number;
   readonly debugSouthControlClients: () => ReadonlySet<WebSocket>;
   readonly debugSouthDataClients: () => ReadonlySet<WebSocket>;
@@ -227,7 +228,7 @@ export async function startLiveGatewayServer(opts: {
   const forwardPoolsByAgent = new Map<string, OnDemandForwardPool<ForwardTunnel>>();
   const northboundSocketsByAccount = new Map<string, Set<WebSocket>>();
   const blackholedNorthboundSockets = new WeakSet<WebSocket>();
-  const blackholedSouthControlAgents = new Set<string>();
+  const blackholedSouthControlSockets = new WeakSet<WebSocket>();
   let nextSouthRpcSeq = 1;
   let nextSouthConnSeq = 1;
 
@@ -758,7 +759,7 @@ export async function startLiveGatewayServer(opts: {
       southHeartbeatIntervalMs > 0
         ? setInterval(() => {
             if (ws.readyState !== ws.OPEN) return;
-            if (blackholedSouthControlAgents.has(agentId)) {
+            if (blackholedSouthControlSockets.has(ws)) {
               // Simulated half-open TCP blackhole (`VF10`): probe fires into blackhole & counts missed Pong!
               const step = heartbeat.stepProbeTick();
               if (step.status === "dead_half_open") {
@@ -816,7 +817,7 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
 
-      if (blackholedSouthControlAgents.has(session.agentId)) {
+      if (blackholedSouthControlSockets.has(ws)) {
         // Simulated half-open TCP blackhole (`VF10`): packets sent by Host never reach Gateway application layer!
         return;
       }
@@ -1553,12 +1554,10 @@ export async function startLiveGatewayServer(opts: {
       }
       return count;
     },
-    setSouthControlBlackholeForAgentForTest: (agentId, blackholed) => {
-      if (blackholed) {
-        blackholedSouthControlAgents.add(agentId);
-      } else {
-        blackholedSouthControlAgents.delete(agentId);
-      }
+    blackholeSouthControlSocketForAgentForTest: (agentId) => {
+      const session = controlSessions.get(agentId);
+      if (!session) throw new Error(`NO_CONTROL_SESSION: ${agentId}`);
+      blackholedSouthControlSockets.add(session.ws);
     },
     sendRawCorruptFrameToAccountForTest: (accountId, rawText) => {
       const set = northboundSocketsByAccount.get(accountId);
