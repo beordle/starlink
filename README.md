@@ -37,6 +37,6 @@ SDK 通过 `accessToken: () => Promise<string>` 向应用索取令牌，拨号�
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发 (4/4) + 鉴权 (7/7) -> 31/31 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 包边界 (2/2) + 连接 Supervisor (5/5) + 信箱派发与定序 (12/12) + 客户端发件箱 (2/2) + 鉴权 (7/7) -> 41/41 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 ```

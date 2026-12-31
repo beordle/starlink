@@ -25,6 +25,11 @@ import {
   type RunPromptDetailView,
   type TimelineItemView,
 } from "@starlink/gateway-contracts/contracts";
+import {
+  mailboxPredecessors,
+  targetRunIdOf,
+  type MailboxRoute,
+} from "@starlink/gateway-contracts";
 
 /** 发件箱冲刷所需的网关能力，由连接层实现。 */
 export interface OutboxGatewayPort {
@@ -1366,7 +1371,8 @@ export class GatewayClientRuntime {
     let sent = 0;
     let failedPermanent = 0;
     let expiredLocally = 0;
-    const haltedAgents = new Set<string>();
+    // 本轮未能送达、仍留在发件箱的指令。依赖它们的后序一并留下，其他指令照常发送（规范 §7.4）。
+    const heldByAgent = new Map<string, MailboxRoute[]>();
 
     const flushStartMonotonicSampleMs = this.monotonicClock ? this.monotonicClock() : undefined;
     const baseMonotonicMs =
@@ -1382,11 +1388,19 @@ export class GatewayClientRuntime {
         continue;
       }
       const agentId = String(r.agent_id);
-      if (haltedAgents.has(agentId)) {
-        // Strict per-agent FIFO: never send seq=2 past a transiently failed or unprovable-age seq=1! (v3.7 P2-3)
-        continue;
-      }
       const kind = String(r.command_kind) as CommandKind;
+      const command = JSON.parse(String(r.payload_json)) as MailboxCommand;
+      const route: MailboxRoute = {
+        seq: Number(r.seq),
+        conversationId: String(r.conversation_id),
+        commandKind: kind,
+        targetRunId: targetRunIdOf(command),
+      };
+      const hold = (): void => {
+        const held = heldByAgent.get(agentId) ?? [];
+        held.push(route);
+        heldByAgent.set(agentId, held);
+      };
       const policy = COMMAND_POLICIES[kind];
       const sameBoot = String(r.enqueued_boot_id ?? "") === this.bootId;
       if (!sameBoot && policy.offlineAllowed && policy.scope === "runAttempt") {
@@ -1399,7 +1413,7 @@ export class GatewayClientRuntime {
       // 1. Same boot: sample `this.monotonicClock()` when `currentMonotonicMs` is omitted; re-sample on every dequeued row.
       // 2. Across reboot (`!sameBoot`), combine all comparable time evidence (`anchoredServerAgeMs`, `serverAgeMs`, `deviceAgeMs`)
       //    using `Math.max` so a slow/rolled-back device clock can NEVER shorten true elapsed age below authoritative Gateway evidence;
-      //    if zero comparable non-negative bounds exist, pause automatic flush for `agentId` (never clamp negative age to `0`).
+      //    if zero comparable non-negative bounds exist, hold the command and its dependents (never clamp negative age to `0`).
       const resolveComparableWallAgeMs = (): {
         elapsedMs: number;
         itemGatewayReceivedAtMs: number | undefined;
@@ -1455,7 +1469,7 @@ export class GatewayClientRuntime {
           bestAgeMs <= policy.ttlMs &&
           bestAgeMs + this.maxClockUncertaintyMs > policy.ttlMs
         ) {
-          // Uncertainty window `[bestAgeMs, bestAgeMs + maxClockUncertaintyMs]` straddles TTL cutoff without anchored server proof -> pause FIFO flush!
+          // Uncertainty window `[bestAgeMs, bestAgeMs + maxClockUncertaintyMs]` straddles TTL cutoff without anchored server proof -> hold it!
           return null;
         }
         return {
@@ -1479,7 +1493,7 @@ export class GatewayClientRuntime {
               : 0;
           const effectiveMonotonicNowMs = baseMonotonicMs + localWaitedDuringFlushMs;
           if (effectiveMonotonicNowMs < rowEnqueuedMonotonicMs) {
-            haltedAgents.add(agentId);
+            hold();
             continue;
           }
           elapsedMs = effectiveMonotonicNowMs - rowEnqueuedMonotonicMs;
@@ -1489,7 +1503,7 @@ export class GatewayClientRuntime {
         } else {
           const wallFallback = resolveComparableWallAgeMs();
           if (!wallFallback) {
-            haltedAgents.add(agentId);
+            hold();
             continue;
           }
           elapsedMs = wallFallback.elapsedMs;
@@ -1498,7 +1512,7 @@ export class GatewayClientRuntime {
       } else {
         const wallAge = resolveComparableWallAgeMs();
         if (!wallAge) {
-          haltedAgents.add(agentId);
+          hold();
           continue;
         }
         elapsedMs = wallAge.elapsedMs;
@@ -1516,7 +1530,10 @@ export class GatewayClientRuntime {
         r.origin_event_log_id === null || r.origin_event_log_id === undefined
           ? null
           : String(r.origin_event_log_id);
-      const command = JSON.parse(String(r.payload_json)) as MailboxCommand;
+      if (mailboxPredecessors(route, heldByAgent.get(agentId) ?? []).length > 0) {
+        hold();
+        continue;
+      }
       try {
         await gateway.submit({
           accountId: this.accountId,
@@ -1538,7 +1555,7 @@ export class GatewayClientRuntime {
             .run(Number(r.seq));
           failedPermanent += 1;
         } else {
-          haltedAgents.add(agentId);
+          hold();
         }
       }
     }

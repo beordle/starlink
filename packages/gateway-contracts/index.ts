@@ -6,6 +6,7 @@
  */
 export * from "./clientAuth.ts";
 export * from "./contracts.ts";
+export * from "./mailboxOrdering.ts";
 export * from "./schema.ts";
 
 import type {

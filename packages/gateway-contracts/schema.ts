@@ -8,7 +8,7 @@
  */
 
 export const AGENT_HOST_SCHEMA_VERSION = 409;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 409;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 410;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 410;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -228,6 +228,7 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
   conversation_id         TEXT NOT NULL DEFAULT '',
   client_command_id       TEXT NOT NULL,
   command_kind            TEXT NOT NULL,
+  target_run_id           TEXT,
   payload_sha256          TEXT NOT NULL DEFAULT '',
   submitted_event_log_id  TEXT,
   dispatched_event_log_id TEXT,
@@ -250,6 +251,9 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
     OR (status IN ('committed', 'cancelled', 'expired', 'indeterminate') AND command_json IS NULL)
   )
 );
+
+CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
+  ON mailbox_commands (agent_id, conversation_id, status, mailbox_seq);
 `.trim();
 
 export const CLIENT_REPLICA_SCHEMA_SQL = `

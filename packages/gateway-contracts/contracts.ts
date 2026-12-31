@@ -16,6 +16,10 @@ export const PROTOCOL_LIMITS = {
   HOT_WINDOW_TOP_CONVERSATIONS: 50,
   COMMAND_OUTPUT_MAX_APPEND_BYTES: 16 * 1024,
   MAILBOX_MAX_COMMAND_BYTES: 16 * 1024,
+  /** 每台 Agent 同时在途的 `ordered` 指令上限（初值，待压测校准）。 */
+  MAILBOX_ORDERED_INFLIGHT_MAX: 8,
+  /** `control` 指令的专用名额，`ordered` 不得占用（初值，待压测校准）。 */
+  MAILBOX_CONTROL_INFLIGHT_RESERVED: 4,
   MAILBOX_REJECTED_TTL_MS: 48 * 3600_000,
   COMMAND_RECEIPT_RETENTION_MS: 30 * 24 * 3600_000,
   WS_TICKET_TTL_MS: 10_000,
@@ -51,50 +55,61 @@ export type CommandKind =
 
 export type CommandPolicy =
   | {
+      readonly lane: "ordered" | "control";
       readonly offlineAllowed: true;
       readonly ttlMs: number;
       readonly scope: "conversation" | "runAttempt";
     }
   | {
+      /** `ordered` 在会话内按提交顺序执行；`control`（停止、审批）使用专用名额，可以越过无关指令。 */
+      readonly lane: "ordered" | "control";
       readonly offlineAllowed: false;
       readonly scope: "conversation" | "interaction";
     };
 
 export const COMMAND_POLICIES = {
   "turn.submit": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "turn.interrupt": {
+    lane: "control",
     offlineAllowed: true,
     ttlMs: 15 * 60_000, // 15-minute short TTL prevents day-old offline Stop from ambushing woken tasks (T44)
     scope: "runAttempt",
   },
   "conversation.create": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "conversation.markRead": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "conversation.updateMeta": {
+    lane: "ordered",
     offlineAllowed: true,
     ttlMs: 7 * 24 * 3600_000,
     scope: "conversation",
   },
   "interaction.resolve": {
+    lane: "control",
     offlineAllowed: false,
     scope: "interaction",
   },
   "conversation.resumeQueue": {
+    lane: "ordered",
     offlineAllowed: false,
     scope: "conversation",
   },
   "conversation.switchProvider": {
+    lane: "ordered",
     offlineAllowed: false,
     scope: "conversation",
   },
@@ -547,6 +562,7 @@ export function isTerminalMailboxStatus(status: MailboxLedgerStatus): boolean {
 
 export type MailboxTransitionRuleId =
   | "enqueue_offline_pending"
+  | "enqueue_online_blocked"
   | "preregister_online_claimed"
   | "claim_open_batch"
   | "demote_transport_unconfirmed"
@@ -592,6 +608,15 @@ export const MAILBOX_SETTLEMENT_TRANSITIONS: readonly MailboxSettlementTransitio
     to: "pending",
     commandJsonRule: "not_null",
     authority: "Gateway clock & COMMAND_POLICIES",
+  },
+  {
+    ruleId: "enqueue_online_blocked",
+    fromStatuses: ["(new_online)"],
+    pathGuard: "offline_allowed",
+    trigger: "submitMailboxCommand (Agent online, predecessors unsettled or lane slots exhausted)",
+    to: "pending",
+    commandJsonRule: "not_null",
+    authority: "Gateway mailboxPredecessors + lane slots",
   },
   {
     ruleId: "preregister_online_claimed",

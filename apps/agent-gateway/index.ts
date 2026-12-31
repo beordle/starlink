@@ -5,7 +5,7 @@
  * 10s one-time `wsTicket` `GETDEL`) with:
  * - `POST /v1/ws-tickets` (Bearer access token) -> issues short-lived single-use `wsTicket`
  * - `WS /northbound?ticket=...` -> Client multiplexed RPCs + real-time `NOTIFY_DATA` / `MAILBOX_UPDATED`
- * - `WS /southbound/control` -> Agent Control WSS (async `Semaphore(1)` FIFO Mailbox drain, online approvals,
+ * - `WS /southbound/control` -> Agent Control WSS (per-conversation Mailbox ordering, online approvals,
  *   disconnect -> `dispatched_unconfirmed` reconciliation)
  * - `WS /southbound/data` -> Physically isolated Agent Data WSS (`OUTPUT_STREAM_FRAME` bypass streaming,
  *   zero head-of-line blocking against Control WSS!)
@@ -19,8 +19,10 @@ import { WebSocketServer, type WebSocket } from "ws";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Scope from "effect/Scope";
 
 import {
   PROTOCOL_LIMITS,
@@ -380,32 +382,35 @@ export async function startLiveGatewayServer(opts: {
       return { hostEventLogId: res.hostEventLogId, result: res.result as T };
     });
 
-  const dispatcher = makeMailboxDispatcher({
-    ledger: kernel,
-    leaseMs: onlineLeaseMs,
-    hosts: {
-      activeConnection: (agentId) => {
-        const session = controlSessions.get(agentId);
-        return session && session.handle.active && session.ws.readyState === session.ws.OPEN
-          ? session.handle
-          : null;
+  const dispatcherScope = await runtime.runPromise(Scope.make());
+  const dispatcher = await runtime.runPromise(
+    makeMailboxDispatcher({
+      ledger: kernel,
+      leaseMs: onlineLeaseMs,
+      hosts: {
+        activeConnection: (agentId) => {
+          const session = controlSessions.get(agentId);
+          return session && session.handle.active && session.ws.readyState === session.ws.OPEN
+            ? session.handle
+            : null;
+        },
+        consume: (connection, request) =>
+          callRemoteHostRpc<MailboxConsumeOutcome>(
+            connection.agentId,
+            connection.accountId,
+            "host.consumeMailboxCommand",
+            { ...request },
+          ).pipe(Effect.map(({ result }) => result)),
+        reconcile: (connection, request) =>
+          callRemoteHostRpc<{ readonly status: CommandReceiptStatus }>(
+            connection.agentId,
+            connection.accountId,
+            "host.reconcileOrCloseEligibility",
+            { ...request },
+          ).pipe(Effect.map(({ result }) => result.status)),
       },
-      consume: (connection, request) =>
-        callRemoteHostRpc<MailboxConsumeOutcome>(
-          connection.agentId,
-          connection.accountId,
-          "host.consumeMailboxCommand",
-          { ...request },
-        ).pipe(Effect.map(({ result }) => result)),
-      reconcile: (connection, request) =>
-        callRemoteHostRpc<{ readonly status: CommandReceiptStatus }>(
-          connection.agentId,
-          connection.accountId,
-          "host.reconcileOrCloseEligibility",
-          { ...request },
-        ).pipe(Effect.map(({ result }) => result.status)),
-    },
-  });
+    }).pipe(Scope.provide(dispatcherScope)),
+  );
 
   // HTTP Server + WebSocket Upgrade Router (`B24` `maxPayload` DoS bounds enforced at WS framing layer):
   const wssNorthbound = new WebSocketServer({
@@ -1124,6 +1129,8 @@ export async function startLiveGatewayServer(opts: {
                   msg.params.agentId,
                   msg.params.clientCommandId,
                 );
+                // 撤回可能让同会话的后序就绪。
+                yield* dispatcher.dispatchReady(msg.params.agentId);
                 return { cancelled };
               }
 
@@ -1324,10 +1331,7 @@ export async function startLiveGatewayServer(opts: {
             };
             sendJson(ws, welcome);
 
-            // Immediately drain any offline queued Durable Mailbox commands (`.catch` prevents unhandled rejection on shutdown)!
-            void runtime
-              .runPromise(Effect.exit(dispatcher.drain(frame.agentId)))
-              .catch(() => {});
+            void runtime.runPromise(dispatcher.dispatchReady(frame.agentId)).catch(() => {});
             return;
           }
 
@@ -1859,6 +1863,7 @@ export async function startLiveGatewayServer(opts: {
       for (const ws of wssSouthControl.clients) ws.terminate();
       for (const ws of wssSouthData.clients) ws.terminate();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await runtime.runPromise(Scope.close(dispatcherScope, Exit.void));
       await runtime.dispose();
       try {
         db.close();

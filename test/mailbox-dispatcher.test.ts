@@ -2,10 +2,16 @@
  * 信箱派发路径的确定性测试：真实账本（内存 SQLite）+ 可控的 Host 端口。
  */
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import type * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
 import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
@@ -15,6 +21,8 @@ import {
   type ReconcileCommandRequest,
 } from "@starlink/agent-gateway/mailboxDispatcher";
 import {
+  GATEWAY_CONTROL_SCHEMA_SQL,
+  PROTOCOL_LIMITS,
   ProtocolInvariantError,
   type CommandReceiptStatus,
   type MailboxCommand,
@@ -25,8 +33,11 @@ const ACCOUNT = "acc-1";
 const AGENT = "ag-1";
 const LEASE_MS = 30_000;
 
-function setup() {
-  const ledger = new StatelessAgentGateway(undefined, { now: () => 1_000 });
+const setup = Effect.gen(function* () {
+  // 账本与派发器共用一个随 TestClock 前进的时钟，租约到期才能被真实地重演。
+  let nowMs = 1_000;
+  const now = () => nowMs;
+  const ledger = new StatelessAgentGateway(undefined, { now });
   let connection: ReturnType<StatelessAgentGateway["connectAgent"]> | null = null;
   const consumed: ConsumeCommandRequest[] = [];
   const reconciled: ReconcileCommandRequest[] = [];
@@ -36,10 +47,10 @@ function setup() {
     reconcile: (): Effect.Effect<CommandReceiptStatus, ProtocolInvariantError> =>
       Effect.succeed("expired_closed"),
   };
-  const dispatcher = makeMailboxDispatcher({
+  const dispatcher = yield* makeMailboxDispatcher({
     ledger,
     leaseMs: LEASE_MS,
-    now: () => 1_000,
+    now,
     hosts: {
       activeConnection: () => connection,
       consume: (_connection, request) => {
@@ -52,13 +63,21 @@ function setup() {
       },
     },
   });
+  /** 让已就绪的后台派发全部跑完。 */
+  const settle = TestClock.adjust(0);
   return {
     ledger,
     host,
-    consumed,
     reconciled,
-    dispatcher,
-    goOnline: () => {
+    consumed,
+    consumedIds: () => consumed.map((r) => r.clientCommandId),
+    settle,
+    advance: (ms: number) =>
+      Effect.gen(function* () {
+        nowMs += ms;
+        yield* TestClock.adjust(`${ms} millis`);
+      }),
+    goOnline: Effect.suspend(() => {
       connection = ledger.connectAgent({
         agentId: AGENT,
         accountId: ACCOUNT,
@@ -66,7 +85,13 @@ function setup() {
         headPts: 0,
         hasPendingApprovals: false,
       });
-    },
+      return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
+    }),
+    cancel: (clientCommandId: string) =>
+      Effect.suspend(() => {
+        ledger.cancelMailboxCommand(ACCOUNT, AGENT, clientCommandId);
+        return Effect.andThen(dispatcher.dispatchReady(AGENT), settle);
+      }),
     submit: (clientCommandId: string, command: MailboxCommand) =>
       dispatcher.submit({
         accountId: ACCOUNT,
@@ -84,7 +109,24 @@ function setup() {
       return out.found ? out.status : out.reason;
     },
   };
-}
+});
+
+/** 让指定指令的派发停住，直到测试放行。 */
+const holdable = (s: Effect.Success<typeof setup>) => {
+  const gates = new Map<string, Deferred.Deferred<MailboxConsumeOutcome, ProtocolInvariantError>>();
+  s.host.consume = (req) => {
+    const gate = gates.get(req.clientCommandId);
+    return gate ? Deferred.await(gate) : Effect.succeed({ outcome: "committed" });
+  };
+  return {
+    hold: (id: string) => void gates.set(id, Deferred.makeUnsafe()),
+    release: (id: string) => {
+      const gate = gates.get(id)!;
+      gates.delete(id);
+      return Effect.andThen(Deferred.succeed(gate, { outcome: "committed" }), s.settle);
+    },
+  };
+};
 
 const createConversation = (conversationId: string): MailboxCommand => ({
   kind: "conversation.create",
@@ -102,38 +144,68 @@ const approve = (conversationId: string): MailboxCommand => ({
   expectedItemRevision: 1,
   nowMs: 1_000,
 });
-const run = <A, E>(effect: Effect.Effect<A, E>) =>
-  Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())));
-
-test("离线受理的指令与在线提交发往 Host 的请求形状完全一致", async () => {
-  const s = setup();
-  assert.equal((await run(s.submit("c1", createConversation("cv-1")))).delivery, "accepted_by_mailbox");
-  s.goOnline();
-  assert.deepEqual(await run(s.submit("c2", createConversation("cv-2"))), {
-    delivery: "committed",
-    status: undefined,
-    resolvedItem: undefined,
-  });
-
-  assert.deepEqual(s.consumed.map((r) => r.clientCommandId), ["c1", "c2"]);
-  const shape = ({ clientCommandId: _id, command: _command, ...rest }: ConsumeCommandRequest) => rest;
-  assert.deepEqual(shape(s.consumed[0]!), shape(s.consumed[1]!));
-  assert.equal(s.statusOf("c1"), "committed");
-  assert.equal(s.statusOf("c2"), "committed");
+const submitTurn = (conversationId: string, runId: string): MailboxCommand => ({
+  kind: "turn.submit",
+  conversationId,
+  runId,
+  userItemId: `u-${runId}`,
+  assistantItemId: `a-${runId}`,
+  promptText: runId,
+  nowMs: 1_000,
 });
-
-test("Host 同步拒绝：在线提交者当场得到错误且不留行，已受理的指令保留待对账", async () => {
-  const s = setup();
-  await run(s.submit("offline", createConversation("cv-1")));
-  s.goOnline();
-  s.host.consume = () => Effect.fail(new ProtocolInvariantError("NOPE", "refused", false));
-  await run(s.dispatcher.drain(AGENT));
-  assert.equal(s.statusOf("offline"), "dispatched_unconfirmed");
-
-  const error = await run(Effect.flip(s.submit("online", approve("cv-1"))));
-  assert.equal(error.code, "NOPE");
-  assert.equal(s.statusOf("online"), "absent");
+const stop = (conversationId: string, runId: string): MailboxCommand => ({
+  kind: "turn.interrupt",
+  conversationId,
+  runId,
+  expectedRunAttemptId: null,
+  nowMs: 1_000,
 });
+const run = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) =>
+  Effect.runPromise(Effect.scoped(effect).pipe(Effect.provide(TestClock.layer())));
+
+test("离线受理的指令与在线提交发往 Host 的请求形状完全一致", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setup;
+      const queued = yield* s.submit("c1", createConversation("cv-1"));
+      assert.equal(queued.delivery, "accepted_by_mailbox");
+      yield* s.goOnline;
+      assert.deepEqual(yield* s.submit("c2", createConversation("cv-2")), {
+        delivery: "committed",
+        status: undefined,
+        resolvedItem: undefined,
+      });
+
+      assert.deepEqual(s.consumedIds(), ["c1", "c2"]);
+      const shape = ({ clientCommandId: _id, command: _command, ...rest }: ConsumeCommandRequest) =>
+        rest;
+      assert.deepEqual(shape(s.consumed[0]!), shape(s.consumed[1]!));
+      assert.equal(s.statusOf("c1"), "committed");
+      assert.equal(s.statusOf("c2"), "committed");
+    }),
+  ));
+
+test("Host 同步拒绝：在线提交者当场得到错误且不留行，已受理的指令保留，租约到期后才再试", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setup;
+      yield* s.submit("offline", createConversation("cv-1"));
+      s.host.consume = () => Effect.fail(new ProtocolInvariantError("NOPE", "refused", false));
+      yield* s.goOnline;
+      assert.equal(s.statusOf("offline"), "dispatched_unconfirmed");
+
+      const error = yield* Effect.flip(s.submit("online", approve("cv-1")));
+      assert.equal((error as ProtocolInvariantError).code, "NOPE");
+      assert.equal(s.statusOf("online"), "absent");
+
+      assert.deepEqual(s.consumedIds(), ["offline", "online"]);
+      s.host.consume = () => Effect.succeed({ outcome: "committed" });
+      yield* s.advance(LEASE_MS / 2);
+      assert.equal(s.statusOf("offline"), "dispatched_unconfirmed");
+      yield* s.advance(LEASE_MS);
+      assert.equal(s.statusOf("offline"), "committed");
+    }),
+  ));
 
 test("在线提交超时：先向 Host 封口再答复，结果以 Host 回执为准", async () => {
   for (const [receipt, status] of [
@@ -141,31 +213,267 @@ test("在线提交超时：先向 Host 封口再答复，结果以 Host 回执�
     ["committed", "committed"],
     ["indeterminate_closed", "indeterminate"],
   ] as const) {
-    const s = setup();
-    s.goOnline();
-    s.host.consume = () => Effect.never;
-    s.host.reconcile = () => Effect.succeed(receipt);
     await run(
       Effect.gen(function* () {
+        const s = yield* setup;
+        yield* s.goOnline;
+        s.host.consume = () => Effect.never;
+        s.host.reconcile = () => Effect.succeed(receipt);
         const pending = yield* Effect.forkChild(Effect.exit(s.submit("ap", approve("cv-1"))));
-        yield* TestClock.adjust(`${LEASE_MS} millis`);
+        yield* s.advance(LEASE_MS);
         const exit = yield* Fiber.join(pending);
         assert.equal(exit._tag, receipt === "committed" ? "Success" : "Failure");
+        assert.equal(s.reconciled.length, 1);
+        assert.equal(s.statusOf("ap"), status);
       }),
     );
-    assert.equal(s.reconciled.length, 1);
-    assert.equal(s.statusOf("ap"), status);
   }
 });
 
-test("Host 已封口的存量指令按回执结算，不会反复重发", async () => {
-  const s = setup();
-  await run(s.submit("c1", createConversation("cv-1")));
-  s.goOnline();
-  s.host.consume = () =>
-    Effect.fail(new ProtocolInvariantError("COMMAND_COMMIT_ELIGIBILITY_CLOSED", "closed", false));
-  await run(s.dispatcher.drain(AGENT));
-  await run(s.dispatcher.drain(AGENT));
-  assert.equal(s.consumed.length, 1);
-  assert.equal(s.statusOf("c1"), "expired");
+test("Host 已封口的存量指令按回执结算，不会反复重发", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setup;
+      yield* s.submit("c1", createConversation("cv-1"));
+      s.host.consume = () =>
+        Effect.fail(
+          new ProtocolInvariantError("COMMAND_COMMIT_ELIGIBILITY_CLOSED", "closed", false),
+        );
+      yield* s.goOnline;
+      yield* s.advance(LEASE_MS * 3);
+      assert.equal(s.consumed.length, 1);
+      assert.equal(s.statusOf("c1"), "expired");
+    }),
+  ));
+
+test("T134：会话 A 的指令无人应答时，会话 B 的停止立即送达", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setup;
+      const h = holdable(s);
+      yield* s.goOnline;
+      h.hold("a");
+      yield* Effect.forkChild(Effect.exit(s.submit("a", submitTurn("cv-a", "ra"))));
+      yield* s.settle;
+      assert.equal((yield* s.submit("stop-b", stop("cv-b", "rb"))).delivery, "committed");
+      assert.equal(s.statusOf("a"), "claimed");
+      yield* s.advance(LEASE_MS);
+      assert.equal(s.statusOf("a"), "expired");
+    }),
+  ));
+
+test("T135：停止等到目标提交结清才派发，在线、同批离线、中途换连接都成立", () =>
+  run(
+    Effect.gen(function* () {
+      const online = yield* setup;
+      const h = holdable(online);
+      yield* online.goOnline;
+      h.hold("run");
+      yield* Effect.forkChild(Effect.exit(online.submit("run", submitTurn("cv", "r"))));
+      yield* online.settle;
+      // 不占住调用方：停止入箱等待，提交结清后自动派发。
+      assert.equal((yield* online.submit("stop", stop("cv", "r"))).delivery, "accepted_by_mailbox");
+      // 停止别的任务不受影响。
+      assert.equal((yield* online.submit("other", stop("cv", "r0"))).delivery, "committed");
+      assert.deepEqual(online.consumedIds(), ["run", "other"]);
+
+      // 换连接：旧租约立即作废，先重新派发提交，再派发停止。
+      yield* online.goOnline;
+      assert.deepEqual(online.consumedIds(), ["run", "other", "run"]);
+      yield* h.release("run");
+      assert.deepEqual(online.consumedIds(), ["run", "other", "run", "stop"]);
+
+      const offline = yield* setup;
+      yield* offline.submit("run", submitTurn("cv", "r"));
+      yield* offline.submit("stop", stop("cv", "r"));
+      yield* offline.goOnline;
+      assert.deepEqual(offline.consumedIds(), ["run", "stop"]);
+    }),
+  ));
+
+test("T136：批准不得越过更早的停止；停止可以越过更早的批准", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setup;
+      const h = holdable(s);
+      yield* s.goOnline;
+      h.hold("stop");
+      yield* Effect.forkChild(Effect.exit(s.submit("stop", stop("cv", "r"))));
+      yield* s.settle;
+      const error = (yield* Effect.flip(s.submit("ok", approve("cv")))) as ProtocolInvariantError;
+      assert.equal(error.code, "MAILBOX_PREDECESSOR_PENDING");
+      assert.equal(error.retryable, true);
+      assert.equal(s.statusOf("ok"), "absent");
+      yield* h.release("stop");
+      assert.equal((yield* s.submit("ok2", approve("cv"))).delivery, "committed");
+
+      h.hold("ok3");
+      yield* Effect.forkChild(Effect.exit(s.submit("ok3", approve("cv"))));
+      yield* s.settle;
+      assert.equal((yield* s.submit("stop2", stop("cv", "r"))).delivery, "committed");
+    }),
+  ));
+
+test("T137：普通名额占满时，停止与审批仍立即送达；多出的任务可撤回，名额释放后按序派发", () =>
+  run(
+    Effect.gen(function* () {
+      const max = PROTOCOL_LIMITS.MAILBOX_ORDERED_INFLIGHT_MAX;
+      const s = yield* setup;
+      const h = holdable(s);
+      yield* s.goOnline;
+      for (let i = 0; i < max; i++) {
+        h.hold(`t${i}`);
+        yield* Effect.forkChild(Effect.exit(s.submit(`t${i}`, submitTurn(`cv-${i}`, `r${i}`))));
+      }
+      yield* s.settle;
+      for (const id of ["w1", "w2", "w3"]) {
+        const res = yield* s.submit(id, submitTurn(`cv-${id}`, id));
+        assert.equal(res.delivery, "accepted_by_mailbox");
+        assert.equal(s.statusOf(id), "pending");
+      }
+      assert.equal((yield* s.submit("stop", stop("cv-x", "rx"))).delivery, "committed");
+      assert.equal((yield* s.submit("ok", approve("cv-y"))).delivery, "committed");
+
+      yield* s.cancel("w1");
+      assert.equal(s.statusOf("w1"), "cancelled");
+      h.hold("w2");
+      yield* h.release("t3");
+      assert.equal(s.statusOf("w2"), "claimed");
+      assert.equal(s.statusOf("w3"), "pending");
+    }),
+  ));
+
+test("撤回同会话的前序后，后序立即就绪", () =>
+  run(
+    Effect.gen(function* () {
+      const s = yield* setup;
+      const h = holdable(s);
+      yield* s.goOnline;
+      h.hold("first");
+      yield* Effect.forkChild(Effect.exit(s.submit("first", submitTurn("cv", "r1"))));
+      yield* s.settle;
+      yield* s.submit("second", submitTurn("cv", "r2"));
+      yield* s.submit("stop-second", stop("cv", "r2"));
+      assert.equal(s.statusOf("stop-second"), "pending");
+      yield* s.cancel("second");
+      assert.equal(s.statusOf("stop-second"), "committed");
+    }),
+  ));
+
+test("T138：两个网关进程共用账本时，序号唯一、同会话至多一条在途、不重复认领", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "amg-t138-"));
+  const open = () => new StatelessAgentGateway(new DatabaseSync(path.join(dir, "gw.sqlite")));
+  const pods = [open(), open()];
+  try {
+    const seqs = new Set<number>();
+    for (let i = 0; i < 20; i++) {
+      const res = pods[i % 2]!.enqueueMailboxCommand({
+        accountId: ACCOUNT,
+        agentId: AGENT,
+        clientCommandId: `c${i}`,
+        submittedEventLogId: null,
+        command: submitTurn(`cv-${i % 3}`, `r${i}`),
+      });
+      assert.ok(res.delivery === "accepted_by_mailbox");
+      seqs.add(res.mailboxSeq);
+    }
+    assert.deepEqual([...seqs], Array.from({ length: 20 }, (_, i) => i + 1));
+
+    const handles = pods.map((pod) =>
+      pod.connectAgent({
+        agentId: AGENT,
+        accountId: ACCOUNT,
+        eventLogId: "log-1",
+        headPts: 0,
+        hasPendingApprovals: false,
+      }),
+    );
+    // 较新的连接先认领，旧连接随后不得抢走仍在租约内的行。
+    const newer = handles[0]!.connectionGeneration > handles[1]!.connectionGeneration ? 0 : 1;
+    const first = pods[newer]!.claimMailboxBatch(handles[newer]!, LEASE_MS).entries;
+    const second = pods[1 - newer]!.claimMailboxBatch(handles[1 - newer]!, LEASE_MS).entries;
+    assert.deepEqual(first.map((e) => e.mailboxSeq), [1, 2, 3]);
+    assert.deepEqual(second, []);
+  } finally {
+    for (const pod of pods) pod.controlDb.close();
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test("T144：只有路由列、没有正文时，认领顺序与明文时一致", () => {
+  const claimOrder = (opaque: boolean) => {
+    const ledger = new StatelessAgentGateway();
+    const commands: MailboxCommand[] = [
+      createConversation("cv-1"),
+      submitTurn("cv-1", "r1"),
+      stop("cv-1", "r1"),
+      submitTurn("cv-2", "r2"),
+      stop("cv-2", "r9"),
+    ];
+    commands.forEach((command, i) =>
+      ledger.enqueueMailboxCommand({
+        accountId: ACCOUNT,
+        agentId: AGENT,
+        clientCommandId: `c${i + 1}`,
+        submittedEventLogId: null,
+        command,
+      }),
+    );
+    if (opaque) ledger.controlDb.exec(`UPDATE mailbox_commands SET command_json = '"opaque"'`);
+    const handle = ledger.connectAgent({
+      agentId: AGENT,
+      accountId: ACCOUNT,
+      eventLogId: "log-1",
+      headPts: 0,
+      hasPendingApprovals: false,
+    });
+    const rounds: number[][] = [];
+    for (;;) {
+      const { claim, entries } = ledger.claimMailboxBatch(handle, LEASE_MS);
+      if (entries.length === 0) return rounds;
+      rounds.push(entries.map((e) => e.mailboxSeq));
+      for (const { mailboxSeq } of entries) {
+        ledger.settleMailboxByClaim({
+          agentId: AGENT,
+          mailboxSeq,
+          expectedClaim: claim,
+          transition: { kind: "outcome", outcome: { outcome: "committed" } },
+          nowMs: 0,
+          strictClaimMatch: true,
+        });
+      }
+    }
+  };
+  assert.deepEqual(claimOrder(false), [[1, 4, 5], [2], [3]]);
+  assert.deepEqual(claimOrder(true), claimOrder(false));
+});
+
+test("旧版账本升级后，存量指令仍按“先提交、后停止”派发", () => {
+  const db = new DatabaseSync(":memory:");
+  // 409 版的表结构：没有 target_run_id 列和定序索引。
+  db.exec(
+    GATEWAY_CONTROL_SCHEMA_SQL.replace(/^\s*target_run_id.*\n/m, "").replace(/CREATE INDEX[^;]*;/, ""),
+  );
+  db.exec("PRAGMA user_version = 409");
+  db.exec(`INSERT INTO agent_registry (agent_id, owner_account_id) VALUES ('${AGENT}', '${ACCOUNT}')`);
+  const insert = db.prepare(
+    `INSERT INTO mailbox_commands
+     (agent_id, mailbox_seq, account_id, conversation_id, client_command_id, command_kind, command_json, command_expires_at_ms, tombstone_expires_at_ms)
+     VALUES (?, ?, ?, 'cv', ?, ?, ?, 9e15, 9e15)`,
+  );
+  [submitTurn("cv", "r"), stop("cv", "r"), stop("cv", "r0")].forEach((command, i) =>
+    insert.run(AGENT, i + 1, ACCOUNT, `c${i}`, command.kind, JSON.stringify(command)),
+  );
+  const ledger = new StatelessAgentGateway(db);
+  const handle = ledger.connectAgent({
+    agentId: AGENT,
+    accountId: ACCOUNT,
+    eventLogId: "log-1",
+    headPts: 0,
+    hasPendingApprovals: false,
+  });
+  assert.deepEqual(
+    ledger.claimMailboxBatch(handle, LEASE_MS).entries.map((e) => e.mailboxSeq),
+    [1, 3],
+  );
 });
