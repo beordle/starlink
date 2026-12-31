@@ -5,45 +5,22 @@ import {
   CLIENT_REPLICA_SCHEMA_VERSION,
 } from "@starlink/gateway-contracts/schema";
 import {
-  COMMAND_POLICIES,
-  PROTOCOL_LIMITS,
   ProtocolInvariantError,
-  computeCommandExecutionBudget,
-  computeCommandPayloadSha256,
-  assertRoutingIdentifierBounds,
   validateCompleteExpectedRecoveryScope,
   type ChatListSortTuple,
-  type CommandKind,
   type ConversationFolder,
   type ConversationSummaryView,
   type EventCompatibility,
   type ExpectedRecoveryScope,
   type GetDifferenceResponse,
-  type MailboxCommand,
   type PtsCommitBatch,
   type RenderedApprovalTarget,
   type RunPromptDetailView,
   type TimelineItemView,
 } from "@starlink/gateway-contracts/contracts";
-import {
-  mailboxPredecessors,
-  targetRunIdOf,
-  type MailboxRoute,
-} from "@starlink/gateway-contracts";
 
-/** 发件箱冲刷所需的网关能力，由连接层实现。 */
-export interface OutboxGatewayPort {
-  readonly authoritativeNowMs: () => number | undefined;
-  readonly submit: (input: {
-    readonly accountId: string;
-    readonly agentId: string;
-    readonly clientCommandId: string;
-    readonly submittedEventLogId: string | null;
-    readonly command: MailboxCommand;
-    readonly gatewayReceivedAtMs: number | undefined;
-    readonly clientElapsedMs: number;
-  }) => Promise<unknown>;
-}
+/** 从这一版起，缓存行自带可信来源；更早的库升级时须把旧行作废。 */
+const ROW_PROVENANCE_SCHEMA_VERSION = 410;
 
 export type ApprovalCommandQueryResult =
   | TimelineItemView
@@ -98,8 +75,7 @@ export class ClientDatabaseRegistry {
  * - `local_conversations` & `local_timeline_items` write ONLY `row_json` (plus local cache staleness metadata),
  *   deriving all B-Tree indexed columns via SQLite `GENERATED ALWAYS AS (json_extract(row_json, ...)) VIRTUAL`
  *   so sort/revision columns can NEVER drift from `row_json`!
- * - `local_pending_commands` enforces `COMMAND_POLICIES[command_kind].ttlMs` via client local monotonic elapsed time
- *   so a stale offline `turn.interrupt` queued while the phone had no signal expires locally after 15m (T44)!
+ * - `local_pending_commands` 只在这里建表和迁移，读写归 `outboxStore.ts`。
  */
 export class GatewayClientRuntime {
   readonly env: string;
@@ -111,7 +87,6 @@ export class GatewayClientRuntime {
   private shellLiveAgents = new Set<string>();
   private readonly monotonicClock?: () => number;
   private readonly wallClock?: () => number;
-  private readonly maxClockUncertaintyMs: number;
   private lastServerClockAnchor: { serverMs: number; monotonicMs: number } | null = null;
   public hasAuthoritativeSync = false;
 
@@ -123,7 +98,6 @@ export class GatewayClientRuntime {
     bootId?: string;
     monotonicClock?: () => number;
     wallClock?: () => number;
-    maxClockUncertaintyMs?: number;
   }) {
     this.env = opts.env;
     this.accountId = opts.accountId;
@@ -133,7 +107,6 @@ export class GatewayClientRuntime {
     this.bootId = opts.bootId ?? `boot_${opts.deviceId}_ephemeral_${randomUUID()}`;
     this.monotonicClock = opts.monotonicClock;
     this.wallClock = opts.wallClock;
-    this.maxClockUncertaintyMs = Math.max(0, opts.maxClockUncertaintyMs ?? 0);
     this.db = opts.registry.openForScope(opts.env, opts.accountId);
     this.initSchema();
   }
@@ -210,7 +183,7 @@ export class GatewayClientRuntime {
       // `BEFORE INSERT / BEFORE UPDATE` SQLite triggers (`CLIENT_ROW_SOURCE_REQUIRED`).
       if (
         (hadLegacyConvTable || hadLegacyItemTable) &&
-        (existingVersion < CLIENT_REPLICA_SCHEMA_VERSION ||
+        (existingVersion < ROW_PROVENANCE_SCHEMA_VERSION ||
           !existingConvCols.has("synced_event_log_id") ||
           !existingItemCols.has("synced_event_log_id"))
       ) {
@@ -283,6 +256,13 @@ export class GatewayClientRuntime {
             "ALTER TABLE local_pending_commands ADD COLUMN enqueued_server_clock_ms INTEGER",
           );
         }
+        if (!pendingCols.has("attempted")) {
+          this.db.exec(
+            `ALTER TABLE local_pending_commands ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE local_pending_commands ADD COLUMN reject_code TEXT;
+             ALTER TABLE local_pending_commands ADD COLUMN reject_message TEXT;`,
+          );
+        }
       }
 
       this.db.exec(`PRAGMA user_version = ${CLIENT_REPLICA_SCHEMA_VERSION}`);
@@ -293,7 +273,8 @@ export class GatewayClientRuntime {
     }
   }
 
-  private estimateEnqueuedServerClockMs(): number | null {
+  /** 按最近一次权威应答与单调时钟推算的服务端时刻。 */
+  estimateServerNowMs(): number | null {
     if (!this.lastServerClockAnchor || !this.monotonicClock) {
       return null;
     }
@@ -1259,307 +1240,6 @@ export class GatewayClientRuntime {
       interactionId: item.payload.interactionId,
       expectedItemRevision: Number(row.item_revision),
     };
-  }
-
-  enqueueOfflineCommand(input: {
-    agentId: string;
-    clientCommandId: string;
-    command: MailboxCommand;
-    enqueuedMonotonicMs?: number;
-    originEventLogId?: string | null;
-  }): void {
-    const policy = COMMAND_POLICIES[input.command.kind];
-    if (!policy.offlineAllowed) {
-      throw new ProtocolInvariantError(
-        "OFFLINE_COMMAND_KIND_FORBIDDEN",
-        `${input.command.kind} cannot enter local offline outbox`,
-        false,
-      );
-    }
-    assertRoutingIdentifierBounds("accountId", this.accountId);
-    assertRoutingIdentifierBounds("agentId", input.agentId);
-    assertRoutingIdentifierBounds("clientCommandId", input.clientCommandId);
-    assertRoutingIdentifierBounds("conversationId", input.command.conversationId);
-    if (input.command.kind === "turn.submit") {
-      assertRoutingIdentifierBounds("runId", input.command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-      assertRoutingIdentifierBounds("userItemId", input.command.userItemId);
-      assertRoutingIdentifierBounds("assistantItemId", input.command.assistantItemId);
-    } else if (input.command.kind === "turn.interrupt") {
-      assertRoutingIdentifierBounds("runId", input.command.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-    } else if (
-      input.command.kind === "conversation.create" &&
-      input.command.providerInstanceId !== undefined
-    ) {
-      assertRoutingIdentifierBounds("providerInstanceId", input.command.providerInstanceId);
-    }
-    const serializedCmd = JSON.stringify(input.command);
-    if (Buffer.byteLength(serializedCmd, "utf8") > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
-      throw new ProtocolInvariantError("MAILBOX_COMMAND_TOO_LARGE", "Exceeds 16KiB", false);
-    }
-    // v4.4 Probe A + v4.5 Probe D Fix:
-    // 1. Freeze the user's observed `origin_event_log_id` at intent-creation time (never overwritten by subsequent `syncAgent`).
-    // 2. Sample `this.monotonicClock()` when `enqueuedMonotonicMs` is omitted (preserving explicit `0` as a valid timestamp, and storing `NULL` if no monotonic clock exists).
-    const frozenOriginEventLogId =
-      input.originEventLogId !== undefined
-        ? input.originEventLogId
-        : this.getCursor(input.agentId).eventLogId;
-    const resolvedEnqueuedMonotonicMs: number | null =
-      input.enqueuedMonotonicMs !== undefined
-        ? input.enqueuedMonotonicMs
-        : this.monotonicClock
-          ? this.monotonicClock()
-          : null;
-    const estimatedServerClockMs = this.estimateEnqueuedServerClockMs();
-    this.db
-      .prepare(
-        `INSERT INTO local_pending_commands
-         (account_id, agent_id, client_command_id, conversation_id, command_kind, origin_event_log_id, enqueued_boot_id, enqueued_monotonic_ms, enqueued_wall_clock_ms, enqueued_server_clock_ms, payload_json, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')`,
-      )
-      .run(
-        this.accountId,
-        input.agentId,
-        input.clientCommandId,
-        input.command.conversationId,
-        input.command.kind,
-        frozenOriginEventLogId,
-        this.bootId,
-        resolvedEnqueuedMonotonicMs,
-        input.command.nowMs,
-        estimatedServerClockMs,
-        JSON.stringify(input.command),
-      );
-  }
-
-  enqueueOfflineTurnSubmit(input: {
-    agentId: string;
-    clientCommandId: string;
-    conversationId: string;
-    runId: string;
-    userItemId: string;
-    assistantItemId: string;
-    promptText: string;
-    nowMs: number;
-    enqueuedMonotonicMs?: number;
-  }): void {
-    this.enqueueOfflineCommand({
-      agentId: input.agentId,
-      clientCommandId: input.clientCommandId,
-      enqueuedMonotonicMs: input.enqueuedMonotonicMs,
-      command: {
-        kind: "turn.submit",
-        conversationId: input.conversationId,
-        runId: input.runId,
-        userItemId: input.userItemId,
-        assistantItemId: input.assistantItemId,
-        promptText: input.promptText,
-        nowMs: input.nowMs,
-      },
-    });
-  }
-
-  async flushPendingCommands(
-    gateway: OutboxGatewayPort,
-    currentMonotonicMs?: number,
-    gatewayReceivedAtMs?: number,
-  ): Promise<{ sent: number; failedPermanent: number; expiredLocally: number }> {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM local_pending_commands WHERE status = 'queued' ORDER BY seq ASC",
-      )
-      .all() as Record<string, unknown>[];
-    let sent = 0;
-    let failedPermanent = 0;
-    let expiredLocally = 0;
-    // 本轮未能送达、仍留在发件箱的指令。依赖它们的后序一并留下，其他指令照常发送（规范 §7.4）。
-    const heldByAgent = new Map<string, MailboxRoute[]>();
-
-    const flushStartMonotonicSampleMs = this.monotonicClock ? this.monotonicClock() : undefined;
-    const baseMonotonicMs =
-      currentMonotonicMs !== undefined ? currentMonotonicMs : flushStartMonotonicSampleMs;
-    const flushStartWallSampleMs = this.wallClock ? this.wallClock() : undefined;
-
-    for (const r of rows) {
-      if (String(r.account_id) !== this.accountId) {
-        this.db
-          .prepare("UPDATE local_pending_commands SET status = 'failed_permanent' WHERE seq = ?")
-          .run(Number(r.seq));
-        failedPermanent += 1;
-        continue;
-      }
-      const agentId = String(r.agent_id);
-      const kind = String(r.command_kind) as CommandKind;
-      const command = JSON.parse(String(r.payload_json)) as MailboxCommand;
-      const route: MailboxRoute = {
-        seq: Number(r.seq),
-        conversationId: String(r.conversation_id),
-        commandKind: kind,
-        targetRunId: targetRunIdOf(command),
-      };
-      const hold = (): void => {
-        const held = heldByAgent.get(agentId) ?? [];
-        held.push(route);
-        heldByAgent.set(agentId, held);
-      };
-      const policy = COMMAND_POLICIES[kind];
-      const sameBoot = String(r.enqueued_boot_id ?? "") === this.bootId;
-      if (!sameBoot && policy.offlineAllowed && policy.scope === "runAttempt") {
-        this.db.prepare("DELETE FROM local_pending_commands WHERE seq = ?").run(Number(r.seq));
-        expiredLocally += 1;
-        continue;
-      }
-
-      // v4.6 Conservative Cross-Reboot Time Evidence (`valid | expired | unprovable -> halt`, Probes D & E):
-      // 1. Same boot: sample `this.monotonicClock()` when `currentMonotonicMs` is omitted; re-sample on every dequeued row.
-      // 2. Across reboot (`!sameBoot`), combine all comparable time evidence (`anchoredServerAgeMs`, `serverAgeMs`, `deviceAgeMs`)
-      //    using `Math.max` so a slow/rolled-back device clock can NEVER shorten true elapsed age below authoritative Gateway evidence;
-      //    if zero comparable non-negative bounds exist, hold the command and its dependents (never clamp negative age to `0`).
-      const resolveComparableWallAgeMs = (): {
-        elapsedMs: number;
-        itemGatewayReceivedAtMs: number | undefined;
-      } | null => {
-        const enqueuedWallMs = Number(r.enqueued_wall_clock_ms ?? 0);
-        const enqueuedServerMs =
-          r.enqueued_server_clock_ms === null || r.enqueued_server_clock_ms === undefined
-            ? null
-            : Number(r.enqueued_server_clock_ms);
-        if (enqueuedWallMs <= 0 && (enqueuedServerMs === null || enqueuedServerMs <= 0)) {
-          return null;
-        }
-        const localWallWaitedMs =
-          flushStartWallSampleMs !== undefined && this.wallClock
-            ? Math.max(0, this.wallClock() - flushStartWallSampleMs)
-            : 0;
-        const effectiveServerNowMs =
-          gatewayReceivedAtMs !== undefined
-            ? gatewayReceivedAtMs + localWallWaitedMs
-            : gateway.authoritativeNowMs();
-        const candidateAges: number[] = [];
-        // v4.8 Probe C Fix: Explicit `gatewayReceivedAtMs` ONLY substitutes the server-clock sample (`effectiveServerNowMs`);
-        // both explicit and implicit calls MUST evaluate the exact same candidate evidence set!
-        const deviceNowMs = this.wallClock ? this.wallClock() : undefined;
-        if (deviceNowMs !== undefined && enqueuedWallMs > 0 && deviceNowMs >= enqueuedWallMs) {
-          candidateAges.push(deviceNowMs - enqueuedWallMs);
-        }
-        if (effectiveServerNowMs !== undefined) {
-          if (
-            enqueuedServerMs !== null &&
-            enqueuedServerMs > 0 &&
-            effectiveServerNowMs >= enqueuedServerMs
-          ) {
-            candidateAges.push(effectiveServerNowMs - enqueuedServerMs);
-          }
-          if (enqueuedWallMs > 0 && effectiveServerNowMs >= enqueuedWallMs) {
-            candidateAges.push(effectiveServerNowMs - enqueuedWallMs);
-          }
-        }
-        if (candidateAges.length === 0) {
-          return null;
-        }
-        const bestAgeMs = Math.max(...candidateAges);
-        const hasAnchoredServerProof =
-          effectiveServerNowMs !== undefined &&
-          enqueuedServerMs !== null &&
-          enqueuedServerMs > 0 &&
-          effectiveServerNowMs >= enqueuedServerMs;
-        if (
-          !hasAnchoredServerProof &&
-          this.maxClockUncertaintyMs > 0 &&
-          policy.offlineAllowed &&
-          bestAgeMs <= policy.ttlMs &&
-          bestAgeMs + this.maxClockUncertaintyMs > policy.ttlMs
-        ) {
-          // Uncertainty window `[bestAgeMs, bestAgeMs + maxClockUncertaintyMs]` straddles TTL cutoff without anchored server proof -> hold it!
-          return null;
-        }
-        return {
-          elapsedMs: bestAgeMs,
-          itemGatewayReceivedAtMs:
-            gatewayReceivedAtMs !== undefined ? gatewayReceivedAtMs + localWallWaitedMs : undefined,
-        };
-      };
-
-      let elapsedMs: number;
-      let itemGatewayReceivedAtMs = gatewayReceivedAtMs;
-      if (sameBoot) {
-        const rowEnqueuedMonotonicMs =
-          r.enqueued_monotonic_ms === null || r.enqueued_monotonic_ms === undefined
-            ? null
-            : Number(r.enqueued_monotonic_ms);
-        if (rowEnqueuedMonotonicMs !== null && baseMonotonicMs !== undefined) {
-          const localWaitedDuringFlushMs =
-            flushStartMonotonicSampleMs !== undefined && this.monotonicClock
-              ? Math.max(0, this.monotonicClock() - flushStartMonotonicSampleMs)
-              : 0;
-          const effectiveMonotonicNowMs = baseMonotonicMs + localWaitedDuringFlushMs;
-          if (effectiveMonotonicNowMs < rowEnqueuedMonotonicMs) {
-            hold();
-            continue;
-          }
-          elapsedMs = effectiveMonotonicNowMs - rowEnqueuedMonotonicMs;
-          if (itemGatewayReceivedAtMs !== undefined) {
-            itemGatewayReceivedAtMs += localWaitedDuringFlushMs;
-          }
-        } else {
-          const wallFallback = resolveComparableWallAgeMs();
-          if (!wallFallback) {
-            hold();
-            continue;
-          }
-          elapsedMs = wallFallback.elapsedMs;
-          itemGatewayReceivedAtMs = wallFallback.itemGatewayReceivedAtMs;
-        }
-      } else {
-        const wallAge = resolveComparableWallAgeMs();
-        if (!wallAge) {
-          hold();
-          continue;
-        }
-        elapsedMs = wallAge.elapsedMs;
-        itemGatewayReceivedAtMs = wallAge.itemGatewayReceivedAtMs;
-      }
-
-      const localBudget = computeCommandExecutionBudget(policy, 0, elapsedMs);
-      if (!policy.offlineAllowed || localBudget.isExpired) {
-        this.db.prepare("DELETE FROM local_pending_commands WHERE seq = ?").run(Number(r.seq));
-        expiredLocally += 1;
-        continue;
-      }
-
-      const frozenSubmittedEventLogId =
-        r.origin_event_log_id === null || r.origin_event_log_id === undefined
-          ? null
-          : String(r.origin_event_log_id);
-      if (mailboxPredecessors(route, heldByAgent.get(agentId) ?? []).length > 0) {
-        hold();
-        continue;
-      }
-      try {
-        await gateway.submit({
-          accountId: this.accountId,
-          agentId,
-          clientCommandId: String(r.client_command_id),
-          submittedEventLogId: frozenSubmittedEventLogId,
-          command,
-          gatewayReceivedAtMs: itemGatewayReceivedAtMs,
-          clientElapsedMs: elapsedMs,
-        });
-        this.db.prepare("DELETE FROM local_pending_commands WHERE seq = ?").run(Number(r.seq));
-        sent += 1;
-      } catch (err) {
-        if (err instanceof ProtocolInvariantError && !err.retryable) {
-          this.db
-            .prepare(
-              "UPDATE local_pending_commands SET status = 'failed_permanent' WHERE seq = ?",
-            )
-            .run(Number(r.seq));
-          failedPermanent += 1;
-        } else {
-          hold();
-        }
-      }
-    }
-    return { sent, failedPermanent, expiredLocally };
   }
 
   listUnifiedConversations(folder = "primary"): ConversationSummaryView[] {

@@ -448,6 +448,13 @@ module mailbox {
     all { s.rows.get(c).status == "absent", s' = submit(s, c) }
   }
 
+  /// 客户端没等到答复，联网后以同一 ID 重发（规范 §7.4）。无论隔了多久、那一条已走到哪一步，
+  /// 重发都不改变任何事；当场拒绝而没有留下记录的，等同于新的提交。
+  action Resend = {
+    nondet c = s.rows.keys().oneOf()
+    all { s.rows.get(c).status != "absent", s' = s }
+  }
+
   /// 撤回只对从未派发的指令有效。
   action Cancel = {
     nondet c = s.rows.keys().oneOf()
@@ -571,7 +578,7 @@ module mailbox {
   }
 
   action step = any {
-    Submit, Cancel, Connect, Disconnect, GatewayCrash, StayOffline,
+    Submit, Resend, Cancel, Connect, Disconnect, GatewayCrash, StayOffline,
     HostHandles, HostHandlesLate, GatewayReceives, Tick,
     Work, CrashWhileWorking, HostCrash,
     TurnStarted, AskApproval, TurnFinished, EarlyStopTimeout, Retry,
