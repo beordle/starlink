@@ -8,11 +8,18 @@
     "test": "node --no-warnings --test ./test/*.test.ts",
     "test:probes": "node --no-warnings ./test/stage0-adversarial-probes.mjs --check"
   },
-  "dependencies": {
-    "@effect/platform-node": "^4.2.3",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "devDependencies": {
     "@types/node": "^24.19.5",
     "@types/ws": "^8.18.2",
     "effect": "^4.2.3",
+    "typescript": "5.9.3",
     "ws": "^8.23.4"
   }
 }

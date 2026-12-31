@@ -19,8 +19,10 @@
 
 ## 一键运行全量验收
 
+需要 Node.js `>= 22.19`。仓库是 npm workspaces：每个包在自己的 `package.json` 声明运行时依赖，根目录只放工具链与跨包测试的依赖。
+
 ```bash
-npm install
+npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
 npm test              # S0-1..S0-4 真三进程 E2E (4/4) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) -> 14/14 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK
