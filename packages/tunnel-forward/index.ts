@@ -7,7 +7,7 @@
  * ARCHITECTURE RULE:
  * - Control plane (`OnDemandForwardPool`, `TunnelBackoffController`, `BidirectionalHeartbeat`,
  *   `PodDrainStateMachine`, `MultiClusterDirectory`) runs on pure `Effect v4` (`Clock`, `Deferred`,
- *   `Semaphore`, `Ref`, `Fiber`) so `TestClock` drives 60s/105s timelines in < 5ms!
+ *   `Ref`, `Fiber`) so `TestClock` drives 60s/105s timelines in < 5ms!
  * - Byte-stream data plane (`FourTierStreamMux.pushChunkSync` & `drainFramesSync`) runs on a
  *   100% synchronous zero-Fiber-allocation `Uint8Array` fast path to eliminate V8/JSC GC jitter!
  */
@@ -17,8 +17,8 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
-import * as Semaphore from "effect/Semaphore";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 
 import {
   ProtocolInvariantError,
@@ -401,42 +401,56 @@ export class LayeredGatewayAdmissionGate {
 // 2. On-Demand Forward Single-Flight Dial Coalescer & 60s±20% Idle Reaper (`VF1`)
 // ============================================================================
 
-export interface ForwardTunnelLease<THandle> {
+interface PooledTunnel<THandle> {
   readonly handle: THandle;
-  readonly releaseStream: Effect.Effect<void>;
+  /** 隧道的唯一 owner；关闭它就是关闭隧道。 */
+  readonly scope: Scope.Closeable;
+  streams: number;
+  /** 闲置到何时可以关闭；使用中为 null。 */
+  idleUntilMs: number | null;
+  reaperRunning: boolean;
 }
 
+interface SharedDial<THandle> {
+  readonly epoch: number;
+  readonly scope: Scope.Closeable;
+  readonly result: Deferred.Deferred<PooledTunnel<THandle>, ProtocolInvariantError>;
+}
+
+/**
+ * 按需建立、多路共用、闲置即关的转发隧道。
+ *
+ * 隧道、拨号和闲置计时都归池自己的 scope 所有，不属于任何一个请求：请求随时可以离开，
+ * 只有最后一个等待者离开时才放弃拨号。状态只在同步代码里转移，因此不需要锁。
+ */
 export class OnDemandForwardPool<THandle> {
-  private readonly stateLock = Semaphore.makeUnsafe(1);
   private readonly backoff: TunnelBackoffController;
-  private readonly dialEffect: (attemptEpoch: number) => Effect.Effect<THandle, ProtocolInvariantError>;
-  private readonly closeHandleEffect: (handle: THandle) => Effect.Effect<void>;
+  private readonly dialEffect: (
+    attemptEpoch: number,
+  ) => Effect.Effect<THandle, ProtocolInvariantError, Scope.Scope>;
   private readonly idleBaseMs: number;
   private readonly rng: () => number;
+  private readonly scope = Scope.makeUnsafe();
 
-  private readyHandle: THandle | null = null;
-  private activeStreams = 0;
+  private closed = false;
+  private ready: PooledTunnel<THandle> | null = null;
+  private dialing: SharedDial<THandle> | null = null;
   private pendingWaiters = 0;
   private dialEpoch = 0;
-  private inFlightDial: {
-    readonly epoch: number;
-    readonly deferred: Deferred.Deferred<THandle, ProtocolInvariantError>;
-    readonly fiber: Fiber.Fiber<void, never>;
-  } | null = null;
-  private idleTimerFiber: Fiber.Fiber<void, never> | null = null;
   public totalDialsStarted = 0;
   public totalIdleCloses = 0;
 
   constructor(opts: {
     readonly backoff: TunnelBackoffController;
-    readonly dial: (attemptEpoch: number) => Effect.Effect<THandle, ProtocolInvariantError>;
-    readonly closeHandle: (handle: THandle) => Effect.Effect<void>;
+    /** 建立一条隧道；关闭方式登记在 `Scope` 里，由池决定何时执行。 */
+    readonly dial: (
+      attemptEpoch: number,
+    ) => Effect.Effect<THandle, ProtocolInvariantError, Scope.Scope>;
     readonly idleBaseMs?: number;
     readonly rng?: () => number;
   }) {
     this.backoff = opts.backoff;
     this.dialEffect = opts.dial;
-    this.closeHandleEffect = opts.closeHandle;
     this.idleBaseMs = opts.idleBaseMs ?? 60_000;
     this.rng = opts.rng ?? Math.random;
   }
@@ -450,285 +464,216 @@ export class OnDemandForwardPool<THandle> {
     readonly totalIdleCloses: number;
   } {
     return {
-      hasReadyHandle: this.readyHandle !== null,
-      activeStreams: this.activeStreams,
+      hasReadyHandle: this.ready !== null,
+      activeStreams: this.ready?.streams ?? 0,
       pendingWaiters: this.pendingWaiters,
-      dialInFlight: this.inFlightDial !== null,
+      dialInFlight: this.dialing !== null,
       totalDialsStarted: this.totalDialsStarted,
       totalIdleCloses: this.totalIdleCloses,
     };
   }
 
-  private computeIdleRetentionMs(): number {
-    // `60s ± 20%` -> `[0.8 * idleBaseMs, 1.2 * idleBaseMs]`
-    const factor = 0.8 + this.rng() * 0.4;
-    return Math.max(10, Math.round(this.idleBaseMs * factor));
-  }
-
-  private scheduleIdleCloseLocked(): Effect.Effect<void> {
-    return Effect.gen({ self: this }, function* () {
-      if (this.idleTimerFiber) {
-        yield* Fiber.interrupt(this.idleTimerFiber);
-        this.idleTimerFiber = null;
-      }
-      if (this.readyHandle === null || this.activeStreams > 0 || this.pendingWaiters > 0) {
-        return;
-      }
-      const sleepMs = this.computeIdleRetentionMs();
-      const targetHandle = this.readyHandle;
-      this.idleTimerFiber = yield* Effect.gen({ self: this }, function* () {
-        yield* Effect.sleep(`${sleepMs} millis`);
-        let toClose: THandle | null = null;
-        yield* this.stateLock.withPermits(1)(
-          Effect.sync(() => {
-            if (
-              this.readyHandle === targetHandle &&
-              this.activeStreams === 0 &&
-              this.pendingWaiters === 0
-            ) {
-              toClose = this.readyHandle;
-              this.readyHandle = null;
-              this.idleTimerFiber = null;
-              this.totalIdleCloses += 1;
-              this.backoff.recordNormalIdleClose();
-            }
-          }),
-        );
-        if (toClose !== null) {
-          yield* this.closeHandleEffect(toClose);
-        }
-      }).pipe(Effect.forkChild);
-    });
-  }
-
+  /** 取用隧道直到调用方的 `Scope` 关闭。 */
   acquireStream(opts: {
     readonly budgetMs: number;
-  }): Effect.Effect<ForwardTunnelLease<THandle>, ProtocolInvariantError> {
-    return Effect.gen({ self: this }, function* () {
-      const enterNowMs = yield* Clock.currentTimeMillis;
-      const deadlineMs = enterNowMs + opts.budgetMs;
+  }): Effect.Effect<THandle, ProtocolInvariantError, Scope.Scope> {
+    // 等待与取用的登记、注销各自成对，只有中间的等待可以被打断。
+    return Effect.uninterruptibleMask((restore) =>
+      Effect.clockWith((clock) => {
+        if (this.closed) return Effect.fail(poolClosed());
+        if (this.ready) return this.lease(this.ready);
 
-      // Step 1: Under lock, either fast-reuse `readyHandle`, join existing `inFlightDial`, or start ONE shared dial!
-      const plan = yield* this.stateLock.withPermits(1)(
-        Effect.gen({ self: this }, function* () {
-          if (this.idleTimerFiber) {
-            yield* Fiber.interrupt(this.idleTimerFiber);
-            this.idleTimerFiber = null;
-          }
-          if (this.readyHandle !== null) {
-            this.activeStreams += 1;
-            return { kind: "reused" as const, handle: this.readyHandle };
-          }
-
-          if (this.inFlightDial !== null) {
-            this.pendingWaiters += 1;
-            return {
-              kind: "joined" as const,
-              deferred: this.inFlightDial.deferred,
-              epoch: this.inFlightDial.epoch,
-            };
-          }
-
-          const nowMs = yield* Clock.currentTimeMillis;
-          const budgetEval = this.backoff.evaluateDemandBudget(nowMs, deadlineMs);
-          if (budgetEval.decision === "retry_later") {
-            return {
-              kind: "busy" as const,
-              retryAfterMs: budgetEval.retryAfterMs,
-            };
-          }
-
-          this.pendingWaiters += 1;
-          const epoch = ++this.dialEpoch;
-          this.totalDialsStarted += 1;
-          const deferred = yield* Deferred.make<THandle, ProtocolInvariantError>();
-          const waitBeforeDialMs = budgetEval.waitMs;
-
-          const dialFiber = yield* Effect.gen({ self: this }, function* () {
-            if (waitBeforeDialMs > 0) {
-              yield* Effect.sleep(`${waitBeforeDialMs} millis`);
-            }
-            // Re-verify epoch & latest cooldown before actually dialing (`Starlink-Forward` §2):
-            const preDialNowMs = yield* Clock.currentTimeMillis;
-            const latestAllowed = this.backoff.state.nextAllowedAtMs;
-            if (latestAllowed > preDialNowMs) {
-              yield* Effect.sleep(`${latestAllowed - preDialNowMs} millis`);
-            }
-
-            const dialExit = yield* Effect.exit(this.dialEffect(epoch));
-            const settleNowMs = yield* Clock.currentTimeMillis;
-
-            yield* this.stateLock.withPermits(1)(
-              Effect.gen({ self: this }, function* () {
-                if (this.inFlightDial?.epoch !== epoch) {
-                  // Stale / cancelled dial generation: clean up late handle if it succeeded!
-                  if (dialExit._tag === "Success") {
-                    yield* this.closeHandleEffect(dialExit.value);
-                  }
-                  return;
-                }
-                this.inFlightDial = null;
-                if (dialExit._tag === "Success") {
-                  if (this.pendingWaiters === 0 && this.activeStreams === 0) {
-                    // All waiters cancelled while dial completed -> release immediately without retaining!
-                    this.backoff.recordNormalIdleClose();
-                    yield* this.closeHandleEffect(dialExit.value);
-                    yield* Deferred.fail(
-                      deferred,
-                      new ProtocolInvariantError("ATTACH_CANCELLED", "All waiters cancelled", false),
-                    );
-                    return;
-                  }
-                  this.readyHandle = dialExit.value;
-                  this.backoff.markReady(settleNowMs);
-                  yield* Deferred.succeed(deferred, dialExit.value);
-                } else {
-                  const err = Cause.squash(dialExit.cause);
-                  const protoErr =
-                    err instanceof ProtocolInvariantError
-                      ? err
-                      : new ProtocolInvariantError("FORWARD_DIAL_FAILED", String(err), true);
-                  if (protoErr.retryable) {
-                    this.backoff.onRetryableFailure(settleNowMs);
-                  }
-                  yield* Deferred.fail(deferred, protoErr);
-                }
-              }),
+        const nowMs = clock.currentTimeMillisUnsafe();
+        let start: Effect.Effect<unknown> = Effect.void;
+        let dial = this.dialing;
+        if (!dial) {
+          const budget = this.backoff.evaluateDemandBudget(nowMs, nowMs + opts.budgetMs);
+          if (budget.decision === "retry_later") {
+            return Effect.fail(
+              new ProtocolInvariantError(
+                "RETRY_LATER",
+                `Forward pool cooling down for ${budget.retryAfterMs}ms (exceeds caller budget)`,
+                true,
+              ),
             );
-          }).pipe(Effect.forkChild);
-
-          this.inFlightDial = { epoch, deferred, fiber: dialFiber };
-          return { kind: "joined" as const, deferred, epoch };
-        }),
-      );
-
-      if (plan.kind === "busy") {
-        return yield* Effect.fail(
-          new ProtocolInvariantError(
-            "RETRY_LATER",
-            `Forward pool cooling down for ${plan.retryAfterMs}ms (exceeds caller budget)`,
-            true,
-          ),
-        );
-      }
-
-      if (plan.kind === "reused") {
-        return this.makeStreamLease(plan.handle);
-      }
-
-      // Wait on shared single-flight `deferred` up to caller's remaining deadline.
-      // CRITICAL (`VF1`): If THIS waiter cancels or times out, only THIS waiter decrements `pendingWaiters`;
-      // the shared `inFlightDial` continues UNLESS `pendingWaiters === 0 && activeStreams === 0`!
-      const nowBeforeWait = yield* Clock.currentTimeMillis;
-      const remainMs = Math.max(1, deadlineMs - nowBeforeWait);
-
-      let promotedToStream = false;
-      return yield* Deferred.await(plan.deferred).pipe(
-        Effect.timeoutOption(`${remainMs} millis`),
-        Effect.flatMap((opt) =>
-          this.stateLock.withPermits(1)(
-            Effect.gen({ self: this }, function* () {
-              this.pendingWaiters = Math.max(0, this.pendingWaiters - 1);
-              if (opt._tag === "None") {
-                if (
-                  this.pendingWaiters === 0 &&
-                  this.activeStreams === 0 &&
-                  this.inFlightDial?.epoch === plan.epoch
-                ) {
-                  const toStop = this.inFlightDial;
-                  this.inFlightDial = null;
-                  yield* Fiber.interrupt(toStop.fiber);
-                } else if (this.pendingWaiters === 0 && this.activeStreams === 0) {
-                  yield* this.scheduleIdleCloseLocked();
-                }
-                return yield* Effect.fail(
-                  new ProtocolInvariantError("ATTACH_DEADLINE_EXCEEDED", "Attach deadline exceeded", true),
-                );
-              }
-              this.activeStreams += 1;
-              promotedToStream = true;
-              return this.makeStreamLease(opt.value);
-            }),
-          ),
-        ),
-        Effect.onInterrupt(() =>
-          this.stateLock.withPermits(1)(
-            Effect.gen({ self: this }, function* () {
-              if (!promotedToStream) {
-                this.pendingWaiters = Math.max(0, this.pendingWaiters - 1);
-                if (
-                  this.pendingWaiters === 0 &&
-                  this.activeStreams === 0 &&
-                  this.inFlightDial?.epoch === plan.epoch
-                ) {
-                  const toStop = this.inFlightDial;
-                  this.inFlightDial = null;
-                  yield* Fiber.interrupt(toStop.fiber);
-                } else if (this.pendingWaiters === 0 && this.activeStreams === 0) {
-                  yield* this.scheduleIdleCloseLocked();
-                }
-              }
-            }),
-          ),
-        ),
-      );
-    });
-  }
-
-  invalidateBrokenTunnel(brokenHandle: THandle, nowMs: number, hint?: BackoffServerHint): Effect.Effect<void> {
-    return this.stateLock.withPermits(1)(
-      Effect.gen({ self: this }, function* () {
-        if (this.readyHandle === brokenHandle) {
-          this.readyHandle = null;
-          if (this.idleTimerFiber) {
-            yield* Fiber.interrupt(this.idleTimerFiber);
-            this.idleTimerFiber = null;
           }
-          this.backoff.onRetryableFailure(nowMs, hint);
-          yield* this.closeHandleEffect(brokenHandle);
+          dial = {
+            epoch: ++this.dialEpoch,
+            scope: Scope.forkUnsafe(this.scope),
+            result: Deferred.makeUnsafe(),
+          };
+          this.dialing = dial;
+          this.totalDialsStarted += 1;
+          start = Effect.forkIn(this.runDial(dial), dial.scope);
         }
+        this.pendingWaiters += 1;
+
+        return start.pipe(
+          Effect.andThen(
+            Effect.exit(
+              restore(
+                Deferred.await(dial.result).pipe(
+                  Effect.timeoutOrElse({
+                    duration: `${Math.max(1, opts.budgetMs)} millis`,
+                    orElse: () =>
+                      Effect.fail(
+                        new ProtocolInvariantError(
+                          "ATTACH_DEADLINE_EXCEEDED",
+                          "Attach deadline exceeded",
+                          true,
+                        ),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+          ),
+          Effect.flatMap((exit) => {
+            this.pendingWaiters -= 1;
+            return exit._tag === "Success"
+              ? this.lease(exit.value)
+              : Effect.andThen(this.settleUnused, Effect.failCause(exit.cause));
+          }),
+        );
       }),
     );
+  }
+
+  /**
+   * 隧道上有不经 `acquireStream` 的流量（宿主机主动上行的输出流）。闲置从最后一次流量算起，
+   * 否则会在任务仍在输出时关掉它正在用的隧道。
+   */
+  noteTraffic(handle: THandle, nowMs: number): void {
+    const tunnel = this.ready;
+    if (tunnel?.handle === handle && tunnel.idleUntilMs !== null) {
+      tunnel.idleUntilMs = nowMs + this.idleRetentionMs();
+    }
+  }
+
+  /** 隧道已断：立即让位给下一次拨号，并计入退避。 */
+  invalidateBrokenTunnel(
+    brokenHandle: THandle,
+    nowMs: number,
+    hint?: BackoffServerHint,
+  ): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      const tunnel = this.ready;
+      if (tunnel?.handle !== brokenHandle) return Effect.void;
+      this.ready = null;
+      this.backoff.onRetryableFailure(nowMs, hint);
+      return Scope.close(tunnel.scope, Exit.void);
+    });
   }
 
   shutdown(): Effect.Effect<void> {
-    return this.stateLock.withPermits(1)(
-      Effect.gen({ self: this }, function* () {
-        if (this.idleTimerFiber) {
-          yield* Fiber.interrupt(this.idleTimerFiber);
-          this.idleTimerFiber = null;
-        }
-        if (this.inFlightDial) {
-          const d = this.inFlightDial;
-          this.inFlightDial = null;
-          yield* Fiber.interrupt(d.fiber);
-        }
-        if (this.readyHandle !== null) {
-          const h = this.readyHandle;
-          this.readyHandle = null;
-          yield* this.closeHandleEffect(h);
-        }
-      }),
+    return Effect.suspend(() => {
+      this.closed = true;
+      this.ready = null;
+      const dial = this.dialing;
+      this.dialing = null;
+      if (dial) Deferred.doneUnsafe(dial.result, Effect.fail(poolClosed()));
+      return Scope.close(this.scope, Exit.void);
+    });
+  }
+
+  /** 拨号一次并把结果交给所有等待者。已被放弃的拨号即使成功，隧道也随 `dial.scope` 关闭。 */
+  private runDial(dial: SharedDial<THandle>): Effect.Effect<void> {
+    const connect = Effect.gen({ self: this }, function* () {
+      // 等待期间冷却时间可能又被推后，所以醒来后要重新核对。
+      while (true) {
+        const waitMs = this.backoff.remainingCooldownMs(yield* Clock.currentTimeMillis);
+        if (waitMs === 0) break;
+        yield* Effect.sleep(`${waitMs} millis`);
+      }
+      return yield* this.dialEffect(dial.epoch).pipe(Scope.provide(dial.scope));
+    });
+    return Effect.exit(connect).pipe(
+      Effect.flatMap((exit) =>
+        Effect.clockWith((clock) => {
+          if (this.dialing !== dial) return Effect.void;
+          this.dialing = null;
+          const nowMs = clock.currentTimeMillisUnsafe();
+          if (exit._tag === "Success") {
+            const tunnel: PooledTunnel<THandle> = {
+              handle: exit.value,
+              scope: dial.scope,
+              streams: 0,
+              idleUntilMs: null,
+              reaperRunning: false,
+            };
+            this.ready = tunnel;
+            this.backoff.markReady(nowMs);
+            Deferred.doneUnsafe(dial.result, Effect.succeed(tunnel));
+            return Effect.void;
+          }
+          const err = Cause.squash(exit.cause);
+          const failure =
+            err instanceof ProtocolInvariantError
+              ? err
+              : new ProtocolInvariantError("FORWARD_DIAL_FAILED", String(err), true);
+          if (failure.retryable) this.backoff.onRetryableFailure(nowMs);
+          Deferred.doneUnsafe(dial.result, Effect.fail(failure));
+          return Scope.close(dial.scope, Exit.void);
+        }),
+      ),
     );
   }
 
-  private makeStreamLease(handle: THandle): ForwardTunnelLease<THandle> {
-    let released = false;
-    return {
-      handle,
-      releaseStream: this.stateLock.withPermits(1)(
-        Effect.gen({ self: this }, function* () {
-          if (released) return;
-          released = true;
-          this.activeStreams = Math.max(0, this.activeStreams - 1);
-          if (this.activeStreams === 0 && this.pendingWaiters === 0) {
-            yield* this.scheduleIdleCloseLocked();
-          }
-        }),
-      ),
-    };
+  private lease(tunnel: PooledTunnel<THandle>): Effect.Effect<THandle, never, Scope.Scope> {
+    tunnel.streams += 1;
+    tunnel.idleUntilMs = null;
+    const release = Effect.suspend(() => {
+      tunnel.streams -= 1;
+      return this.settleUnused;
+    });
+    return Effect.as(
+      Effect.addFinalizer(() => release),
+      tunnel.handle,
+    );
+  }
+
+  /** 最后一个使用者离开之后：放弃进行中的拨号，或开始为现有隧道计闲置时间。 */
+  private readonly settleUnused: Effect.Effect<void> = Effect.clockWith((clock) => {
+    if (this.pendingWaiters > 0) return Effect.void;
+    const dial = this.dialing;
+    if (dial) {
+      this.dialing = null;
+      return Scope.close(dial.scope, Exit.void);
+    }
+    const tunnel = this.ready;
+    if (!tunnel || tunnel.streams > 0) return Effect.void;
+    tunnel.idleUntilMs = clock.currentTimeMillisUnsafe() + this.idleRetentionMs();
+    if (tunnel.reaperRunning) return Effect.void;
+    tunnel.reaperRunning = true;
+    return Effect.asVoid(Effect.forkIn(this.reap(tunnel), this.scope));
+  });
+
+  /** `60s ± 20%`，避免大量隧道同时关闭。 */
+  private idleRetentionMs(): number {
+    return Math.max(10, Math.round(this.idleBaseMs * (0.8 + this.rng() * 0.4)));
+  }
+
+  /** 每条隧道至多一个：睡到闲置期满再核对，期间被重新使用则退出或接着等。 */
+  private reap(tunnel: PooledTunnel<THandle>): Effect.Effect<void> {
+    return Effect.clockWith((clock) => {
+      if (this.ready !== tunnel || tunnel.idleUntilMs === null) {
+        tunnel.reaperRunning = false;
+        return Effect.void;
+      }
+      const leftMs = tunnel.idleUntilMs - clock.currentTimeMillisUnsafe();
+      if (leftMs > 0) {
+        return Effect.andThen(Effect.sleep(`${leftMs} millis`), this.reap(tunnel));
+      }
+      this.ready = null;
+      this.totalIdleCloses += 1;
+      this.backoff.recordNormalIdleClose();
+      return Scope.close(tunnel.scope, Exit.void);
+    });
   }
 }
+
+const poolClosed = (): ProtocolInvariantError =>
+  new ProtocolInvariantError("ATTACH_CANCELLED", "Forward pool is shut down", false);
 
 // ============================================================================
 // 3. Zero-Fiber-Allocation 4-Tier Stream Flow Controller & Ambiguous Replay Guard (`VF4`, `VF5`)
