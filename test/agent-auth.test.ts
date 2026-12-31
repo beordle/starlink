@@ -462,7 +462,7 @@ test("T150：轮换在提交前或提交后中断，重启都能接入", async (
     keyStore.update({ pendingRotation: next });
     const db = new DatabaseSync(dbPath);
     prepareHostDatabase(db);
-    writeHostIdentity(db, { agentId, accountId: ACCOUNT, needsDisasterRecovery: false });
+    writeHostIdentity(db, { agentId, accountId: ACCOUNT, hostMode: "local_hosted", needsDisasterRecovery: false });
     db.close();
     const host = await startAgentHostDaemon({
       ...hostDefaults,

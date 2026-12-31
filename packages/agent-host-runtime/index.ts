@@ -42,12 +42,14 @@ import {
   TunnelBackoffController,
   WorkerActiveConnectionFence,
 } from "@starlink/tunnel-forward";
+import { AuthorityLease } from "./authorityLease.ts";
 import {
   clearDisasterRecoveryFlag,
   prepareHostDatabase,
   readHostIdentity,
 } from "./hostIdentity.ts";
 import {
+  NO_KEYS,
   defaultKeyFilePath,
   generateHostKey,
   makeFileHostKeyStore,
@@ -60,7 +62,10 @@ import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
 export { AgentHostRuntime } from "./kernel.ts";
 export { enrollHost, type EnrollmentPrompt } from "./enroll.ts";
+export { AuthorityLease } from "./authorityLease.ts";
+export { redeemLaunchGrant, runCloudHost, type CloudHostHandle } from "./cloudHost.ts";
 export {
+  NO_KEYS,
   defaultKeyFilePath,
   generateHostKey,
   makeFileHostKeyStore,
@@ -116,6 +121,13 @@ export interface AgentHostDaemonHandle {
   readonly agentId: string;
   /** 凭证被网关判定无效后为真：已停止重连和认领副作用，需要重新配对。 */
   readonly isCredentialRejected: () => boolean;
+  /** 云端托管的宿主机此刻能否认领新的外部副作用；本机托管只取决于凭证。 */
+  readonly canClaimEffects: () => boolean;
+  /**
+   * 仅云端托管。停止认领副作用、放弃租约、清除密钥并断开连接，之后才能做内存快照。
+   * 不可撤销：须以新的启动授权重建守护进程。
+   */
+  readonly prepareForSnapshot: () => Promise<void>;
   readonly kernel: AgentHostRuntime;
   readonly acpProvider: T3EffectAcpProvider | null;
   readonly workerFence: WorkerActiveConnectionFence;
@@ -135,8 +147,12 @@ export async function startAgentHostDaemon(opts: {
   /** 网关对外地址（http/https）；签名以它为受众，因此必须与网关自己的 `publicUrl` 一致。 */
   readonly gatewayUrl: string;
   readonly keyStore?: HostKeyStore;
-  /** 密钥使用多久后自动轮换。 */
+  /** 本机托管的密钥使用多久后自动轮换；云端托管每次启动都换新密钥。 */
   readonly keyMaxAgeMs?: number;
+  /** 云端托管的租约时长；不得长于网关等待旧实例的时间所假定的值。 */
+  readonly authorityLeaseMs?: number;
+  /** 凭证失效或做过快照准备之后调用一次：这个守护进程不会再恢复连接。 */
+  readonly onIdentityEnded?: () => void;
   /** 需要提示用户的南向状态，例如凭证失效或同一凭证已在别处运行。 */
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
   readonly workspaceDir: string;
@@ -184,8 +200,10 @@ export async function startAgentHostDaemon(opts: {
     throw err;
   }
   const { agentId, accountId } = enrollment.identity;
+  const isCloud = enrollment.identity.hostMode === "cloud_managed";
+  const lease = new AuthorityLease({ leaseMs: opts.authorityLeaseMs });
   /** 当前 Control 连接使用的密钥；Data 连接与之相同。 */
-  let sessionKey: HostKey = enrollment.key;
+  let sessionKey: HostKey | null = enrollment.key;
 
   const onDemandDataTunnel = opts.onDemandDataTunnel ?? true;
   const forwardIdleCloseMs = opts.forwardIdleCloseMs ?? 60_000;
@@ -195,6 +213,10 @@ export async function startAgentHostDaemon(opts: {
   const workerWakeQueue = await runtime.runPromise(Queue.unbounded<boolean>());
   let stopping = false;
   let credentialRejected = false;
+  let suspended = false;
+  /** 不再重连，也不再认领副作用。 */
+  const isIdentityEnded = (): boolean => credentialRejected || suspended;
+  const canClaimEffects = (): boolean => !isIdentityEnded() && (!isCloud || lease.isHeld());
 
   const workerFence = new WorkerActiveConnectionFence({});
   const controlBackoff = new TunnelBackoffController({
@@ -242,6 +264,7 @@ export async function startAgentHostDaemon(opts: {
       code: reason,
       message: "Gateway no longer accepts this machine's credential; pair it again to continue",
     });
+    opts.onIdentityEnded?.();
   };
 
   const sendControlFrame = (frame: SouthboundControlHostToGatewayFrame): void => {
@@ -439,7 +462,7 @@ export async function startAgentHostDaemon(opts: {
   const ensureDataWsConnected = (dialOpts?: {
     readonly requestId?: string;
   }): Promise<WebSocket> => {
-    if (stopping || credentialRejected) {
+    if (stopping || isIdentityEnded()) {
       return Promise.reject(new Error("Host stopping or credential rejected"));
     }
     if (dataWs && dataWs.readyState === dataWs.OPEN && dataWsWelcomed) {
@@ -459,6 +482,7 @@ export async function startAgentHostDaemon(opts: {
       handshakeTimer.unref?.();
 
       const answerChallenge = async (nonce: string): Promise<void> => {
+        if (!sessionKey) throw new Error("Credential has been cleared");
         const hello: SouthboundDataFrame = {
           type: "DATA_HELLO",
           proof: await signSouthProof(sessionKey, "forward", nonce),
@@ -530,7 +554,7 @@ export async function startAgentHostDaemon(opts: {
   };
 
   const sendDataFrame = (frame: SouthboundDataFrame): void => {
-    if (stopping || credentialRejected) return;
+    if (stopping || isIdentityEnded()) return;
     if (dataWs && dataWs.readyState === dataWs.OPEN && dataWsWelcomed) {
       dataWs.send(JSON.stringify(frame));
       scheduleDataIdleClose();
@@ -667,7 +691,7 @@ export async function startAgentHostDaemon(opts: {
           Effect.sync(() => {
             const nowMs = Date.now();
             const reaped = kernel.enforceEarlyStopGraceTimeout(nowMs, opts.earlyStopGraceMs);
-            const eff = credentialRejected ? null : kernel.stepEffectWorker(undefined, nowMs);
+            const eff = canClaimEffects() ? kernel.stepEffectWorker(undefined, nowMs) : null;
             if (eff !== null) {
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
               // (99% idle Agents keep 0 Data WSS; active Runs stream chunks with 0ms cold-dial race,
@@ -880,6 +904,7 @@ export async function startAgentHostDaemon(opts: {
       let welcomed = false;
       let handshakeNonce = "";
       let rotationStarted = false;
+      let helloSentAt = lease.now();
       const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
       handshakeTimer.unref?.();
 
@@ -889,6 +914,7 @@ export async function startAgentHostDaemon(opts: {
         if (ws.readyState !== ws.OPEN) return;
         controlWs = ws;
         const meta = kernel.syncMeta;
+        helloSentAt = lease.now();
         sendControlFrame({
           type: "SOUTH_HELLO",
           proof,
@@ -924,6 +950,9 @@ export async function startAgentHostDaemon(opts: {
             }
             welcomed = true;
             clearTimeout(handshakeTimer);
+            // 网关在收到 HELLO 之后才核对凭证，因此可以从发出 HELLO 时起算。
+            lease.renewFrom(helloSentAt);
+            Queue.offerUnsafe(workerWakeQueue, true);
             controlBackoff.markReady(Date.now());
             void runtime
               .runPromise(
@@ -944,13 +973,18 @@ export async function startAgentHostDaemon(opts: {
 
         if (frame.type === "SOUTH_PING") {
           controlBackoff.recordValidPong(Date.now());
+          if (frame.ackedPongNonce !== undefined) {
+            lease.renewFromPong(frame.ackedPongNonce);
+            Queue.offerUnsafe(workerWakeQueue, true);
+          }
+          lease.recordPong(frame.nonce);
           sendControlFrame({
             type: "SOUTH_PONG",
             nonce: frame.nonce,
             headPts: kernel.syncMeta.lastPts,
           });
-          const keyAgeMs = Date.now() - sessionKey.createdAtMs;
-          if (!rotationStarted && keyAgeMs >= (opts.keyMaxAgeMs ?? DEFAULT_KEY_MAX_AGE_MS)) {
+          const keyAgeMs = sessionKey ? Date.now() - sessionKey.createdAtMs : 0;
+          if (!isCloud && !rotationStarted && keyAgeMs >= (opts.keyMaxAgeMs ?? DEFAULT_KEY_MAX_AGE_MS)) {
             rotationStarted = true;
             void rotateKey(ws, handshakeNonce).catch((err: unknown) =>
               opts.onNotice?.({ code: "KEY_ROTATION_FAILED", message: String(err) }),
@@ -1035,6 +1069,7 @@ export async function startAgentHostDaemon(opts: {
    * 先试新的，再试旧的；旧的若在此期间恰好被取代，再试一次新的。都被拒绝才算凭证失效。
    */
   const connectControl = async (): Promise<void> => {
+    if (isIdentityEnded()) throw new Error("Credential has ended");
     const { active, pendingRotation } = keyStore.load();
     const candidates = [pendingRotation, active ?? sessionKey, pendingRotation].filter(
       (key) => key !== null,
@@ -1067,10 +1102,10 @@ export async function startAgentHostDaemon(opts: {
 
   const reconnectDelayMs = opts.reconnectDelayMs ?? 300;
   const reconnectLoopEffect = Effect.gen(function* () {
-    while (!stopping && !credentialRejected) {
+    while (!stopping && !isIdentityEnded()) {
       const wake = yield* Queue.take(reconnectWakeQueue);
-      if (!wake || stopping || credentialRejected) break;
-      while (!stopping && !credentialRejected) {
+      if (!wake || stopping || isIdentityEnded()) break;
+      while (!stopping && !isIdentityEnded()) {
         const ctrlAlive = controlWs !== null && controlWs.readyState === controlWs.OPEN;
         const dataNeed = !onDemandDataTunnel;
         const dataAlive = !dataNeed || (dataWs !== null && dataWs.readyState === dataWs.OPEN);
@@ -1080,7 +1115,7 @@ export async function startAgentHostDaemon(opts: {
           Math.min(2_000, controlBackoff.remainingCooldownMs(Date.now())),
         );
         yield* Effect.sleep(`${waitMs} millis`);
-        if (stopping || credentialRejected) break;
+        if (stopping || isIdentityEnded()) break;
         const reconnExit = yield* Effect.exit(
           Effect.tryPromise({
             try: () => connectControl(),
@@ -1129,6 +1164,33 @@ export async function startAgentHostDaemon(opts: {
   return {
     agentId,
     isCredentialRejected: () => credentialRejected,
+    canClaimEffects,
+    prepareForSnapshot: async () => {
+      if (!isCloud) {
+        throw new ProtocolInvariantError(
+          "AGENT_HOST_MODE_MISMATCH",
+          "Only cloud-managed hosts are snapshotted",
+          false,
+        );
+      }
+      if (suspended) return;
+      // 持有 hostLock 时没有正在进行的认领；放开之后也不会再有新的。
+      await runtime.runPromise(
+        hostLock.withPermits(1)(
+          Effect.sync(() => {
+            suspended = true;
+            lease.abandon();
+          }),
+        ),
+      );
+      sessionKey = null;
+      pendingDataFrames.length = 0;
+      keyStore.update(NO_KEYS);
+      Queue.offerUnsafe(reconnectWakeQueue, false);
+      controlWs?.terminate();
+      dataWs?.terminate();
+      opts.onIdentityEnded?.();
+    },
     kernel,
     acpProvider,
     workerFence,

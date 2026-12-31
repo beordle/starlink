@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { WebSocket } from "ws";
 
 import {
+  NO_KEYS,
   prepareHostDatabase,
   signWithHostKey,
   startAgentHostDaemon,
@@ -88,7 +89,7 @@ export function registerTestAgent(
 }
 
 export function makeMemoryHostKeyStore(active: HostKey | null = null): HostKeyStore {
-  let keys: HostKeys = { active, pendingRotation: null, pendingEnrollment: null };
+  let keys: HostKeys = { ...NO_KEYS, active };
   return {
     load: () => keys,
     update: (patch) => {
@@ -115,7 +116,7 @@ export async function startEnrolledHost(
       : opts.dbPath;
   const db = new DatabaseSync(dbPath);
   prepareHostDatabase(db);
-  writeHostIdentity(db, { agentId, accountId, needsDisasterRecovery: false });
+  writeHostIdentity(db, { agentId, accountId, hostMode: "local_hosted", needsDisasterRecovery: false });
   db.close();
   return startAgentHostDaemon({
     keyStore: makeMemoryHostKeyStore(key),

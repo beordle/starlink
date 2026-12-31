@@ -382,6 +382,11 @@ export type SouthboundControlGatewayToHostFrame =
   | {
       readonly type: "SOUTH_PING";
       readonly nonce: string;
+      /**
+       * 网关最近收到的 `SOUTH_PONG` 的 `nonce`，仅在刚复核过凭证时携带。
+       * 云端宿主机据此续租，从自己发出那次 `SOUTH_PONG` 的时刻起算。
+       */
+      readonly ackedPongNonce?: string;
       readonly serverNowMs: number;
     }
   | {

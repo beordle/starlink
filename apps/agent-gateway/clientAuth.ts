@@ -12,6 +12,7 @@ import {
   errors as joseErrors,
   jwtVerify,
   type JSONWebKeySet,
+  type JWTPayload,
   type JWTVerifyGetKey,
 } from "jose";
 
@@ -42,52 +43,61 @@ const isKeySourceFailure = (err: unknown): boolean =>
 const unauthenticated = (message: string): ProtocolInvariantError =>
   new ProtocolInvariantError("UNAUTHENTICATED", message, false);
 
-export function makeJwtClientAuthenticator(opts: {
-  /** 内联公钥集，或账号系统的 JWKS 地址。 */
+export interface JwtIssuerConfig {
+  /** 内联公钥集，或签发方的 JWKS 地址。 */
   readonly jwks: JSONWebKeySet | URL;
   readonly issuer: string;
   readonly audience: string;
-}): ClientAuthenticator {
+}
+
+/** 验证签发方、受众、签名与有效期，并把失败归为“令牌无效”或“暂时取不到公钥”。 */
+export function makeJwtVerifier<Principal>(
+  opts: JwtIssuerConfig,
+  toPrincipal: (subject: string, claims: JWTPayload) => Principal,
+): (accessToken: string) => Effect.Effect<Principal, ProtocolInvariantError> {
   const keys: JWTVerifyGetKey =
     opts.jwks instanceof URL ? createRemoteJWKSet(opts.jwks) : createLocalJWKSet(opts.jwks);
+  return (accessToken) =>
+    Effect.tryPromise({
+      try: async () => {
+        const { payload } = await jwtVerify(accessToken, keys, {
+          issuer: opts.issuer,
+          audience: opts.audience,
+          algorithms: ALLOWED_ALGORITHMS,
+          requiredClaims: ["sub", "exp"],
+        });
+        if (typeof payload.sub !== "string" || payload.sub.length === 0) {
+          throw unauthenticated("Access token has no subject");
+        }
+        return toPrincipal(payload.sub, payload);
+      },
+      catch: (err) => {
+        if (err instanceof ProtocolInvariantError) return err;
+        return isKeySourceFailure(err)
+          ? new ProtocolInvariantError(
+              "AUTH_KEYS_UNAVAILABLE",
+              "Cannot load the keys that verify access tokens",
+              true,
+            )
+          : unauthenticated("Access token is invalid or expired");
+      },
+    });
+}
+
+export function makeJwtClientAuthenticator(opts: JwtIssuerConfig): ClientAuthenticator {
   return {
-    authenticate: (accessToken) =>
-      Effect.tryPromise({
-        try: async () => {
-          const { payload } = await jwtVerify(accessToken, keys, {
-            issuer: opts.issuer,
-            audience: opts.audience,
-            algorithms: ALLOWED_ALGORITHMS,
-            requiredClaims: ["sub", "exp"],
-          });
-          const accountId = payload.sub;
-          if (typeof accountId !== "string" || accountId.length === 0) {
-            throw unauthenticated("Access token has no subject");
-          }
-          assertRoutingIdentifierBounds("accountId", accountId);
-          const granted = new Set(
-            typeof payload["scope"] === "string" ? payload["scope"].split(" ") : [],
-          );
-          const email = payload["email"];
-          return {
-            accountId,
-            verifiedEmail:
-              payload["email_verified"] === true && typeof email === "string" ? email : undefined,
-            scopes: new Set<ClientScope>(CLIENT_SCOPES.filter((scope) => granted.has(scope))),
-            expiresAtMs: payload.exp! * 1_000,
-          };
-        },
-        catch: (err) => {
-          if (err instanceof ProtocolInvariantError) return err;
-          return isKeySourceFailure(err)
-            ? new ProtocolInvariantError(
-                "AUTH_KEYS_UNAVAILABLE",
-                "Cannot load the keys that verify access tokens",
-                true,
-              )
-            : unauthenticated("Access token is invalid or expired");
-        },
-      }),
+    authenticate: makeJwtVerifier(opts, (accountId, claims) => {
+      assertRoutingIdentifierBounds("accountId", accountId);
+      const granted = new Set(typeof claims["scope"] === "string" ? claims["scope"].split(" ") : []);
+      const email = claims["email"];
+      return {
+        accountId,
+        verifiedEmail:
+          claims["email_verified"] === true && typeof email === "string" ? email : undefined,
+        scopes: new Set<ClientScope>(CLIENT_SCOPES.filter((scope) => granted.has(scope))),
+        expiresAtMs: claims.exp! * 1_000,
+      };
+    }),
   };
 }
 
@@ -107,10 +117,12 @@ export function bearerToken(authorizationHeader: string | undefined): string | n
   return /^Bearer +([A-Za-z0-9._~+/=-]+)$/i.exec(authorizationHeader ?? "")?.[1] ?? null;
 }
 
-export const authenticateBearer = (
-  authenticator: ClientAuthenticator,
+export const authenticateBearer = <Principal>(
+  authenticator: {
+    readonly authenticate: (token: string) => Effect.Effect<Principal, ProtocolInvariantError>;
+  },
   authorizationHeader: string | undefined,
-): Effect.Effect<ClientPrincipal, ProtocolInvariantError> => {
+): Effect.Effect<Principal, ProtocolInvariantError> => {
   const token = bearerToken(authorizationHeader);
   return token === null
     ? Effect.fail(unauthenticated("Missing bearer access token"))

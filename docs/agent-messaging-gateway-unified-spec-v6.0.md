@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.2（在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的本机托管部分；§6.4、信箱正文静态加密（§6.5）与云端启动授权尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
+- **文档版本**：v6.2（在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -812,7 +812,8 @@ CREATE TABLE IF NOT EXISTS host_identity (
   singleton_id           INTEGER PRIMARY KEY CHECK (singleton_id = 1),
   agent_id               TEXT NOT NULL,
   account_id             TEXT NOT NULL,
-  needs_disaster_recovery INTEGER NOT NULL DEFAULT 0
+  needs_disaster_recovery INTEGER NOT NULL DEFAULT 0,
+  host_mode              TEXT NOT NULL DEFAULT 'local_hosted'
 );
 
 CREATE TABLE IF NOT EXISTS provider_instances (
@@ -1178,11 +1179,21 @@ CREATE TABLE IF NOT EXISTS agent_credentials (
   credential_id  TEXT PRIMARY KEY,
   agent_id       TEXT NOT NULL,
   public_key_jwk TEXT NOT NULL,
-  origin         TEXT NOT NULL CHECK (origin IN ('pairing', 'rotation')),
+  origin         TEXT NOT NULL CHECK (origin IN ('pairing', 'rotation', 'launch')),
   created_at_ms  INTEGER NOT NULL,
   ended_at_ms    INTEGER,
   end_reason     TEXT CHECK (end_reason IN ('superseded', 'revoked')),
   CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS agent_launches (
+  agent_id                TEXT PRIMARY KEY,
+  launch_id               TEXT NOT NULL,
+  grant_sha256            TEXT NOT NULL UNIQUE,
+  redeemable_at_ms        INTEGER NOT NULL,
+  expires_at_ms           INTEGER NOT NULL,
+  needs_disaster_recovery INTEGER NOT NULL,
+  redeemed_credential_id  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS mailbox_commands (
@@ -1222,7 +1233,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 <!-- GENERATED:GATEWAY_CONTROL_SCHEMA_SQL:END -->
 
 #### v6.1 / v6.2 契约与 Schema 差异清单（规范已定，代码尚未落实的部分）
-会话定序与快车道（§6.2）、本机托管的登记与南向鉴权（§6.6）已经落实，本清单只列剩余的契约与 Schema 差异：信箱归属与 Cell 切换（§6.4）和云端启动授权（§6.6 第 4 点）。
+会话定序与快车道（§6.2）、宿主机登记与南向鉴权（§6.6）已经落实，本清单只列剩余的契约与 Schema 差异：信箱归属与 Cell 切换（§6.4）。
 
 本文中 `GENERATED` 区块取自源码，反映当前代码，不手工改写。落地时应先改 `contracts.ts` / `schema.ts` 并按三端各自的 `user_version` 做事务迁移，再按源码更新这些区块并删去对应条目；全部落实后删除本清单。
 
@@ -1234,10 +1245,6 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 | `SOUTH_WELCOME`、北向握手响应、`command.submit` 应答 | 携带 `mailboxEpoch` | Host 围栏；客户端发现归属切换 |
 | `host.consumeMailboxCommand` | 携带 `requiresReconfirmation` | 有损切换后不自动执行 |
 | 客户端 `local_pending_commands` | `status` 增加 `accepted`；增加 `accepted_mailbox_epoch INTEGER`；记录保留到指令进入终态 | §6.4 补投 |
-| `agent_credentials` | `origin` 增加 `'launch'` | §6.6 云端启动授权 |
-| `agent_launches`（新表） | `agent_id` 主键（只保留最近一次）、`launch_id`、`grant_sha256`、`data_origin`、`redeemable_at_ms`、`expires_at_ms`、`redeemed_credential_id` | §6.6 云端启动授权 |
-| 南向帧 | `SOUTH_PING` 增加 `ackedPongNonce` | §6.6 云端租约 |
-| Host 启动参数 | 增加启动授权来源 | §6.6 云端启动授权 |
 
 已有的 `agent_registry` 行都来自自报身份，没有凭证，升级后须重新登记，不做自动迁移。
 
@@ -1402,9 +1409,10 @@ sequenceDiagram
 #### 4. 云端托管：一次性启动授权
 云端实例没有人在旁边批准，由编排方授权。编排方以服务身份调用网关：访问令牌的验证方式与北向相同（JWT/JWKS），但使用**独立的签发方与受众**，且只能操作 `host_mode = 'cloud_managed'` 的 Agent。未配置编排方时，这组接口不启用。
 
+0. **创建**：编排方以 `POST /v1/agents`（`requestId`、`accountId`、`displayName`）为账号创建 `cloud_managed` 的 Agent，此时还没有凭证。`agentId` 由编排方身份与 `requestId` 派生，因此重试得到同一台；同一 `requestId` 换账号则拒绝。云端 Agent 不能走本机配对，解绑后也不能再启动，须另行创建；
 1. **每次启动、唤醒、迁移或从快照恢复，编排方都先调用** `POST /v1/agents/{agentId}/launches`，声明 `launchId`、`previousInstance`（`terminated` 或 `unknown`）与 `dataOrigin`（`same_volume` 或 `restored_backup`）；
 2. 网关在一个事务中**立即使旧密钥失效**、递增 `authority_epoch`、断开旧连接，并返回一次性 `launchGrant`（256 位随机数，10 分钟有效）。网关只保存其哈希；同一 Agent 只有最近一次授权有效；
-3. 编排方通过不进入快照的通道（实例元数据服务等）把 `launchGrant` 交给新实例。实例在内存中生成新密钥，以 `POST /v1/agent-launches/redeem` 兑换，网关执行 `activateCredential`。同一公钥重复兑换返回相同结果，不同公钥兑换已用过的授权则被拒绝；
+3. 编排方通过不进入快照的通道（实例元数据服务等）把 `launchGrant` 交给新实例。实例在内存中生成新密钥，以 `POST /v1/agent-launches/redeem` 兑换，网关执行 `activateCredential`。同一公钥重复兑换返回相同结果，不同公钥兑换已用过的授权则被拒绝。编排方以同一 `launchId` 重试时换发授权，原授权作废，等待时间不重新计算；已兑换的 `launchId` 不能再用。**上一次授权从未兑换时，它剩余的等待时间与灾备标记由下一次授权继承**，因为那次启动没有发生，更早的实例仍可能在运行；
 4. `dataOrigin = 'restored_backup'` 时，Host 按 §5.3 灾备恢复引导启动。
 
 | 场景 | 为什么安全 |
@@ -1412,11 +1420,11 @@ sequenceDiagram
 | **休眠后唤醒** | 每次唤醒都是一次新启动，使用新密钥，休眠前的密钥已失效 |
 | **迁移** | 先使旧实例失效，再让新实例接入，中间短暂离线；指令在信箱中等待 |
 | **从磁盘快照恢复，或同一快照启动多个实例** | 密钥不在磁盘上，只有拿到最新 `launchGrant` 的实例能接入 |
-| **从内存快照恢复** | 内存会连同密钥和进程标识一起复制。因此做内存快照前，编排方必须先让 Host 进入挂起准备：停止认领副作用、放弃租约、清除内存与 tmpfs 中的密钥。恢复后的进程只能重新领取授权。不支持对未做准备的 Host 做内存快照 |
+| **从内存快照恢复** | 内存会连同密钥和进程标识一起复制。因此做内存快照前，编排方必须先让 Host 进入挂起准备：停止认领副作用、放弃租约、清除内存与 tmpfs 中的密钥。恢复后的进程只能重新领取授权，并据此重建守护进程；编排方须在快照拍摄之后才签发新授权。不支持对未做准备的 Host 做内存快照 |
 | **实例内仅 Host 进程崩溃** | 密钥保存在实例的 tmpfs 中，重启后继续使用；tmpfs 也丢失时，由编排方重新启动 |
 
 **旧实例失联但仍在运行时**，网关无法远程停掉它，只能拒绝它连接。因此：
-- `cloud_managed` 的 Host 只在租约有效期内认领新的外部副作用。租约 `60s`，由 `SOUTH_PING` 续期，不写 SQL 或 Redis。`SOUTH_PING` 以 `ackedPongNonce` 带上网关最近收到的 `SOUTH_PONG` 的 `nonce`，Host 以自己发出那次 `SOUTH_PONG` 的单调时刻起算，因此网络延迟只会缩短租约。租约过期后停止认领，已在运行的任务照常落盘；
+- `cloud_managed` 的 Host 只在租约有效期内认领新的外部副作用。租约 `60s`，由 `SOUTH_PING` 续期，不写 SQL 或 Redis。`SOUTH_PING` 以 `ackedPongNonce` 带上网关最近收到的 `SOUTH_PONG` 的 `nonce`，Host 以自己发出那次 `SOUTH_PONG` 的时刻起算，因此网络延迟只会缩短租约。首个租约从发出 `SOUTH_HELLO` 起算（网关收到后才核对凭证），无须等待两轮心跳。单调时钟与系统时钟都须在期内，因为虚拟机挂起时单调时钟可能不走。租约过期后停止认领，已在运行的任务照常落盘；
 - 网关只为 `30s` 内复核过凭证的连接续租（见第 6 点的传播上界）。Pod 连不上控制面时停止续租，云端 Agent 随之暂停新任务；这是防止双跑的代价；
 - `previousInstance = 'unknown'` 时，新授权在 `90s`（传播上界 `30s` + 租约 `60s`）后才能兑换，期间返回可重试的 `PREVIOUS_LEASE_ACTIVE`，`terminated` 时立即可兑换。编排方对 `terminated` 的真实性负责；
 - `local_hosted` 不受此限制：Mac 断网后仍应继续执行本机任务，它也没有编排方会启动第二个实例。
@@ -1852,7 +1860,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）已实现并通过，其中 `T150`、`T158` 涉及云端启动授权的部分除外；`T139–T143`（§6.4）与 `T152–T154`（云端启动授权）**尚未实现**。
+> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T139–T143`（§6.4）**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |

@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import {
-  AGENT_HOST_SCHEMA_SQL,
-  AGENT_HOST_SCHEMA_VERSION,
-} from "@starlink/gateway-contracts/schema";
+import { AGENT_HOST_SCHEMA_VERSION } from "@starlink/gateway-contracts/schema";
+import { prepareHostDatabase } from "./hostIdentity.ts";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   PROTOCOL_LIMITS,
@@ -350,7 +348,7 @@ export class AgentHostRuntime {
           false,
         );
       }
-      this.db.exec(AGENT_HOST_SCHEMA_SQL);
+      prepareHostDatabase(this.db);
 
       const existing = this.db
         .prepare("SELECT singleton_id FROM sync_state WHERE singleton_id = 1")

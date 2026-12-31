@@ -27,6 +27,8 @@ import * as Scope from "effect/Scope";
 
 import {
   AGENT_JWS_TYPE,
+  AUTHORITY_LEASE_MS,
+  CREDENTIAL_PROPAGATION_MS,
   PROTOCOL_LIMITS,
   ProtocolInvariantError,
   WS_CLOSE_AUTH_EXPIRED,
@@ -68,6 +70,7 @@ import {
   type AgentConnectionHandle,
   type ConnectedDeviceSession,
 } from "./kernel.ts";
+import type { OrchestratorAuthenticator } from "./orchestratorAuth.ts";
 import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
 import { SourceRateLimiter } from "./sourceRateLimiter.ts";
 import { closeSouthSocket, startSouthHandshake, type SouthIdentity } from "./southHandshake.ts";
@@ -75,8 +78,8 @@ import { closeSouthSocket, startSouthHandshake, type SouthIdentity } from "./sou
 /** `setTimeout` 的上限，超过会立即触发。 */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** 凭证失效事件可能丢失（例如发生在别的 Pod）；定期复核保证最迟这么久断开。 */
-const CREDENTIAL_RECHECK_MS = 30_000;
+/** 凭证失效事件可能丢失（例如发生在别的 Pod）；定期复核保证在 `CREDENTIAL_PROPAGATION_MS` 内断开。 */
+const CREDENTIAL_RECHECK_MS = 20_000;
 /** 判断持有同一凭证的旧进程是否仍在运行时，等待其应答的时间。 */
 const TAKEOVER_PROBE_MS = 2_000;
 const MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE = 600;
@@ -86,6 +89,9 @@ interface RemoteAgentControlSession {
   readonly accountId: string;
   /** 连接内轮换密钥时更新。 */
   credentialId: string;
+  /** 最近一次开始核对且通过的单调时刻；只为刚核对过的连接续租。 */
+  credentialCheckedAtMs: number;
+  lastPongNonce: string | undefined;
   /** 本连接握手时下发的 `nonce`，轮换新密钥时复用。 */
   readonly handshakeNonce: string;
   readonly livenessProbes: Map<string, () => void>;
@@ -185,6 +191,10 @@ export async function startLiveGatewayServer(opts: {
   readonly trustForwardedFor?: boolean;
   readonly cellRoutingChar?: string;
   readonly credentialRecheckMs?: number;
+  /** 云端编排方的身份验证；未配置时不提供启动接口。 */
+  readonly orchestratorAuthenticator?: OrchestratorAuthenticator;
+  /** 仅供测试缩短等待；`leaseMs` 须与宿主机的租约时长一致。 */
+  readonly leaseTimings?: { readonly propagationMs: number; readonly leaseMs: number };
   readonly southHeartbeatIntervalMs?: number;
   readonly forwardIdleCloseMs?: number;
   readonly endpointDialBudgetMs?: number;
@@ -201,7 +211,11 @@ export async function startLiveGatewayServer(opts: {
   if (opts.dbPath && opts.dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
   }
-  const kernel = new StatelessAgentGateway(db);
+  const { propagationMs, leaseMs } = opts.leaseTimings ?? {
+    propagationMs: CREDENTIAL_PROPAGATION_MS,
+    leaseMs: AUTHORITY_LEASE_MS,
+  };
+  const kernel = new StatelessAgentGateway(db, { previousLeaseMs: propagationMs + leaseMs });
   const directory = new MultiClusterDirectory();
   const securityGate = new ByomSecurityGate();
   const podDrain = new PodDrainStateMachine();
@@ -375,7 +389,10 @@ export async function startLiveGatewayServer(opts: {
     }
     for (const [credentialId, agentId] of inUse) {
       try {
+        const checkedAtMs = performance.now();
         kernel.registry.requireActiveCredential(credentialId);
+        const ctrl = controlSessions.get(agentId);
+        if (ctrl?.credentialId === credentialId) ctrl.credentialCheckedAtMs = checkedAtMs;
       } catch (err) {
         // 控制面暂不可用时保留连接，下次再查。
         if (!(err instanceof ProtocolInvariantError)) return;
@@ -498,20 +515,27 @@ export async function startLiveGatewayServer(opts: {
     res: http.ServerResponse,
     required: ClientScope | null,
     handle: (principal: ClientPrincipal) => void,
+  ): void =>
+    whenAuthenticated(
+      res,
+      authenticateBearer(opts.clientAuthenticator, req.headers.authorization).pipe(
+        Effect.tap((principal) =>
+          Effect.try({
+            try: () => assertScope(principal, required, Date.now()),
+            catch: (err) => err as ProtocolInvariantError,
+          }),
+        ),
+      ),
+      handle,
+    );
+
+  const whenAuthenticated = <Principal>(
+    res: http.ServerResponse,
+    authentication: Effect.Effect<Principal, ProtocolInvariantError>,
+    handle: (principal: Principal) => void,
   ): void => {
     void runtime
-      .runPromise(
-        Effect.exit(
-          authenticateBearer(opts.clientAuthenticator, req.headers.authorization).pipe(
-            Effect.tap((principal) =>
-              Effect.try({
-                try: () => assertScope(principal, required, Date.now()),
-                catch: (err) => err as ProtocolInvariantError,
-              }),
-            ),
-          ),
-        ),
-      )
+      .runPromise(Effect.exit(authentication))
       .then((exit) => {
         if (exit._tag === "Success") {
           handle(exit.value);
@@ -875,6 +899,15 @@ export async function startLiveGatewayServer(opts: {
     audience: () => audience,
     sourceAddress,
     withPrincipal,
+    withOrchestrator:
+      opts.orchestratorAuthenticator &&
+      ((req, res, handle) =>
+        whenAuthenticated(
+          res,
+          authenticateBearer(opts.orchestratorAuthenticator!, req.headers.authorization),
+          handle,
+        )),
+    registry: kernel.registry,
     unbindAgent: (accountId, agentId) => void kernel.revokeAgentCredential(accountId, agentId),
     onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
       kernel.onPushSignals([
@@ -998,6 +1031,7 @@ export async function startLiveGatewayServer(opts: {
     await assertNoOtherProcessRunning(identity);
     if (ws.readyState !== ws.OPEN) return;
     const { agentId, accountId, workerBootId } = identity;
+    const credentialCheckedAtMs = performance.now();
     const { authorityEpoch } = kernel.registry.acquireLease(identity);
     const handle: AgentConnectionHandle = kernel.connectAgent({
       agentId,
@@ -1060,6 +1094,10 @@ export async function startLiveGatewayServer(opts: {
             sendJson(ws, {
               type: "SOUTH_PING",
               nonce: step.nonce,
+              ackedPongNonce:
+                performance.now() - session.credentialCheckedAtMs < propagationMs
+                  ? session.lastPongNonce
+                  : undefined,
               serverNowMs: Date.now(),
             } satisfies SouthboundControlGatewayToHostFrame);
           }, southHeartbeatIntervalMs)
@@ -1070,6 +1108,8 @@ export async function startLiveGatewayServer(opts: {
       agentId,
       accountId,
       credentialId: identity.credentialId,
+      credentialCheckedAtMs,
+      lastPongNonce: undefined,
       handshakeNonce,
       livenessProbes: new Map(),
       connId,
@@ -1104,6 +1144,7 @@ export async function startLiveGatewayServer(opts: {
       if (frame.type === "SOUTH_PONG") {
         // ZERO Redis writes on heartbeat Pong (`Starlink-Forward` §5 / `VF6`)!
         session.livenessProbes.get(frame.nonce)?.();
+        session.lastPongNonce = frame.nonce;
         session.heartbeat.receivePong(frame.nonce);
         return;
       }

@@ -2,6 +2,7 @@
  * 登记与管理 Agent 的 HTTP 接口（规范 §6.6）。
  * 宿主机一侧的请求以待登记的私钥签名，App 一侧的请求使用带 `agent.manage` 的用户令牌。
  */
+import { createHash } from "node:crypto";
 import type * as http from "node:http";
 
 import {
@@ -9,16 +10,21 @@ import {
   ProtocolInvariantError,
   type ClientPrincipal,
   type ClientScope,
+  type LaunchRequest,
 } from "@starlink/gateway-contracts";
 
-import type { EnrollmentService } from "./agentEnrollment.ts";
+import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
+import type { AgentRegistry } from "./agentRegistry.ts";
 import { invalidProof, verifyAgentJws, verifySelfSignedJws } from "./agentSignatures.ts";
+import type { OrchestratorPrincipal } from "./orchestratorAuth.ts";
 
 const MAX_BODY_BYTES = 8 * 1024;
 
 const HTTP_STATUS: Readonly<Record<string, number>> = {
   AGENT_PROOF_INVALID: 401,
+  LAUNCH_GRANT_INVALID: 401,
   AUTH_FORBIDDEN: 403,
+  AGENT_HOST_MODE_MISMATCH: 403,
   AGENT_NOT_FOUND: 404,
   ENROLLMENT_NOT_FOUND: 404,
   AGENT_OWNED_BY_OTHER_ACCOUNT: 409,
@@ -26,11 +32,17 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   ENROLLMENT_NOT_APPROVED: 409,
   CREDENTIAL_SUPERSEDED: 409,
   CREDENTIAL_REVOKED: 409,
+  LAUNCH_ALREADY_REDEEMED: 409,
+  PREVIOUS_LEASE_ACTIVE: 409,
+  REQUEST_ID_REUSED: 409,
   REQUEST_BODY_TOO_LARGE: 413,
   TOO_MANY_REQUESTS: 429,
 };
 
-async function readSignedBody(req: http.IncomingMessage): Promise<string> {
+const invalidRequest = (): ProtocolInvariantError =>
+  new ProtocolInvariantError("INVALID_REQUEST", "Request body is invalid", false);
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req as AsyncIterable<Buffer>) {
@@ -41,13 +53,43 @@ async function readSignedBody(req: http.IncomingMessage): Promise<string> {
     chunks.push(chunk);
   }
   try {
-    const { request } = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { request: unknown };
-    if (typeof request === "string") return request;
+    const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body && typeof body === "object") return body as Record<string, unknown>;
   } catch {
-    // 统一报告为签名无效。
+    // 统一报告为请求无效。
   }
-  throw invalidProof();
+  throw invalidRequest();
 }
+
+async function readSignedBody(req: http.IncomingMessage): Promise<string> {
+  const { request } = await readJsonBody(req);
+  if (typeof request !== "string") throw invalidProof();
+  return request;
+}
+
+const requireText = (value: unknown): string => {
+  if (typeof value !== "string" || value.length === 0 || value.length > 256) throw invalidRequest();
+  return value;
+};
+
+/** 声明有误时必须拒绝，不能取缺省值：两项都关系到是否会双跑或丢数据。 */
+function parseLaunchRequest(body: Record<string, unknown>): LaunchRequest {
+  const { previousInstance, dataOrigin } = body;
+  if (
+    (previousInstance !== "terminated" && previousInstance !== "unknown") ||
+    (dataOrigin !== "same_volume" && dataOrigin !== "restored_backup")
+  ) {
+    throw invalidRequest();
+  }
+  return { launchId: requireText(body["launchId"]), previousInstance, dataOrigin };
+}
+
+/** 同一编排方以相同 `requestId` 重试时得到同一个编号，无须另存幂等记录。 */
+const cloudAgentId = (principal: OrchestratorPrincipal, requestId: string): string =>
+  `ag_${createHash("sha256")
+    .update(JSON.stringify([principal.orchestratorId, requestId]))
+    .digest("hex")
+    .slice(0, 32)}`;
 
 const respond = (res: http.ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -64,6 +106,13 @@ export function makeAgentHttpApi(deps: {
     required: ClientScope,
     handle: (principal: ClientPrincipal) => void,
   ) => void;
+  /** 未配置编排方时为空，相应接口不存在。 */
+  readonly withOrchestrator?: (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    handle: (principal: OrchestratorPrincipal) => void,
+  ) => void;
+  readonly registry: AgentRegistry;
   readonly unbindAgent: (accountId: string, agentId: string) => void;
   readonly onEnrolled: (event: {
     readonly accountId: string;
@@ -73,7 +122,7 @@ export function makeAgentHttpApi(deps: {
   }) => void;
   readonly audit: (line: string) => void;
 }): (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean {
-  const { enrollments, audit } = deps;
+  const { enrollments, registry, audit } = deps;
 
   const run = (res: http.ServerResponse, operation: string, work: () => unknown): void => {
     void (async () => work())().then(
@@ -134,6 +183,51 @@ export function makeAgentHttpApi(deps: {
     return enrolled;
   };
 
+  const createCloudAgent = async (
+    req: http.IncomingMessage,
+    principal: OrchestratorPrincipal,
+  ) => {
+    const body = await readJsonBody(req);
+    const agentId = cloudAgentId(principal, requireText(body["requestId"]));
+    registry.createCloudAgent({
+      agentId,
+      accountId: requireText(body["accountId"]),
+      displayName: displayText(body["displayName"], "云端 Agent"),
+    });
+    audit(`ACCEPT cloud_agent_create agent=${agentId} by=${principal.orchestratorId}`);
+    return { agentId };
+  };
+
+  const launch = async (
+    req: http.IncomingMessage,
+    principal: OrchestratorPrincipal,
+    agentId: string,
+  ) => {
+    const request = parseLaunchRequest(await readJsonBody(req));
+    const created = registry.createLaunch(agentId, request, Date.now());
+    audit(
+      `ACCEPT launch agent=${agentId} previous=${request.previousInstance} data=${request.dataOrigin} by=${principal.orchestratorId}`,
+    );
+    return created;
+  };
+
+  const redeem = async (req: http.IncomingMessage) => {
+    const signed = await verifySelfSignedJws(await readSignedBody(req), {
+      type: AGENT_JWS_TYPE.launchRedeem,
+      audience: deps.audience(),
+    });
+    const { launchGrant } = signed.payload;
+    if (typeof launchGrant !== "string") throw invalidProof();
+    const redeemed = registry.redeemLaunch({
+      launchGrant,
+      credentialId: signed.credentialId,
+      publicKeyJwk: signed.publicKeyJwk,
+      nowMs: Date.now(),
+    });
+    audit(`ACCEPT launch_redeem agent=${redeemed.agentId} credential=${redeemed.credentialId}`);
+    return redeemed;
+  };
+
   return (req, res, path) => {
     const parts = path.split("/").slice(1).map(safeDecode);
     if (parts[0] !== "v1") return false;
@@ -172,6 +266,29 @@ export function makeAgentHttpApi(deps: {
         run(res, "enrollment_confirm", () => confirm(req, enrollmentId));
         return true;
       }
+    }
+    if (route === "POST agent-launches" && parts[2] === "redeem" && parts.length === 3) {
+      run(res, "launch_redeem", () => redeem(req));
+      return true;
+    }
+    if (route === "POST agents" && parts.length === 2 && deps.withOrchestrator) {
+      deps.withOrchestrator(req, res, (principal) =>
+        run(res, "cloud_agent_create", () => createCloudAgent(req, principal)),
+      );
+      return true;
+    }
+    if (
+      route === "POST agents" &&
+      parts[2] &&
+      parts[3] === "launches" &&
+      parts.length === 4 &&
+      deps.withOrchestrator
+    ) {
+      const agentId = parts[2];
+      deps.withOrchestrator(req, res, (principal) =>
+        run(res, "launch", () => launch(req, principal, agentId)),
+      );
+      return true;
     }
     if (route === "DELETE agents" && parts[2] && parts.length === 3) {
       const agentId = parts[2];

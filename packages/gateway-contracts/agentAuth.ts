@@ -21,6 +21,7 @@ export const AGENT_JWS_TYPE = {
   rotation: "starlink-rotation+jwt",
   enrollmentRequest: "starlink-enroll+jwt",
   enrollmentConfirm: "starlink-enroll-confirm+jwt",
+  launchRedeem: "starlink-launch-redeem+jwt",
 } as const;
 
 /** 对一条南向连接的 `nonce` 的签名内容。头部 `kid` 为 `credentialId`。 */
@@ -90,6 +91,47 @@ export const ENROLLMENT_POLL_INTERVAL_MS = 5_000;
 /** 供人在两块屏幕之间比对的短码。 */
 export const keyFingerprint = (credentialId: string): string =>
   credentialId.replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toUpperCase().replace(/(.{4})(?=.)/, "$1-");
+
+// ---------------- 云端托管：一次性启动授权 ----------------
+
+/** 编排方为账号创建一台云端 Agent。同一编排方以相同 `requestId` 重试得到同一台。 */
+export interface CreateCloudAgentRequest {
+  readonly requestId: string;
+  readonly accountId: string;
+  readonly displayName: string;
+}
+
+/** 每次启动、唤醒、迁移或从快照恢复之前，由编排方声明。 */
+export interface LaunchRequest {
+  readonly launchId: string;
+  /** 只有确知此前所有实例都已停止时才能写 `terminated`。 */
+  readonly previousInstance: "terminated" | "unknown";
+  readonly dataOrigin: "same_volume" | "restored_backup";
+}
+
+export interface LaunchCreated {
+  /** 一次性秘密，须经不进入快照的通道交给新实例。 */
+  readonly launchGrant: string;
+  readonly redeemableInMs: number;
+  readonly expiresInMs: number;
+}
+
+/** 以新私钥签名，头部 `jwk` 为新公钥。 */
+export interface LaunchRedeemClaims {
+  readonly aud: string;
+  readonly launchGrant: string;
+}
+
+export interface LaunchRedeemed extends EnrolledAgent {
+  readonly needsDisasterRecovery: boolean;
+}
+
+export const LAUNCH_GRANT_TTL_MS = 10 * 60_000;
+
+/** 凭证失效后，仍可能有网关进程在这段时间内为旧连接续租。 */
+export const CREDENTIAL_PROPAGATION_MS = 30_000;
+/** 云端宿主机只在租约有效期内认领新的外部副作用。 */
+export const AUTHORITY_LEASE_MS = 60_000;
 
 // ---------------- 南向关闭码 ----------------
 

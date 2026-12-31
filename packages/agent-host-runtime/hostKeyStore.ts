@@ -37,6 +37,10 @@ export interface HostKeys {
   /** 已持久化、尚未得到网关确认的新密钥。 */
   readonly pendingRotation: HostKey | null;
   readonly pendingEnrollment: PendingEnrollment | null;
+  /** 云端托管：正在兑换的启动授权（只存哈希）及其密钥。 */
+  readonly pendingLaunch: { readonly key: HostKey; readonly grantHash: string } | null;
+  /** 云端托管：`active` 由哪份启动授权换来。 */
+  readonly redeemedGrantHash: string | null;
 }
 
 export interface HostKeyStore {
@@ -45,7 +49,13 @@ export interface HostKeyStore {
   readonly update: (patch: Partial<HostKeys>) => void;
 }
 
-const NO_KEYS: HostKeys = { active: null, pendingRotation: null, pendingEnrollment: null };
+export const NO_KEYS: HostKeys = {
+  active: null,
+  pendingRotation: null,
+  pendingEnrollment: null,
+  pendingLaunch: null,
+  redeemedGrantHash: null,
+};
 
 export async function generateHostKey(nowMs: number): Promise<HostKey> {
   const { publicKey, privateKey } = await generateKeyPair("EdDSA", { extractable: true });

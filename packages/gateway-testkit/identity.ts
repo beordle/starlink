@@ -17,23 +17,26 @@ export interface TestIdentityProvider {
 
 const ALL_SCOPES = "agent.read agent.write agent.approve agent.endpoint agent.manage";
 
-export async function createTestIdentityProvider(): Promise<TestIdentityProvider> {
+/** 也可用来扮演云端编排方，此时须给出与账号系统不同的签发方和受众。 */
+export async function createTestIdentityProvider(
+  opts: { readonly issuer?: string; readonly audience?: string } = {},
+): Promise<TestIdentityProvider> {
   const { publicKey, privateKey } = await generateKeyPair("EdDSA");
   const kid = "test-key-1";
-  const issuer = "https://identity.test";
-  const audience = "agent-gateway";
+  const issuer = opts.issuer ?? "https://identity.test";
+  const audience = opts.audience ?? "agent-gateway";
   return {
     issuer,
     audience,
     jwks: { keys: [{ ...(await exportJWK(publicKey)), kid, alg: "EdDSA", use: "sig" }] },
-    issue: (accountId, opts) =>
-      new SignJWT({ scope: opts?.scope ?? ALL_SCOPES })
+    issue: (accountId, token) =>
+      new SignJWT({ scope: token?.scope ?? ALL_SCOPES })
         .setProtectedHeader({ alg: "EdDSA", kid })
         .setIssuer(issuer)
-        .setAudience(opts?.audience ?? audience)
+        .setAudience(token?.audience ?? audience)
         .setSubject(accountId)
         .setIssuedAt()
-        .setExpirationTime(Math.floor(Date.now() / 1_000) + (opts?.ttlSeconds ?? 3_600))
+        .setExpirationTime(Math.floor(Date.now() / 1_000) + (token?.ttlSeconds ?? 3_600))
         .sign(privateKey),
   };
 }

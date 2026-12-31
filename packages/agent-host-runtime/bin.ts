@@ -12,14 +12,23 @@
  *     --gateway https://gateway.example --db /path/to/host.sqlite \
  *     --workspace /path/to/workdir [--key-file /path/to/key.json] \
  *     [--golden /path/to/golden.ndjson]
+ *
+ * 云端实例不配对，由编排方把一次性启动授权写入文件；文件与密钥都须放在 tmpfs：
+ *   node packages/agent-host-runtime/bin.ts \
+ *     --gateway https://gateway.example --db /data/host.sqlite --workspace /data/work \
+ *     --launch-grant-file /run/starlink/grant --key-file /run/starlink/key.json
+ * 做内存快照前先发送 SIGUSR2，等到输出 HOST_SNAPSHOT_READY 再拍摄，拍摄之后才签发新授权。
  */
+import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
 
 import {
   defaultKeyFilePath,
   enrollHost,
   makeFileHostKeyStore,
+  runCloudHost,
   startAgentHostDaemon,
+  type AgentHostDaemonHandle,
 } from "./index.ts";
 
 function getArg(flag: string, fallback = ""): string {
@@ -73,7 +82,7 @@ async function confirmOnTerminal(accountLabel: string): Promise<boolean> {
 }
 
 const acpArgsJson = getArg("--acp-args-json");
-const daemon = await startAgentHostDaemon({
+const daemonOptions = {
   dbPath,
   gatewayUrl,
   keyStore,
@@ -81,17 +90,53 @@ const daemon = await startAgentHostDaemon({
   acpCommand: getArg("--acp-cmd") || undefined,
   acpArgs: acpArgsJson ? (JSON.parse(acpArgsJson) as string[]) : undefined,
   goldenTranscriptPath: getArg("--golden") || undefined,
-  onNotice: ({ code, message }) => process.stderr.write(`HOST_NOTICE ${code}: ${message}\n`),
-});
+  onNotice: ({ code, message }: { readonly code: string; readonly message: string }) =>
+    void process.stderr.write(`HOST_NOTICE ${code}: ${message}\n`),
+};
 
-process.stdout.write(
-  `HOST_READY ${JSON.stringify({
-    pid: process.pid,
-    agentId: daemon.agentId,
-    eventLogId: daemon.kernel.syncMeta.eventLogId,
-    headPts: daemon.kernel.syncMeta.lastPts,
-  })}\n`,
-);
+const reportReady = (daemon: AgentHostDaemonHandle): void => {
+  process.stdout.write(
+    `HOST_READY ${JSON.stringify({
+      pid: process.pid,
+      agentId: daemon.agentId,
+      eventLogId: daemon.kernel.syncMeta.eventLogId,
+      headPts: daemon.kernel.syncMeta.lastPts,
+    })}\n`,
+  );
+};
+
+const launchGrantFile = getArg("--launch-grant-file");
+let currentDaemon: () => AgentHostDaemonHandle | null;
+let close: () => Promise<void>;
+if (launchGrantFile) {
+  // 默认位置在主目录，会进入磁盘快照，因此云端必须明确指定 tmpfs 上的路径。
+  requireArg("--key-file");
+  const cloud = runCloudHost({
+    ...daemonOptions,
+    onReady: reportReady,
+    readLaunchGrant: async () => {
+      try {
+        return (await readFile(launchGrantFile, "utf8")).trim() || null;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      }
+    },
+  });
+  process.on("SIGUSR2", () => {
+    cloud.prepareForSnapshot().then(
+      () => process.stdout.write("HOST_SNAPSHOT_READY\n"),
+      (err: unknown) => process.stderr.write(`HOST_SNAPSHOT_FAILED ${String(err)}\n`),
+    );
+  });
+  currentDaemon = cloud.current;
+  close = cloud.close;
+} else {
+  const daemon = await startAgentHostDaemon(daemonOptions);
+  reportReady(daemon);
+  currentDaemon = () => daemon;
+  close = daemon.close;
+}
 
 // Support an optional stdin test command `FLOOD_DATA <convId> <runId> <chunks> <bytes>\n` for dual-WSS HoL test!
 process.stdin.setEncoding("utf8");
@@ -100,7 +145,7 @@ process.stdin.on("data", (line: string) => {
     const trimmed = part.trim();
     if (trimmed.startsWith("FLOOD_DATA ")) {
       const [, convId, runId, countStr, bytesStr] = trimmed.split(" ");
-      daemon.emitBulkDataStreamForTest({
+      currentDaemon()?.emitBulkDataStreamForTest({
         conversationId: convId!,
         runId: runId!,
         chunkCount: Number(countStr ?? 16),
@@ -112,7 +157,7 @@ process.stdin.on("data", (line: string) => {
 });
 
 const shutdown = async () => {
-  await daemon.close();
+  await close();
   process.exit(0);
 };
 process.once("SIGTERM", () => void shutdown());

@@ -1,5 +1,5 @@
 /**
- * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `410` for Host/Client and `411` for Gateway).
+ * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `411` for Host, `412` for Gateway and `410` for Client).
  *
  * Every runtime (`AgentHostRuntime`, `StatelessAgentGateway`, `GatewayClientRuntime`) executes these
  * exact DDL strings directly inside a forward-only `PRAGMA user_version` guarded transaction (refusing
@@ -7,8 +7,8 @@
  * verbatim into `agent-messaging-gateway-unified-spec.md` (§5.1, §6.1, §7.1) (`T77` / Probe A).
  */
 
-export const AGENT_HOST_SCHEMA_VERSION = 410;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 411;
+export const AGENT_HOST_SCHEMA_VERSION = 411;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 412;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 410;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS host_identity (
   singleton_id           INTEGER PRIMARY KEY CHECK (singleton_id = 1),
   agent_id               TEXT NOT NULL,
   account_id             TEXT NOT NULL,
-  needs_disaster_recovery INTEGER NOT NULL DEFAULT 0
+  needs_disaster_recovery INTEGER NOT NULL DEFAULT 0,
+  host_mode              TEXT NOT NULL DEFAULT 'local_hosted'
 );
 
 CREATE TABLE IF NOT EXISTS provider_instances (
@@ -233,11 +234,21 @@ CREATE TABLE IF NOT EXISTS agent_credentials (
   credential_id  TEXT PRIMARY KEY,
   agent_id       TEXT NOT NULL,
   public_key_jwk TEXT NOT NULL,
-  origin         TEXT NOT NULL CHECK (origin IN ('pairing', 'rotation')),
+  origin         TEXT NOT NULL CHECK (origin IN ('pairing', 'rotation', 'launch')),
   created_at_ms  INTEGER NOT NULL,
   ended_at_ms    INTEGER,
   end_reason     TEXT CHECK (end_reason IN ('superseded', 'revoked')),
   CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS agent_launches (
+  agent_id                TEXT PRIMARY KEY,
+  launch_id               TEXT NOT NULL,
+  grant_sha256            TEXT NOT NULL UNIQUE,
+  redeemable_at_ms        INTEGER NOT NULL,
+  expires_at_ms           INTEGER NOT NULL,
+  needs_disaster_recovery INTEGER NOT NULL,
+  redeemed_credential_id  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS mailbox_commands (
