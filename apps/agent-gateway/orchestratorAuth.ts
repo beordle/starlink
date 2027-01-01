@@ -8,7 +8,7 @@ import type * as Effect from "effect/Effect";
 
 import { type ProtocolInvariantError } from "@starlink/gateway-contracts";
 
-import { makeJwtVerifier, type JwtIssuerConfig } from "./clientAuth.ts";
+import { makeJwtVerifier, type JwtIssuerConfig } from "@starlink/access-tokens";
 
 export interface OrchestratorPrincipal {
   readonly orchestratorId: string;

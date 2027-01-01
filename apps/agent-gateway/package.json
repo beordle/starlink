@@ -5,13 +5,13 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
-    "./clientAuth": "./clientAuth.ts",
     "./kernel": "./kernel.ts",
     "./orchestratorAuth": "./orchestratorAuth.ts",
     "./mailboxDispatcher": "./mailboxDispatcher.ts",
     "./sourceRateLimiter": "./sourceRateLimiter.ts"
   },
   "dependencies": {
+    "@starlink/access-tokens": "*",
     "@starlink/gateway-contracts": "*",
     "@starlink/machine-link": "*",
     "@starlink/tunnel-forward": "*",

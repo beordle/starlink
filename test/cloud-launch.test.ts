@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 
 import { startLiveGatewayServer, type LiveGatewayServerHandle } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
 import { makeJwtOrchestratorAuthenticator } from "@starlink/agent-gateway/orchestratorAuth";
 import {

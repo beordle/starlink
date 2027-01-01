@@ -13,7 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as Scope from "effect/Scope";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import {
   ClientDatabaseRegistry,
   GatewayClientRuntime,

@@ -1,0 +1,14 @@
+{
+  "name": "@starlink/access-tokens",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@starlink/gateway-contracts": "*",
+    "effect": "^4.2.3",
+    "jose": "^6.3.1"
+  }
+}

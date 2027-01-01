@@ -12,7 +12,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 
 import { startLiveGatewayServer, type LiveGatewayServerHandle } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import type { AgentHostDaemonHandle } from "@starlink/agent-host-runtime";
 import {
   createTestIdentityProvider,
