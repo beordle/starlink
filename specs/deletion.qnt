@@ -106,6 +106,12 @@ module deletionProtocol {
     NodeLost, Upload, Commit, EndSession, DeleteObject, Record,
   }
 
+  action progress = any {
+    UserUnbinds, RetentionPasses, ReadGateway, BrainStarts, Upload, Commit, EndSession, DeleteObject, Record,
+  }
+
+  action walk = any { step, progress, progress }
+
   // ---------------------------------------------------------------- 性质
 
   /// 用户没有解绑，或没满期限，数据一定还在。
