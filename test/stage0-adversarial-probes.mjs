@@ -193,7 +193,7 @@ await runProbe(
         const res = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
-          body: JSON.stringify({ deviceId: "iphone-same", platform: "ios" }),
+          body: JSON.stringify({ deviceId: "iphone-same", platform: "ios", protocolVersion: 3 }),
         });
         return (await res.json()).ticket;
       };
@@ -281,6 +281,7 @@ await runProbe(
       const attacker = await openSouthConnection(gw, "control");
       attacker.send({
         type: "SOUTH_HELLO",
+        protocolVersion: 3,
         proof: await attacker.sign(evilKey, { agentId: "ag-victim" }),
         eventLogId: "evil-log",
         headPts: 0,
@@ -1801,6 +1802,7 @@ await runProbe(
       const evilKey = registerTestAgent(gw.kernel, { agentId: "ag-evil", accountId: "acc-evil" });
       evil.send({
         type: "SOUTH_HELLO",
+        protocolVersion: 3,
         proof: await evil.sign(evilKey, { agentId: "ag-evil" }),
         eventLogId: "elog_evil_1",
         headPts: 0,
@@ -2197,6 +2199,7 @@ await runProbe(
     const wedged = await openSouthConnection(gw, "control");
     wedged.send({
       type: "SOUTH_HELLO",
+      protocolVersion: 3,
       proof: await wedged.sign(b21Key, { agentId: "ag-b21" }),
       eventLogId: "elog_b21_1",
       headPts: 0,
@@ -2237,10 +2240,10 @@ await runProbe(
     r.cancelResultOrCode === "MAILBOX_ALREADY_CLAIMED",
 );
 
-// B22 (P0): ACP v2 `state_update: idle` carrying `error` (`usage_limit`) MUST trigger `awaiting_handoff`
-// (NEVER falsely succeed as `completed`!), AND non-chunk `agent_message` updates MUST be captured!
+// B22 (P0): ACP v2 `state_update: idle` carrying `error` (`usage_limit`) MUST fail cleanly with
+// `errorCode = "usage_limit"` (NEVER falsely succeed as `completed`!), AND non-chunk `agent_message` updates MUST be captured!
 await runProbe(
-  "B22 acp-v2-idle-error-usage-limit-handoff-and-full-agent-message",
+  "B22 acp-v2-idle-error-usage-limit-failed-and-full-agent-message",
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-b22-"));
     const gw = await startLiveGatewayServer({ clientAuthenticator });
@@ -2320,17 +2323,23 @@ await runProbe(
           const qConv = phone
             .getSnapshot()
             .conversations.find((c) => c.conversationId === "cv-quota");
+          const qItems = await phone.loadTimelineRange("ag-1", "cv-quota", 1, 2);
+          const qAsst = qItems.find((x) => x.itemId === "a-q");
           const mItems = await phone.loadTimelineRange("ag-1", "cv-fullmsg", 1, 2);
           const mAsst = mItems.find((x) => x.itemId === "a-m");
           return {
             quotaRunState: qConv?.activeRunState ?? "missing",
+            quotaStatus: qAsst?.payload.kind === "assistant_message" ? qAsst.payload.status : "none",
+            quotaErrorCode:
+              qAsst?.payload.kind === "assistant_message" ? (qAsst.payload.errorCode ?? "") : "",
             fullMsgStatus: mAsst?.payload.kind === "assistant_message" ? mAsst.payload.status : "none",
             fullMsgText:
               mAsst?.payload.kind === "assistant_message" ? mAsst.payload.textPreview : "",
           };
         },
         (r) =>
-          (r.quotaRunState === "awaiting_handoff" || r.quotaRunState === "idle") &&
+          r.quotaRunState === "idle" &&
+          (r.quotaStatus === "failed" || r.quotaStatus === "completed") &&
           r.fullMsgStatus === "completed",
         3500,
       );
@@ -2343,7 +2352,9 @@ await runProbe(
     }
   },
   (r) =>
-    r.quotaRunState === "awaiting_handoff" &&
+    r.quotaRunState === "idle" &&
+    r.quotaStatus === "failed" &&
+    r.quotaErrorCode === "usage_limit" &&
     r.fullMsgText.includes("FULL_NON_CHUNK_REPLY_OK"),
 );
 
@@ -2479,7 +2490,7 @@ await runProbe(
       const ticketRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
-        body: JSON.stringify({ deviceId: "dev-dos", platform: "ios" }),
+        body: JSON.stringify({ deviceId: "dev-dos", platform: "ios", protocolVersion: 3 }),
       });
       const { ticket } = await ticketRes.json();
 
@@ -3034,7 +3045,7 @@ await runProbe(
       const tRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${await identity.issue("acc-1")}` },
-        body: JSON.stringify({ deviceId: "dev-raw-b29", platform: "ios" }),
+        body: JSON.stringify({ deviceId: "dev-raw-b29", platform: "ios", protocolVersion: 3 }),
       });
       const { ticket } = await tRes.json();
       const rawWs = await new Promise((resolve) => {

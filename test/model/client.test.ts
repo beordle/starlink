@@ -126,6 +126,7 @@ class ClientWorld {
   private client!: AmgClientService["Service"];
   private initialTarget!: RenderedApprovalTarget;
 
+  private nowMs = NOW_MS;
   private connected = true;
   private activeSocket: { alive: boolean; readonly report: ReportTransport } | null = null;
   private readonly inFlight = new Map<
@@ -213,7 +214,7 @@ class ClientWorld {
                       );
                     }
                     return {
-                      serverNowMs: NOW_MS,
+                      serverNowMs: self.nowMs,
                       result: {
                         delivery: "committed",
                         resolvedItem: makeCard(self.cardEpoch, "decision_applied", 2),
@@ -234,18 +235,18 @@ class ClientWorld {
                   const id = req.params.clientCommandId;
                   if (self.gwLedger.get(id) === "pending") {
                     self.gwLedger.set(id, "cancelled");
-                    return { serverNowMs: NOW_MS, result: { cancelled: true } };
+                    return { serverNowMs: self.nowMs, result: { cancelled: true } };
                   }
-                  return { serverNowMs: NOW_MS, result: { cancelled: false } };
+                  return { serverNowMs: self.nowMs, result: { cancelled: false } };
                 }
 
                 if (req.method === "mailbox.getOutcome") {
                   const status = self.gwLedger.get(req.params.clientCommandId) ?? "absent";
                   if (status === "absent") {
-                    return { serverNowMs: NOW_MS, result: { found: false, reason: "absent" } };
+                    return { serverNowMs: self.nowMs, result: { found: false, reason: "absent" } };
                   }
                   return {
-                    serverNowMs: NOW_MS,
+                    serverNowMs: self.nowMs,
                     result: {
                       found: true,
                       mailboxSeq: 1,
@@ -259,7 +260,7 @@ class ClientWorld {
                 if (req.method === "sync.getDifference") {
                   const rev = self.gwLedger.get("a1") === "committed" ? 2 : 1;
                   return {
-                    serverNowMs: NOW_MS,
+                    serverNowMs: self.nowMs,
                     result: {
                       kind: "too_long",
                       agentId: AGENT,
@@ -275,7 +276,7 @@ class ClientWorld {
                   const committed = self.gwLedger.get("a1") === "committed";
                   const rev = committed ? 2 : 1;
                   return {
-                    serverNowMs: NOW_MS,
+                    serverNowMs: self.nowMs,
                     result: {
                       hostEventLogId: `log-${self.cardEpoch}`,
                       res: {
@@ -350,7 +351,7 @@ class ClientWorld {
       },
       this.client.kernel.getCursor(AGENT),
     );
-    this.client.kernel.markAgentSyncedFromRemote(AGENT, NOW_MS);
+    this.client.kernel.markAgentSyncedFromRemote(AGENT, this.nowMs);
     this.client.kernel.applyTimelineRange({
       agentId: AGENT,
       conversationId: CONV,
@@ -408,12 +409,12 @@ class ClientWorld {
     const existing = this.gwLedger.get(c)!;
     if (existing !== "absent") {
       return existing === "pending"
-        ? { delivery: "accepted_by_mailbox", mailboxSeq: 1, expiresAtMs: NOW_MS + 600_000 }
+        ? { delivery: "accepted_by_mailbox", mailboxSeq: 1, expiresAtMs: this.nowMs + 600_000 }
         : { delivery: "already_settled_tombstone", outcome: existing };
     }
     if (c === "t1") {
       this.gwLedger.set("t1", "pending");
-      return { delivery: "accepted_by_mailbox", mailboxSeq: 1, expiresAtMs: NOW_MS + 600_000 };
+      return { delivery: "accepted_by_mailbox", mailboxSeq: 1, expiresAtMs: this.nowMs + 600_000 };
     }
     this.gwLedger.set(c, "committed");
     return { delivery: "committed" };
@@ -437,7 +438,7 @@ class ClientWorld {
     assert.ok(d, `期望 ${c} 正在 inFlight`);
     this.inFlight.delete(c);
     const result = this.registerOnGateway(c);
-    Deferred.doneUnsafe(d, Effect.succeed({ result, serverNowMs: NOW_MS }));
+    Deferred.doneUnsafe(d, Effect.succeed({ result, serverNowMs: this.nowMs }));
     await this.settle();
   }
 
@@ -498,6 +499,13 @@ class ClientWorld {
       this.appScope = null;
     }
     await this.bootApp(false);
+    await this.settle();
+  }
+
+  async advancePastStopTtl(): Promise<void> {
+    const stepMs = 16 * 60_000;
+    this.nowMs += stepMs;
+    await this.runtime.runPromise(TestClock.adjust(`${stepMs} millis`));
     await this.settle();
   }
 
@@ -580,6 +588,7 @@ test("客户端发件箱与审批冻结：按模型的操作序列重放，本�
       RotateCard: { picks: [], run: (w) => w.rotateCard() },
       Reconnect: { picks: [], run: (w) => w.reconnect() },
       Restart: { picks: [], run: (w) => w.restart() },
+      AdvancePastStopTtl: { picks: [], run: (w) => w.advancePastStopTtl() },
     },
   }),
 );

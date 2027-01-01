@@ -49,6 +49,51 @@ export function prepareHostDatabaseInTx(db: DatabaseSync): void {
   if (!hasHostMode) {
     db.exec("ALTER TABLE host_identity ADD COLUMN host_mode TEXT NOT NULL DEFAULT 'local_hosted'");
   }
+  const hasHandoffColumn = db
+    .prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'handoff_generation'")
+    .get();
+  if (hasHandoffColumn) {
+    // 411 -> 412：移除跨引擎接力预约列；遗留的 awaiting_handoff 对应已失败的 attempt，直接落回 delegated。
+    db.exec(`
+      CREATE TABLE runs_v412 (
+        run_id                       TEXT PRIMARY KEY,
+        conversation_id              TEXT NOT NULL,
+        ordinal                      INTEGER NOT NULL,
+        queue_state                  TEXT NOT NULL,
+        latest_attempt_id            TEXT,
+        crash_recovery_count         INTEGER NOT NULL DEFAULT 0,
+        held_incident_resolved_at_ms INTEGER,
+        prompt_text                  TEXT NOT NULL,
+        assistant_item_id            TEXT NOT NULL,
+        created_at_ms                INTEGER NOT NULL,
+        UNIQUE (conversation_id, ordinal),
+        CHECK (
+          (queue_state IN ('queued', 'cancelled_in_queue', 'needs_user_confirmation_in_queue') AND latest_attempt_id IS NULL)
+          OR (queue_state = 'delegated' AND latest_attempt_id IS NOT NULL)
+        )
+      );
+      INSERT INTO runs_v412 (
+        run_id, conversation_id, ordinal, queue_state, latest_attempt_id,
+        crash_recovery_count, held_incident_resolved_at_ms, prompt_text, assistant_item_id, created_at_ms
+      )
+      SELECT
+        run_id,
+        conversation_id,
+        ordinal,
+        CASE WHEN queue_state = 'awaiting_handoff' THEN 'delegated' ELSE queue_state END,
+        latest_attempt_id,
+        crash_recovery_count,
+        held_incident_resolved_at_ms,
+        prompt_text,
+        assistant_item_id,
+        created_at_ms
+      FROM runs;
+      DROP TABLE runs;
+      ALTER TABLE runs_v412 RENAME TO runs;
+      CREATE INDEX IF NOT EXISTS idx_runs_conv_open
+        ON runs (conversation_id, queue_state, ordinal);
+    `);
+  }
 }
 
 export function readHostIdentity(db: DatabaseSync): HostIdentity | null {

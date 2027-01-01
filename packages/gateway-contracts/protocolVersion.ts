@@ -6,9 +6,12 @@
  */
 import { ProtocolInvariantError } from "./contracts.ts";
 
-/** 2：宿主机可以经 Control 连接领取机器票据（§6.7）。 */
-export const CONTROL_PROTOCOL_VERSION = 2;
-export const MIN_CONTROL_PROTOCOL_VERSION = 1;
+/**
+ * 2：宿主机可以经 Control 连接领取机器票据（§6.7）。
+ * 3：移除跨引擎接力预约，ExpectedRecoveryScope 收敛为四字段（继续兼容 v2 空 handoffReservations）。
+ */
+export const CONTROL_PROTOCOL_VERSION = 3;
+export const MIN_CONTROL_PROTOCOL_VERSION = 2;
 
 /** 不带版本号的对端早于这条约束，按版本 1 处理。 */
 export function assertSupportedProtocol(

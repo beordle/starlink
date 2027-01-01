@@ -99,7 +99,7 @@ SDK 通过 `accessToken: () => Promise<string>` 向应用索取令牌，拨号�
 - 启动后调用一次 `connect()`，上次没送出的指令随连接一起发送。
 - 界面从快照的 `outbox` 显示仍在本机的指令：`queued`、`sending`、`unconfirmed`（可能已送达，联网后核对）、`rejected`（不会再发送，附原因）。
 - `cancelPendingMailbox` 撤回指令，也用来清除 `rejected` 的记录。`queued` 的离线也能撤回，保证不执行；`sending` 和 `unconfirmed` 的不能撤回（`OUTBOX_DELIVERY_UNKNOWN`），界面应只提供“停止”，即提交 `turn.interrupt`。
-- 审批必须联网，不会排队。停止的有效期是 15 分钟，App 重启后作废。
+- 审批必须联网，不会排队。停止的有效期是 15 分钟，App 重启后仍在有效期内保持有效。
 
 ## 宿主机登记与鉴权（规范 §6.6）
 

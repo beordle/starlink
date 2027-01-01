@@ -1,13 +1,13 @@
 /**
- * Authoritative Executable SQLite Schema SSOT (`v5.3`, DDL format revisions `411` for Host, `412` for Gateway and `411` for Client).
+ * Authoritative Executable SQLite Schema SSOT (`v6.0`, DDL format revisions `412` for Host, `416` for Gateway and `412` for Client).
  *
  * Every runtime (`AgentHostRuntime`, `StatelessAgentGateway`, `GatewayClientRuntime`) executes these
  * exact DDL strings directly inside a forward-only `PRAGMA user_version` guarded transaction (refusing
- * to relabel or mutate databases above its supported `*_SCHEMA_VERSION`), and `syncSpec.ts` embeds them
- * verbatim into `agent-messaging-gateway-unified-spec.md` (§5.1, §6.1, §7.1) (`T77` / Probe A).
+ * to relabel or mutate databases above its supported `*_SCHEMA_VERSION`), and `docs/agent-messaging-gateway-unified-spec-v6.0.md`
+ * embeds them verbatim in §5.1, §6.1, §7.1.
  */
 
-export const AGENT_HOST_SCHEMA_VERSION = 411;
+export const AGENT_HOST_SCHEMA_VERSION = 412;
 export const GATEWAY_CONTROL_SCHEMA_VERSION = 416;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 412;
 
@@ -69,9 +69,6 @@ CREATE TABLE IF NOT EXISTS runs (
   ordinal                      INTEGER NOT NULL,
   queue_state                  TEXT NOT NULL,
   latest_attempt_id            TEXT,
-  handoff_generation           INTEGER NOT NULL DEFAULT 0,
-  handoff_reserved_attempt_id  TEXT,
-  handoff_expires_at_ms        INTEGER,
   crash_recovery_count         INTEGER NOT NULL DEFAULT 0,
   held_incident_resolved_at_ms INTEGER,
   prompt_text                  TEXT NOT NULL,
@@ -80,11 +77,7 @@ CREATE TABLE IF NOT EXISTS runs (
   UNIQUE (conversation_id, ordinal),
   CHECK (
     (queue_state IN ('queued', 'cancelled_in_queue', 'needs_user_confirmation_in_queue') AND latest_attempt_id IS NULL)
-    OR (queue_state IN ('delegated', 'awaiting_handoff') AND latest_attempt_id IS NOT NULL)
-  ),
-  CHECK (
-    (queue_state = 'awaiting_handoff' AND handoff_reserved_attempt_id IS NOT NULL AND handoff_reserved_attempt_id = latest_attempt_id AND handoff_expires_at_ms IS NOT NULL)
-    OR (queue_state != 'awaiting_handoff' AND handoff_reserved_attempt_id IS NULL AND handoff_expires_at_ms IS NULL)
+    OR (queue_state = 'delegated' AND latest_attempt_id IS NOT NULL)
   )
 );
 

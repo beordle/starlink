@@ -40,7 +40,7 @@ const requestTicket = (token: string | null, body: object = { deviceId: "dev-1",
   fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
     method: "POST",
     headers: token === null ? {} : { Authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ protocolVersion: 3, ...body }),
   });
 
 interface RawClient {

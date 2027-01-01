@@ -31,8 +31,6 @@ import {
   type EffectLane,
   type ExpectedRecoveryScope,
   type GetDifferenceResponse,
-  type HandoffRecoveryTarget,
-  type HandoffReservation,
   type InteractionOption,
   type LegacyPartialRecoveryScope,
   type MailboxCommand,
@@ -373,38 +371,6 @@ export class AgentHostRuntime {
   /**
    * Public SSOT inspection helpers (zero duplicate state columns!).
    */
-  getHandoffReservation(runId: string): HandoffReservation | null {
-    const row = this.db
-      .prepare(
-        `SELECT run_id, queue_state, handoff_generation, handoff_reserved_attempt_id, handoff_expires_at_ms
-         FROM runs
-         WHERE run_id = ?`,
-      )
-      .get(runId) as
-      | {
-          run_id: string;
-          queue_state: RunQueueState;
-          handoff_generation: number;
-          handoff_reserved_attempt_id: string | null;
-          handoff_expires_at_ms: number | null;
-        }
-      | undefined;
-    if (
-      !row ||
-      row.queue_state !== "awaiting_handoff" ||
-      row.handoff_reserved_attempt_id === null ||
-      row.handoff_expires_at_ms === null
-    ) {
-      return null;
-    }
-    return {
-      runId: row.run_id,
-      attemptId: row.handoff_reserved_attempt_id,
-      handoffGeneration: Number(row.handoff_generation),
-      expiresAtMs: Number(row.handoff_expires_at_ms),
-    };
-  }
-
   getRunStatus(runId: string): RunStatus | undefined {
     const row = this.db
       .prepare(
@@ -475,13 +441,8 @@ export class AgentHostRuntime {
          LEFT JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
          WHERE r.conversation_id = ?
            AND (? IS NULL OR r.run_id != ?)
-           AND (
-             r.queue_state = 'awaiting_handoff'
-             OR (
-               r.queue_state = 'delegated'
-               AND a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
-             )
-           )
+           AND r.queue_state = 'delegated'
+           AND a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
          LIMIT 1`,
       )
       .get(conversationId, excludeRunId ?? null, excludeRunId ?? null);
@@ -568,25 +529,13 @@ export class AgentHostRuntime {
         )
         .run();
 
-      // Freeze all `awaiting_handoff` runs, non-terminal attempts & queued runs into `needs_user_confirmation` (automatically deriving `queueHeld = true`!):
-      this.db
-        .prepare(
-          `UPDATE runs
-           SET queue_state = 'delegated',
-               handoff_reserved_attempt_id = NULL,
-               handoff_expires_at_ms = NULL,
-               handoff_generation = handoff_generation + 1
-           WHERE queue_state = 'awaiting_handoff'`,
-        )
-        .run();
-
+      // Freeze all non-terminal attempts & queued runs into `needs_user_confirmation` (automatically deriving `queueHeld = true`!):
       const openAttempts = this.db
         .prepare(
           `SELECT a.attempt_id, r.run_id, r.conversation_id, r.assistant_item_id
            FROM run_attempts a
            JOIN runs r ON r.run_id = a.run_id
-           WHERE a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
-              OR (r.latest_attempt_id = a.attempt_id AND a.status = 'failed' AND a.failure_reason IN ('usage_limit', 'auth_required') AND a.side_effect_may_have_started = 0)`,
+           WHERE a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')`,
         )
         .all() as {
         attempt_id: string;
@@ -1146,11 +1095,6 @@ export class AgentHostRuntime {
     scope: ExpectedRecoveryScope;
     heldQueueRows: { run_id: string; assistant_item_id: string }[];
     blockingAttempts: { attempt_id: string }[];
-    awaitingHandoffRows: {
-      run_id: string;
-      handoff_generation: number;
-      handoff_reserved_attempt_id: string | null;
-    }[];
   } {
     const conv = this.db
       .prepare("SELECT 1 AS ok FROM conversations WHERE conversation_id = ? AND deleted = 0")
@@ -1181,42 +1125,22 @@ export class AgentHostRuntime {
          ORDER BY r.ordinal ASC, a.attempt_no ASC`,
       )
       .all(conversationId) as { attempt_id: string }[];
-    const awaitingHandoffRows = this.db
-      .prepare(
-        `SELECT run_id, handoff_generation, handoff_reserved_attempt_id
-         FROM runs
-         WHERE conversation_id = ? AND queue_state = 'awaiting_handoff'
-         ORDER BY ordinal ASC`,
-      )
-      .all(conversationId) as {
-      run_id: string;
-      handoff_generation: number;
-      handoff_reserved_attempt_id: string | null;
-    }[];
     const ids = heldQueueRows.map((r) => r.run_id);
     const blockingAttemptIds = blockingAttempts.map((a) => a.attempt_id);
-    const handoffReservations: HandoffRecoveryTarget[] = awaitingHandoffRows.map((h) => ({
-      runId: h.run_id,
-      attemptId: String(h.handoff_reserved_attempt_id ?? ""),
-      handoffGeneration: Number(h.handoff_generation),
-    }));
     const scopeDigest = computeRecoveryScopeDigest({
       log,
       ids,
       blockingAttemptIds,
-      handoffReservations,
     });
     return {
       scope: {
         log,
         ids,
         blockingAttemptIds,
-        handoffReservations,
         scopeDigest,
       },
       heldQueueRows,
       blockingAttempts,
-      awaitingHandoffRows,
     };
   }
 
@@ -1577,7 +1501,7 @@ export class AgentHostRuntime {
          LEFT JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
          WHERE r.conversation_id = ?
            AND (
-             r.queue_state IN ('queued', 'awaiting_handoff')
+             r.queue_state = 'queued'
              OR (
                r.queue_state = 'delegated'
                AND a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
@@ -2093,10 +2017,7 @@ export class AgentHostRuntime {
       .prepare(
         `UPDATE runs
          SET queue_state = 'delegated',
-             latest_attempt_id = ?,
-             handoff_reserved_attempt_id = NULL,
-             handoff_expires_at_ms = NULL,
-             handoff_generation = handoff_generation + 1
+             latest_attempt_id = ?
          WHERE run_id = ?`,
       )
       .run(attemptId, input.runId);
@@ -2185,7 +2106,7 @@ export class AgentHostRuntime {
            LEFT JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
            WHERE r.conversation_id = ?
              AND (
-               r.queue_state IN ('queued', 'awaiting_handoff')
+               r.queue_state = 'queued'
                OR (r.queue_state = 'delegated' AND a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling'))
              )`,
         )
@@ -2322,168 +2243,6 @@ export class AgentHostRuntime {
       )
       .get(attemptId);
     return row !== undefined;
-  }
-
-  /**
-   * Cross-Provider Handoff creating an immutable `Attempt N+1` on a new `providerInstanceId`.
-   * Requires BOTH:
-   * 1. Verified absence of side-effect risk (`side_effect_may_have_started = 0` and zero dispatched non-deny approval decisions).
-   * 2. An active, non-expired `HandoffReservation` on `runs` (`queue_state = 'awaiting_handoff'`), matching optional
-   *    `(expectedAttemptId, expectedHandoffGeneration)` — immediately invalidated if the user clicked Stop (`interruptTurn`)!
-   */
-  handoffRunToProvider(input: {
-    principalId: string;
-    commandId: string;
-    conversationId: string;
-    runId: string;
-    newProviderInstanceId: string;
-    newNativeThreadRef: string;
-    expectedAttemptId: string;
-    expectedHandoffGeneration: number;
-    nowMs: number;
-  }): { runAttemptId: string } {
-    if (
-      typeof input.expectedAttemptId !== "string" ||
-      input.expectedAttemptId.length === 0 ||
-      typeof input.expectedHandoffGeneration !== "number" ||
-      !Number.isInteger(input.expectedHandoffGeneration)
-    ) {
-      throw new ProtocolInvariantError(
-        "HANDOFF_RESERVATION_BINDING_REQUIRED",
-        "handoffRunToProvider requires mandatory expectedAttemptId and expectedHandoffGeneration",
-      );
-    }
-    assertRoutingIdentifierBounds("commandId", input.commandId);
-    assertRoutingIdentifierBounds("conversationId", input.conversationId);
-    assertRoutingIdentifierBounds("runId", input.runId, PROTOCOL_LIMITS.MAX_RUN_ID_BYTES);
-    assertRoutingIdentifierBounds("newProviderInstanceId", input.newProviderInstanceId);
-    return this.withEventSinkTx(input.principalId, input.commandId, input.nowMs, (allocPts) => {
-      const prev = this.db
-        .prepare(
-          `SELECT r.assistant_item_id, r.queue_state, r.handoff_generation, r.handoff_reserved_attempt_id, r.handoff_expires_at_ms,
-                  a.attempt_id, a.attempt_no, a.status, a.failure_reason, a.side_effect_may_have_started, a.stop_requested_at_ms
-           FROM runs r
-           JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
-           WHERE r.run_id = ? AND r.conversation_id = ?`,
-        )
-        .get(input.runId, input.conversationId) as
-        | {
-            assistant_item_id: string;
-            queue_state: RunQueueState;
-            handoff_generation: number;
-            handoff_reserved_attempt_id: string | null;
-            handoff_expires_at_ms: number | null;
-            attempt_id: string;
-            attempt_no: number;
-            status: AttemptStatus;
-            failure_reason: string | null;
-            side_effect_may_have_started: number;
-            stop_requested_at_ms: number | null;
-          }
-        | undefined;
-      if (!prev) throw new ProtocolInvariantError("RUN_NOT_FOUND", "Run missing");
-
-      if (
-        Number(prev.side_effect_may_have_started) === 1 ||
-        this.hasDispatchedApprovalDecisionInternal(prev.attempt_id) ||
-        prev.status === "unknown" ||
-        prev.status === "needs_user_confirmation" ||
-        !(prev.status === "failed" && ["usage_limit", "auth_required"].includes(prev.failure_reason ?? ""))
-      ) {
-        throw new ProtocolInvariantError(
-          "UNSAFE_HANDOFF_UNVERIFIED_SIDE_EFFECTS",
-          `Cannot automatically hand off from status=${prev.status} (sideEffect=${String(prev.side_effect_may_have_started)}, reason=${String(prev.failure_reason)})`,
-        );
-      }
-
-      if (
-        prev.stop_requested_at_ms !== null ||
-        prev.queue_state !== "awaiting_handoff" ||
-        prev.handoff_reserved_attempt_id !== prev.attempt_id ||
-        prev.handoff_expires_at_ms === null ||
-        input.nowMs >= Number(prev.handoff_expires_at_ms) ||
-        input.expectedAttemptId !== prev.handoff_reserved_attempt_id ||
-        input.expectedHandoffGeneration !== Number(prev.handoff_generation)
-      ) {
-        throw new ProtocolInvariantError(
-          "HANDOFF_RESERVATION_INVALIDATED",
-          `Handoff reservation for run ${input.runId} is no longer valid (queue_state=${prev.queue_state})`,
-        );
-      }
-
-      // v3.5 P1 Fix (Probe 04): Enforce single serial execution slot across handoff, retry, and normal queue promotion!
-      if (
-        this.isConversationQueueHeld(input.conversationId) ||
-        this.hasOtherActiveOrReservedSlot(input.conversationId, input.runId)
-      ) {
-        throw new ProtocolInvariantError(
-          "CONVERSATION_SLOT_BUSY",
-          `Conversation ${input.conversationId} already has an active or blocked run slot; cannot spawn concurrent handoff attempt`,
-        );
-      }
-
-      this.ensureProviderInstanceRow(
-        input.newProviderInstanceId,
-        (
-          this.db
-            .prepare("SELECT provider_kind FROM provider_instances WHERE provider_instance_id = ?")
-            .get(input.newProviderInstanceId) as { provider_kind: string } | undefined
-        )?.provider_kind ?? "acp_native",
-      );
-
-      const pts = allocPts();
-      // Update conversation's default future binding while leaving `Attempt 1` in `run_attempts` 100% IMMUTABLE!
-      this.db
-        .prepare(
-          `UPDATE conversations
-           SET default_provider_instance_id = ?, default_native_thread_ref = ?, updated_pts = ?
-           WHERE conversation_id = ?`,
-        )
-        .run(
-          input.newProviderInstanceId,
-          input.newNativeThreadRef,
-          pts,
-          input.conversationId,
-        );
-
-      const nextAttemptId = this.spawnAttemptAndStartEffectInternal({
-        conversationId: input.conversationId,
-        runId: input.runId,
-        attemptNo: Number(prev.attempt_no) + 1,
-        providerInstanceId: input.newProviderInstanceId,
-        nativeThreadRef: input.newNativeThreadRef,
-        nowMs: input.nowMs,
-      });
-
-      const up = this.upsertTimelineItemInternal({
-        conversationId: input.conversationId,
-        itemId: prev.assistant_item_id,
-        runId: input.runId,
-        runAttemptId: nextAttemptId,
-        countsAsUnread: false,
-        payload: {
-          kind: "assistant_message",
-          runId: input.runId,
-          attemptId: nextAttemptId,
-          status: "queued",
-          textPreview: "",
-        },
-        nowMs: input.nowMs,
-        pts,
-      });
-      return {
-        result: { runAttemptId: nextAttemptId },
-        events: this.eventsForUpsert(up.convSummary, up.item),
-      };
-    }, computeCommandPayloadSha256({
-      kind: "handoffRunToProvider",
-      conversationId: input.conversationId,
-      runId: input.runId,
-      newProviderInstanceId: input.newProviderInstanceId,
-      newNativeThreadRef: input.newNativeThreadRef,
-      expectedAttemptId: input.expectedAttemptId,
-      expectedHandoffGeneration: input.expectedHandoffGeneration,
-    }));
   }
 
   hasCommandReceipt(principalId: string, commandId: string, expectedPayloadSha256?: string): boolean {
@@ -3609,7 +3368,6 @@ export class AgentHostRuntime {
 
         const isInterruptible = [
           "queued",
-          "awaiting_handoff",
           "starting",
           "running",
           "waiting_interaction",
@@ -3640,30 +3398,7 @@ export class AgentHostRuntime {
         }
         affectedAttemptId = attemptId;
 
-        // Case 0: Run is holding `awaiting_handoff` reservation -> release slot, update `assistant_message` in `timeline_items`, & promote next queued run!
-        if (queueState === "awaiting_handoff") {
-          const pts = allocPts();
-          const itemEvents = this.releaseAwaitingHandoffRunsInternal(
-            input.conversationId,
-            input.nowMs,
-            pts,
-          );
-          this.promoteNextQueuedRunIfIdle(input.conversationId, input.nowMs);
-          return {
-            result: { status: "failed" as RunStatus },
-            events: [
-              ...itemEvents,
-              {
-                eventKind: "conv_upsert",
-                conversationId: input.conversationId,
-                targetId: input.conversationId,
-                summary: this.buildSummaryView(input.conversationId),
-              },
-            ],
-          };
-        }
-
-        // Case 0b: Disaster-recovery frozen run (`needs_user_confirmation` or `needs_user_confirmation_in_queue`) explicitly cancelled by user!
+        // Case 0: Disaster-recovery frozen run (`needs_user_confirmation` or `needs_user_confirmation_in_queue`) explicitly cancelled by user!
         if (queueState === "needs_user_confirmation_in_queue" || attemptStatus === "needs_user_confirmation") {
           const pts = allocPts();
           if (attemptId === null) {
@@ -3930,143 +3665,6 @@ export class AgentHostRuntime {
     return this.collectOutdatedInteractionEventsInternal(attemptIds, nowMs, pts, opts);
   }
 
-  private releaseAwaitingHandoffRunsInternal(
-    conversationId: string,
-    nowMs: number,
-    pts: number,
-    filter?: {
-      readonly onlyAttemptId?: string;
-      readonly expectedHandoffGeneration?: number;
-      readonly expiredBy?: number;
-    },
-  ): PtsDomainEvent[] {
-    const waitingRows = this.db
-      .prepare(
-        `SELECT r.run_id, r.assistant_item_id, r.handoff_generation, r.handoff_reserved_attempt_id,
-                r.handoff_expires_at_ms, a.attempt_id, a.failure_reason
-         FROM runs r
-         JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
-         WHERE r.conversation_id = ? AND r.queue_state = 'awaiting_handoff'`,
-      )
-      .all(conversationId) as {
-      run_id: string;
-      assistant_item_id: string;
-      handoff_generation: number;
-      handoff_reserved_attempt_id: string | null;
-      handoff_expires_at_ms: number;
-      attempt_id: string;
-      failure_reason: string | null;
-    }[];
-
-    const events: PtsDomainEvent[] = [];
-    for (const w of waitingRows) {
-      if (filter?.expiredBy !== undefined && filter.expiredBy < Number(w.handoff_expires_at_ms)) {
-        continue;
-      }
-      if (
-        filter?.onlyAttemptId !== undefined &&
-        w.handoff_reserved_attempt_id !== filter.onlyAttemptId
-      ) {
-        continue;
-      }
-      if (
-        filter?.expectedHandoffGeneration !== undefined &&
-        Number(w.handoff_generation) !== filter.expectedHandoffGeneration
-      ) {
-        continue;
-      }
-      this.db
-        .prepare(
-          `UPDATE runs
-           SET queue_state = 'delegated',
-               handoff_reserved_attempt_id = NULL,
-               handoff_expires_at_ms = NULL,
-               handoff_generation = handoff_generation + 1
-           WHERE run_id = ?`,
-        )
-        .run(w.run_id);
-      const existingItem = this.db
-        .prepare("SELECT payload_json FROM timeline_items WHERE conversation_id = ? AND item_id = ?")
-        .get(conversationId, w.assistant_item_id) as { payload_json: string } | undefined;
-      const prevText =
-        existingItem &&
-        (JSON.parse(existingItem.payload_json) as TimelineItemPayload).kind === "assistant_message"
-          ? ((JSON.parse(existingItem.payload_json) as Extract<
-              TimelineItemPayload,
-              { kind: "assistant_message" }
-            >).textPreview ?? "")
-          : "[已放弃跨引擎接力]";
-      const up = this.upsertTimelineItemInternal({
-        conversationId,
-        itemId: w.assistant_item_id,
-        runId: w.run_id,
-        runAttemptId: w.attempt_id,
-        countsAsUnread: false,
-        payload: {
-          kind: "assistant_message",
-          runId: w.run_id,
-          attemptId: w.attempt_id,
-          status: "failed",
-          ...(w.failure_reason ? { errorCode: w.failure_reason } : {}),
-          textPreview: prevText,
-        },
-        nowMs,
-        pts,
-      });
-      events.push({
-        eventKind: "item_upsert",
-        conversationId,
-        targetId: up.item.itemId,
-        item: up.item,
-      });
-    }
-    return events;
-  }
-
-  /** 释放逾期无人接力的位置，并提升同会话的下一个任务。到期时刻只看 `handoff_expires_at_ms`。 */
-  expireStaleHandoffReservations(nowMs: number): number {
-    const convs = this.db
-      .prepare(
-        `SELECT DISTINCT conversation_id FROM runs
-         WHERE queue_state = 'awaiting_handoff' AND handoff_expires_at_ms <= ?`,
-      )
-      .all(nowMs) as { conversation_id: string }[];
-    let released = 0;
-    for (const c of convs) {
-      this.withEventSinkTx(
-        `agent:${this.agentId}`,
-        `handoff_ttl_expire:${c.conversation_id}:${nowMs}`,
-        nowMs,
-        (allocPts) => {
-          const pts = allocPts();
-          const itemEvents = this.releaseAwaitingHandoffRunsInternal(
-            c.conversation_id,
-            nowMs,
-            pts,
-            { expiredBy: nowMs },
-          );
-          if (itemEvents.length === 0) return { result: 0, events: [] };
-          released += itemEvents.length;
-          this.promoteNextQueuedRunIfIdle(c.conversation_id, nowMs);
-          const summary = this.buildSummaryView(c.conversation_id);
-          return {
-            result: itemEvents.length,
-            events: [
-              ...itemEvents,
-              {
-                eventKind: "conv_upsert",
-                conversationId: c.conversation_id,
-                targetId: c.conversation_id,
-                summary,
-              },
-            ],
-          };
-        },
-      );
-    }
-    return released;
-  }
-
   /**
    * v5.0 Exact Final-Serialization Recovery Chunk Packer (`Probes B & B2`):
    * Shared identically by Batch 0 (`resumeConversationQueue`) and Continuation Batches `1..N` (`drainQueueRecoveryOperation`).
@@ -4227,39 +3825,24 @@ export class AgentHostRuntime {
     expectedRecovery?: ExpectedRecoveryScope | LegacyPartialRecoveryScope;
     requireExpectedRecovery?: boolean;
     targetAttemptId?: string;
-    expectedHandoffGeneration?: number;
     nowMs: number;
   }): ConversationSummaryView {
     assertRoutingIdentifierBounds("commandId", input.commandId);
     assertRoutingIdentifierBounds("conversationId", input.conversationId);
-    if (input.expectedHandoffGeneration !== undefined && input.targetAttemptId === undefined) {
-      throw new ProtocolInvariantError(
-        "RESUME_RESERVATION_TARGET_REQUIRED",
-        "expectedHandoffGeneration is scoped per Run and must be paired with targetAttemptId",
-      );
-    }
     const isTargeted = input.targetAttemptId !== undefined;
-    if (input.requireExpectedRecovery === true && !isTargeted) {
-      validateCompleteExpectedRecoveryScope(input.expectedRecovery);
-    }
-    const canonicalExpectedRecovery = input.expectedRecovery
+    const observedRecovery =
+      input.requireExpectedRecovery === true && !isTargeted
+        ? validateCompleteExpectedRecoveryScope(input.expectedRecovery)
+        : input.expectedRecovery;
+    const canonicalExpectedRecovery = observedRecovery
       ? {
-          log: input.expectedRecovery.log,
-          ids: [...input.expectedRecovery.ids],
-          ...(input.expectedRecovery.blockingAttemptIds !== undefined
-            ? { blockingAttemptIds: [...input.expectedRecovery.blockingAttemptIds] }
+          log: observedRecovery.log,
+          ids: [...observedRecovery.ids],
+          ...(observedRecovery.blockingAttemptIds !== undefined
+            ? { blockingAttemptIds: [...observedRecovery.blockingAttemptIds] }
             : {}),
-          ...(input.expectedRecovery.handoffReservations !== undefined
-            ? {
-                handoffReservations: input.expectedRecovery.handoffReservations.map((h) => ({
-                  runId: h.runId,
-                  attemptId: h.attemptId,
-                  handoffGeneration: h.handoffGeneration,
-                })),
-              }
-            : {}),
-          ...(input.expectedRecovery.scopeDigest !== undefined
-            ? { scopeDigest: input.expectedRecovery.scopeDigest }
+          ...(observedRecovery.scopeDigest !== undefined
+            ? { scopeDigest: observedRecovery.scopeDigest }
             : {}),
         }
       : undefined;
@@ -4270,9 +3853,6 @@ export class AgentHostRuntime {
       targetAttemptId: input.targetAttemptId,
       ...(canonicalExpectedRecovery !== undefined
         ? { expectedRecovery: canonicalExpectedRecovery }
-        : {}),
-      ...(input.expectedHandoffGeneration !== undefined
-        ? { expectedHandoffGeneration: input.expectedHandoffGeneration }
         : {}),
     });
     let resolvedAttemptIds: string[] = [];
@@ -4294,69 +3874,32 @@ export class AgentHostRuntime {
         const matchingAttempts = isTargeted
           ? liveTargets.blockingAttempts.filter((a) => a.attempt_id === input.targetAttemptId)
           : liveTargets.blockingAttempts;
-        const awaitingHandoffRows = liveTargets.awaitingHandoffRows;
 
-        const matchingAwaitingHandoffRows = awaitingHandoffRows.filter((r) => {
-          if (isTargeted && r.handoff_reserved_attempt_id !== input.targetAttemptId) {
-            return false;
-          }
-          if (
-            input.expectedHandoffGeneration !== undefined &&
-            Number(r.handoff_generation) !== input.expectedHandoffGeneration
-          ) {
-            return false;
-          }
-          return true;
-        });
-
-        if (
-          input.expectedHandoffGeneration !== undefined &&
-          awaitingHandoffRows.length > 0 &&
-          matchingAwaitingHandoffRows.length === 0
-        ) {
+        // Targeted resume (`targetAttemptId !== undefined`) is scoped strictly to that attempt's
+        // unresolved blocking incident; it MUST NOT unfreeze unrelated disaster-recovery queue items.
+        if (isTargeted && matchingAttempts.length === 0) {
           throw new ProtocolInvariantError(
             "RESUME_TARGET_INVALIDATED",
-            `Expected handoff generation ${String(input.expectedHandoffGeneration)} is no longer current`,
-          );
-        }
-
-        // v4.1 Probe C Fix: A targeted resume (`targetAttemptId !== undefined`) is scoped strictly to that attempt's
-        // unresolved blocking incident or `awaiting_handoff` reservation; it MUST NOT release a newer attempt's reservation
-        // or unfreeze unrelated disaster-recovery queue items!
-        if (isTargeted && matchingAttempts.length === 0 && matchingAwaitingHandoffRows.length === 0) {
-          throw new ProtocolInvariantError(
-            "RESUME_TARGET_INVALIDATED",
-            `Target attempt '${input.targetAttemptId}' has no active blocking incident or handoff reservation`,
+            `Target attempt '${input.targetAttemptId}' has no active blocking incident`,
           );
         }
 
         const heldQueueRows = isTargeted ? [] : liveTargets.heldQueueRows;
 
-        // v5.0 Complete Recovery Authorization Verification (`v4.9` Probe A):
-        // 1. Public Client/Gateway calls (`requireExpectedRecovery === true`) ALREADY validated all 5 required fields.
-        // 2. Even on direct Host calls passing a partial `{ log, ids }`, omitted `blockingAttemptIds` or `handoffReservations`
-        //    NEVER default to authorized — they default to `[]` (authorizing ZERO unacknowledged incidents/handoffs)!
-        const observed = input.expectedRecovery;
+        // Complete Recovery Authorization Verification:
+        // 1. Public Client/Gateway calls (`requireExpectedRecovery === true`) ALREADY validated all 4 required fields.
+        // 2. Even on direct Host calls passing a partial `{ log, ids }`, omitted `blockingAttemptIds`
+        //    NEVER default to authorized — they default to `[]` (authorizing ZERO unacknowledged incidents)!
+        const observed = observedRecovery;
         if (observed !== undefined) {
           const currentScope = liveTargets.scope;
           const expectedBlockingIds = observed.blockingAttemptIds ?? [];
-          const expectedHandoffs = observed.handoffReservations ?? [];
           const idsMatch =
             observed.ids.length === currentScope.ids.length &&
             currentScope.ids.every((id, idx) => id === observed.ids[idx]);
           const blockingMatch =
             expectedBlockingIds.length === currentScope.blockingAttemptIds.length &&
             currentScope.blockingAttemptIds.every((id, idx) => id === expectedBlockingIds[idx]);
-          const handoffsMatch =
-            expectedHandoffs.length === currentScope.handoffReservations.length &&
-            currentScope.handoffReservations.every((h, idx) => {
-              const exp = expectedHandoffs[idx]!;
-              return (
-                h.runId === exp.runId &&
-                h.attemptId === exp.attemptId &&
-                h.handoffGeneration === exp.handoffGeneration
-              );
-            });
           const digestMatch =
             observed.scopeDigest === undefined ||
             observed.scopeDigest === currentScope.scopeDigest;
@@ -4365,7 +3908,6 @@ export class AgentHostRuntime {
             observed.log !== currentScope.log ||
             !idsMatch ||
             !blockingMatch ||
-            !handoffsMatch ||
             !digestMatch
           ) {
             throw new ProtocolInvariantError(
@@ -4386,11 +3928,7 @@ export class AgentHostRuntime {
             .run(input.nowMs, ma.attempt_id);
         }
 
-        if (
-          matchingAttempts.length === 0 &&
-          heldQueueRows.length === 0 &&
-          matchingAwaitingHandoffRows.length === 0
-        ) {
+        if (matchingAttempts.length === 0 && heldQueueRows.length === 0) {
           return {
             result: this.buildSummaryView(input.conversationId),
             events: [],
@@ -4399,28 +3937,14 @@ export class AgentHostRuntime {
 
         const pts = allocPts();
 
-        // v3.6 Fix 4 (T54) + v4.1 Probe C Scope Filter: Only release matching `awaiting_handoff` reservation(s)!
-        const handoffReleaseEvents = this.releaseAwaitingHandoffRunsInternal(
-          input.conversationId,
-          input.nowMs,
-          pts,
-          {
-            onlyAttemptId: input.targetAttemptId,
-            expectedHandoffGeneration: input.expectedHandoffGeneration,
-          },
-        );
-        // v3.6 Fix 5 (T55): Transition any remaining `decision_uncertain` cards on resolved attempts to `decision_superseded`!
+        // Transition any remaining `decision_uncertain` cards on resolved attempts to `decision_superseded`!
         const supersededCardEvents = this.reprojectUncertainInteractionsForAttemptsInternal(
           matchingAttempts.map((m) => m.attempt_id),
           input.nowMs,
           pts,
-          { priorEvents: handoffReleaseEvents },
         );
 
-        const priorEvents: PtsDomainEvent[] = [
-          ...handoffReleaseEvents,
-          ...supersededCardEvents,
-        ];
+        const priorEvents: PtsDomainEvent[] = [...supersededCardEvents];
 
         if (heldQueueRows.length > 0) {
           const currentLogId = this.syncMeta.eventLogId;
@@ -5052,17 +4576,6 @@ export class AgentHostRuntime {
         }
 
         // `turn_finished`:
-        const attemptMeta = this.db
-          .prepare(
-            `SELECT a.side_effect_may_have_started, p.capabilities_json
-             FROM run_attempts a
-             JOIN provider_instances p ON p.provider_instance_id = a.provider_instance_id
-             WHERE a.attempt_id = ?`,
-          )
-          .get(input.runAttemptId) as {
-          side_effect_may_have_started: number;
-          capabilities_json: string;
-        };
         const dispatchedApproval = this.hasDispatchedApprovalDecisionInternal(input.runAttemptId);
         if (dispatchedApproval) {
           this.db
@@ -5071,41 +4584,12 @@ export class AgentHostRuntime {
             )
             .run(input.runAttemptId);
         }
-        const sideEffectStarted =
-          Number(attemptMeta.side_effect_may_have_started) === 1 || dispatchedApproval;
-        const stopIntentRecorded =
-          curStatus === "cancelling" ||
-          Number(row.pending_interrupt ?? 0) === 1 ||
-          (row.stop_requested_at_ms !== null && row.stop_requested_at_ms !== undefined);
-        const caps = JSON.parse(attemptMeta.capabilities_json) as ProviderCapabilities;
-        const reserveForHandoff =
-          m.outcome === "failed" &&
-          !sideEffectStarted &&
-          !stopIntentRecorded &&
-          ["usage_limit", "auth_required"].includes(m.failureReason ?? "") &&
-          caps.supportsProviderSwitchingViaHandoff;
 
         this.db
           .prepare(
             "UPDATE run_attempts SET status = ?, failure_reason = ?, incident_resolved_at_ms = NULL, settled_at_ms = ? WHERE attempt_id = ?",
           )
           .run(m.outcome, m.failureReason ?? null, input.nowMs, input.runAttemptId);
-        if (reserveForHandoff) {
-          this.db
-            .prepare(
-              `UPDATE runs
-               SET queue_state = 'awaiting_handoff',
-                   handoff_reserved_attempt_id = ?,
-                   handoff_expires_at_ms = ?,
-                   handoff_generation = handoff_generation + 1
-               WHERE run_id = ?`,
-            )
-            .run(
-              input.runAttemptId,
-              input.nowMs + PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS,
-              input.runId,
-            );
-        }
         // Cancel any still-queued respond effects on settlement
         this.db
           .prepare(
@@ -5118,7 +4602,6 @@ export class AgentHostRuntime {
           pts,
         );
         const countsAsUnread = m.outcome === "completed" || m.outcome === "failed";
-        const projectedRunStatus: RunStatus = reserveForHandoff ? "awaiting_handoff" : m.outcome;
         const up = this.upsertTimelineItemInternal({
           conversationId: input.conversationId,
           itemId: String(row.assistant_item_id),
@@ -5129,7 +4612,7 @@ export class AgentHostRuntime {
             kind: "assistant_message",
             runId: input.runId,
             attemptId: input.runAttemptId,
-            status: projectedRunStatus,
+            status: m.outcome,
             ...(m.failureReason ? { errorCode: m.failureReason } : {}),
             textPreview: m.textPreview,
           },
@@ -5247,7 +4730,7 @@ export class AgentHostRuntime {
   }
 
   /**
-   * 是否还有不必等用户就会继续的任务：已交给引擎或等待审批的、预留给接力的，以及排在未被暂停的队列里的。
+   * 是否还有不必等用户就会继续的任务：已交给引擎或等待审批的，以及排在未被暂停的队列里的。
    * 云端大脑据此报告忙闲（规范 §6.7 第 5 点）；队列因故暂停时，要等用户确认，不需要大脑一直运行。
    */
   hasUnfinishedWork(): boolean {
@@ -5255,8 +4738,7 @@ export class AgentHostRuntime {
       .prepare(
         `SELECT 1 FROM run_attempts
          WHERE status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
-         UNION ALL
-         SELECT 1 FROM runs WHERE queue_state = 'awaiting_handoff' LIMIT 1`,
+         LIMIT 1`,
       )
       .get();
     if (isActive) return true;
@@ -5875,24 +5357,18 @@ export class AgentHostRuntime {
     }
   }
 
-  /** 处理所有已到期的事项：等不到开始信号的停止，以及无人接力的预约。返回处理了几项。 */
+  /** 处理所有已到期的事项：等不到开始信号的停止。返回处理了几项。 */
   settleDeadlines(nowMs: number, earlyStopGraceMs?: number): number {
-    return (
-      this.enforceEarlyStopGraceTimeout(nowMs, earlyStopGraceMs) +
-      this.expireStaleHandoffReservations(nowMs)
-    );
+    return this.enforceEarlyStopGraceTimeout(nowMs, earlyStopGraceMs);
   }
 
   /** 下一次需要调用 `settleDeadlines` 的时刻；没有待到期的事项时为 null。 */
   nextDeadlineMs(earlyStopGraceMs: number = PROTOCOL_LIMITS.EARLY_STOP_GRACE_MS): number | null {
     const { due } = this.db
       .prepare(
-        `SELECT MIN(due) AS due FROM (
-           SELECT pending_interrupt_at_ms + ? AS due FROM run_attempts
-           WHERE pending_interrupt = 1 AND provider_turn_started = 0 AND status = 'cancelling'
-           UNION ALL
-           SELECT handoff_expires_at_ms FROM runs WHERE queue_state = 'awaiting_handoff'
-         )`,
+        `SELECT MIN(pending_interrupt_at_ms + ?) AS due
+         FROM run_attempts
+         WHERE pending_interrupt = 1 AND provider_turn_started = 0 AND status = 'cancelling'`,
       )
       .get(earlyStopGraceMs) as { due: number | null };
     return due === null ? null : Number(due);
@@ -6285,7 +5761,7 @@ export class AgentHostRuntime {
            LEFT JOIN run_attempts a ON a.attempt_id = r.latest_attempt_id
            WHERE r.conversation_id IN (SELECT conversation_id FROM top_convs)
              AND (
-               r.queue_state IN ('queued', 'awaiting_handoff')
+               r.queue_state = 'queued'
                OR (
                  r.queue_state = 'delegated'
                  AND a.status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
