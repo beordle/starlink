@@ -161,6 +161,10 @@ class WebSocketTunnel implements TunnelConnection {
     return this.streams.size;
   }
 
+  get bufferedAmount(): number {
+    return this.socket.bufferedAmount;
+  }
+
   openStream(head: object, mode: ForwardStreamMode): OutboundTunnelStream {
     if (!this.isOpen) {
       throw new ProtocolInvariantError("STREAM_INTERRUPTED", "Tunnel is closed", true);

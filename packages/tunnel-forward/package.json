@@ -7,7 +7,8 @@
     ".": "./index.ts",
     "./transport": "./transport.ts",
     "./webSocketTunnel": "./webSocketTunnel.ts",
-    "./localEndpoint": "./localEndpoint.ts"
+    "./localEndpoint": "./localEndpoint.ts",
+    "./outputRelay": "./outputRelay.ts"
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",
