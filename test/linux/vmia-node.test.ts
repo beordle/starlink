@@ -6,6 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -156,4 +157,13 @@ test("T192：大脑访问不了节点回环地址，明确允许的除外；其�
   assert.match(log, new RegExp(`${closed} no\\n${open} yes`));
   const { stdout } = await promisify(execFile)("sh", ["-c", connect(closed)]);
   assert.equal(stdout, `${closed} yes\n`);
+
+  // 内核替已关闭的端口回的 RST 不属于任何用户，不能被当成大脑的流量拦下，否则只能等到超时。
+  const gone = net.createServer();
+  await new Promise<void>((resolve) => gone.listen(0, "127.0.0.1", resolve));
+  const { port } = gone.address() as net.AddressInfo;
+  await new Promise((resolve) => gone.close(resolve));
+  const attempt = net.connect({ port, host: "127.0.0.1", signal: AbortSignal.timeout(900) });
+  const [error] = (await once(attempt, "error")) as [NodeJS.ErrnoException];
+  assert.equal(error.code, "ECONNREFUSED");
 });

@@ -49,7 +49,10 @@ export function brainFirewallRules({ uidBase, uidCount, allow }: BrainFirewallOp
     `table inet ${TABLE} {`,
     "  chain output {",
     "    type filter hook output priority filter; policy accept;",
-    `    meta skuid != ${uidBase}-${uidBase + uidCount - 1} accept`,
+    // 内核自己发的包（例如拒绝连接的 RST）没有用户号，所以只能挑出大脑的，不能写成放行其他用户的。
+    `    meta skuid ${uidBase}-${uidBase + uidCount - 1} jump brains`,
+    "  }",
+    "  chain brains {",
     ...exceptions,
     // 本机的公网地址也经由 lo。
     '    oifname "lo" reject',

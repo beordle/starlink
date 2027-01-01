@@ -5,7 +5,7 @@ set -e
 umask 077
 export CODEX_HOME=/data/codex
 mkdir -p "$CODEX_HOME" /data/work
-exec node --no-warnings /app/packages/agent-host-runtime/bin.ts "$@" \
+exec node --no-warnings /app/host.mjs "$@" \
   --db /data/host.sqlite --workspace /data/work \
   --launch-grant-file /run/starlink/grant --key-file /run/starlink/key.json \
   --exec-on machine --acp-cmd codex-acp --codex /usr/local/bin/codex-native
