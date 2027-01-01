@@ -69,6 +69,10 @@ import {
   readHostIdentity,
 } from "./hostIdentity.ts";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import {
+  decodeSouthboundControlGatewayToHostFrame,
+  decodeSouthboundDataFrame,
+} from "@starlink/platform/wireSchemas";
 import { HostStateReporter } from "./hostState.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
 import { startMachineExecution } from "./machineExecution.ts";
@@ -355,13 +359,12 @@ export async function startAgentHostDaemon(opts: {
         acceptEndpointStream(connId, stream);
       },
       onMessage: (text) => {
-        let frame: SouthboundDataFrame;
-        try {
-          frame = JSON.parse(text) as SouthboundDataFrame;
-        } catch {
+        const decoded = decodeSouthboundDataFrame(text);
+        if (!decoded.ok) {
+          ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
           return;
         }
-        if (frame?.type !== "FWD_DRAIN") return;
+        if (decoded.value.type !== "FWD_DRAIN") return;
         draining = true;
         // 新的输出改走别的 Pod；存量流留在这条连接上直到结束。
         if (dataTunnel === connection) dataTunnel = null;
@@ -401,12 +404,12 @@ export async function startAgentHostDaemon(opts: {
       };
 
       const onHandshake = (raw: unknown): void => {
-        let frame: SouthboundDataFrame;
-        try {
-          frame = JSON.parse(String(raw)) as SouthboundDataFrame;
-        } catch {
+        const decoded = decodeSouthboundDataFrame(String(raw));
+        if (!decoded.ok) {
+          ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
           return;
         }
+        const frame = decoded.value;
         if (frame.type === "SOUTH_CHALLENGE") {
           void answerChallenge(frame.nonce).catch(() => ws.terminate());
         } else if (frame.type === "DATA_WELCOME") {
@@ -856,12 +859,12 @@ export async function startAgentHostDaemon(opts: {
       };
 
       ws.on("message", (raw) => {
-        let frame: SouthboundControlGatewayToHostFrame | SouthboundChallengeFrame;
-        try {
-          frame = JSON.parse(String(raw)) as typeof frame;
-        } catch {
+        const decoded = decodeSouthboundControlGatewayToHostFrame(String(raw));
+        if (!decoded.ok) {
+          ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
           return;
         }
+        const frame = decoded.value;
         if (frame.type === "SOUTH_CHALLENGE") {
           if (handshakeNonce === "") {
             void answerChallenge(frame.nonce).catch(() => ws.terminate());
@@ -883,7 +886,7 @@ export async function startAgentHostDaemon(opts: {
             // 网关在收到 HELLO 之后才核对凭证，因此可以从发出 HELLO 时起算。
             lease.renewFrom(helloSentAt);
             Queue.offerUnsafe(workerWakeQueue, true);
-            controlBackoff.markReady(timers.now());
+            controlBackoff.markReady(timers.monotonic());
             void runtime
               .runPromise(
                 hostLock.withPermits(1)(
@@ -904,7 +907,7 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "SOUTH_PING") {
-          controlBackoff.recordValidPong(timers.now());
+          controlBackoff.recordValidPong(timers.monotonic());
           if (frame.ackedPongNonce !== undefined) {
             lease.renewFromPong(frame.ackedPongNonce);
             Queue.offerUnsafe(workerWakeQueue, true);
@@ -963,9 +966,9 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "SOUTH_DRAIN") {
-          const nowMs = timers.now();
-          controlBackoff.onRetryableFailure(nowMs, {
-            retryAfterMs: Math.max(0, frame.earliestRedialAtMs - nowMs),
+          const wallNowMs = timers.now();
+          controlBackoff.onRetryableFailure(timers.monotonic(), {
+            retryAfterMs: Math.max(0, frame.earliestRedialAtMs - wallNowMs),
             spreadMs: frame.spreadMs,
           });
           return;
@@ -996,7 +999,7 @@ export async function startAgentHostDaemon(opts: {
           }
         }
         if (!stopping && myGen === connectGeneration) {
-          controlBackoff.onRetryableFailure(timers.now());
+          controlBackoff.onRetryableFailure(timers.monotonic());
           Queue.offerUnsafe(reconnectWakeQueue, true);
         }
       });
@@ -1058,7 +1061,7 @@ export async function startAgentHostDaemon(opts: {
         if (ctrlAlive) break;
         const waitMs = Math.max(
           reconnectDelayMs,
-          Math.min(2_000, controlBackoff.remainingCooldownMs(timers.now())),
+          Math.min(2_000, controlBackoff.remainingCooldownMs(timers.monotonic())),
         );
         yield* Effect.sleep(`${waitMs} millis`);
         if (stopping || isIdentityEnded()) break;
@@ -1071,7 +1074,7 @@ export async function startAgentHostDaemon(opts: {
         if (reconnExit._tag === "Success") {
           break;
         }
-        controlBackoff.onRetryableFailure(timers.now());
+        controlBackoff.onRetryableFailure(timers.monotonic());
       }
     }
   });

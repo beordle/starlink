@@ -14,6 +14,8 @@ import {
   AUTHORITY_LEASE_MS,
   CREDENTIAL_PROPAGATION_MS,
   ProtocolInvariantError,
+  asMonotonicMs,
+  asWallClockMs,
 } from "@starlink/gateway-contracts";
 
 import { mapValues, replayModel } from "./support.ts";
@@ -56,7 +58,9 @@ class Instance {
 
   constructor(now: () => number) {
     this.now = now;
-    this.lease = new AuthorityLease({ clock: () => ({ monotonicMs: now(), wallMs: now() }) });
+    this.lease = new AuthorityLease({
+      clock: () => ({ monotonicMs: asMonotonicMs(now()), wallMs: asWallClockMs(now()) }),
+    });
   }
 
   welcome(): void {

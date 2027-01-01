@@ -23,12 +23,16 @@ import * as Scope from "effect/Scope";
 import {
   ENDPOINT_STREAM_LIMITS,
   ProtocolInvariantError,
+  addMonotonicMs,
+  asMonotonicMs,
   type BackoffServerHint,
   type ForwardStreamMode,
   type GatewayProcessLease,
+  type MonotonicMs,
   type SouthboundPoolKind,
   type WorkerFourTupleRoute,
 } from "@starlink/gateway-contracts";
+import { clockMonotonicMs } from "@starlink/platform";
 
 // ============================================================================
 // 0. Deterministic Per-Worker Seeded PRNG (Avoids Cloned-VM Seed Collisions)
@@ -91,8 +95,8 @@ export function parseRetryAfterMs(
 
 export class TunnelBackoffController {
   private failures = 0;
-  private nextAllowedAtMs = 0;
-  private readySinceMs: number | null = null;
+  private nextAllowedAtMs: MonotonicMs = asMonotonicMs(0);
+  private readySinceMs: MonotonicMs | null = null;
   private validPongsSinceReady = 0;
   private generation = 0;
 
@@ -124,10 +128,10 @@ export class TunnelBackoffController {
 
   get state(): {
     readonly failures: number;
-    readonly nextAllowedAtMs: number;
+    readonly nextAllowedAtMs: MonotonicMs;
     readonly generation: number;
     readonly validPongsSinceReady: number;
-    readonly readySinceMs: number | null;
+    readonly readySinceMs: MonotonicMs | null;
   } {
     return {
       failures: this.failures,
@@ -143,14 +147,14 @@ export class TunnelBackoffController {
    * CRITICAL (`Starlink-Forward` §2 / `VF2`): NEVER resets `this.failures` on upgrade!
    * A connection dropping 1 second after upgrade MUST count as a consecutive failure!
    */
-  markReady(nowMs: number): number {
+  markReady(nowMs: MonotonicMs): number {
     this.generation += 1;
     this.readySinceMs = nowMs;
     this.validPongsSinceReady = 0;
     return this.generation;
   }
 
-  recordValidPong(nowMs: number, expectedGen?: number): boolean {
+  recordValidPong(nowMs: MonotonicMs, expectedGen?: number): boolean {
     if (expectedGen !== undefined && expectedGen !== this.generation) {
       return false;
     }
@@ -161,7 +165,7 @@ export class TunnelBackoffController {
     return this.checkAndResetIfStable(nowMs);
   }
 
-  checkAndResetIfStable(nowMs: number): boolean {
+  checkAndResetIfStable(nowMs: MonotonicMs): boolean {
     if (
       this.readySinceMs !== null &&
       nowMs - this.readySinceMs >= this.stableRequiredMs &&
@@ -186,27 +190,27 @@ export class TunnelBackoffController {
    * Planned `DRAIN` obeys server-assigned `earliestRedialAtMs + uniform(0, spreadMs)` without incrementing failures.
    */
   applyPlannedDrainWindow(
-    nowMs: number,
-    earliestRedialAtMs: number,
+    nowMs: MonotonicMs,
+    earliestRedialAtMs: MonotonicMs,
     spreadMs: number,
-  ): { readonly scheduledAtMs: number } {
+  ): { readonly scheduledAtMs: MonotonicMs } {
     this.generation += 1;
     this.readySinceMs = null;
     this.validPongsSinceReady = 0;
     const baseStart = Math.max(nowMs, earliestRedialAtMs);
     const jitter = spreadMs > 0 ? Math.floor(this.rng() * spreadMs) : 0;
-    const scheduled = baseStart + jitter;
-    this.nextAllowedAtMs = Math.max(this.nextAllowedAtMs, scheduled);
+    const scheduled = asMonotonicMs(baseStart + jitter);
+    this.nextAllowedAtMs = asMonotonicMs(Math.max(this.nextAllowedAtMs, scheduled));
     return { scheduledAtMs: this.nextAllowedAtMs };
   }
 
   onRetryableFailure(
-    nowMs: number,
+    nowMs: MonotonicMs,
     hint?: BackoffServerHint,
     expectedGen?: number,
   ): {
     readonly failures: number;
-    readonly nextAllowedAtMs: number;
+    readonly nextAllowedAtMs: MonotonicMs;
     readonly delayMs: number;
     readonly windowMs: number;
     readonly floorMs: number;
@@ -231,9 +235,9 @@ export class TunnelBackoffController {
     // `capMs` bounds ONLY the local exponential term — NEVER truncates server `Retry-After`!
     const floorMs = Math.max(100, serverFloor);
     const jitterMs = windowMs > 0 ? Math.floor(this.rng() * windowMs) : 0;
-    const candidateNext = nowMs + floorMs + jitterMs;
+    const candidateNext = addMonotonicMs(nowMs, floorMs + jitterMs);
 
-    this.nextAllowedAtMs = Math.max(this.nextAllowedAtMs, candidateNext);
+    this.nextAllowedAtMs = asMonotonicMs(Math.max(this.nextAllowedAtMs, candidateNext));
     this.failures = Math.min(k + 1, 20);
 
     return {
@@ -246,12 +250,12 @@ export class TunnelBackoffController {
   }
 
   evaluateDemandBudget(
-    nowMs: number,
-    deadlineMs: number,
+    nowMs: MonotonicMs,
+    deadlineMs: MonotonicMs,
   ):
-    | { readonly decision: "allow"; readonly startAtMs: number; readonly waitMs: number }
+    | { readonly decision: "allow"; readonly startAtMs: MonotonicMs; readonly waitMs: number }
     | { readonly decision: "retry_later"; readonly retryAfterMs: number } {
-    const startAtMs = Math.max(nowMs, this.nextAllowedAtMs);
+    const startAtMs = asMonotonicMs(Math.max(nowMs, this.nextAllowedAtMs));
     if (startAtMs + this.minDialBudgetMs > deadlineMs) {
       return {
         decision: "retry_later",
@@ -265,7 +269,7 @@ export class TunnelBackoffController {
     };
   }
 
-  remainingCooldownMs(nowMs: number): number {
+  remainingCooldownMs(nowMs: MonotonicMs): number {
     return Math.max(0, this.nextAllowedAtMs - nowMs);
   }
 }
@@ -406,8 +410,8 @@ interface PooledTunnel<THandle> {
   /** 隧道的唯一 owner；关闭它就是关闭隧道。 */
   readonly scope: Scope.Closeable;
   streams: number;
-  /** 闲置到何时可以关闭；使用中为 null。 */
-  idleUntilMs: number | null;
+  /** 闲置到何时可以关闭（单调时钟）；使用中为 null。 */
+  idleUntilMs: MonotonicMs | null;
   reaperRunning: boolean;
 }
 
@@ -488,11 +492,14 @@ export class OnDemandForwardPool<THandle> {
         if (this.closed) return Effect.fail(poolClosed());
         if (this.ready) return this.lease(this.ready);
 
-        const nowMs = clock.currentTimeMillisUnsafe();
+        const nowMs = clockMonotonicMs(clock);
         let start: Effect.Effect<unknown> = Effect.void;
         let dial = this.dialing;
         if (!dial) {
-          const budget = this.backoff.evaluateDemandBudget(nowMs, nowMs + opts.budgetMs);
+          const budget = this.backoff.evaluateDemandBudget(
+            nowMs,
+            addMonotonicMs(nowMs, opts.budgetMs),
+          );
           if (budget.decision === "retry_later") {
             return Effect.fail(
               new ProtocolInvariantError(
@@ -548,10 +555,10 @@ export class OnDemandForwardPool<THandle> {
    * 隧道上有不经 `acquireStream` 的流量（宿主机主动上行的输出流）。闲置从最后一次流量算起，
    * 否则会在任务仍在输出时关掉它正在用的隧道。
    */
-  noteTraffic(handle: THandle, nowMs: number): void {
+  noteTraffic(handle: THandle, nowMs: MonotonicMs): void {
     const tunnel = this.ready;
     if (tunnel?.handle === handle && tunnel.idleUntilMs !== null) {
-      tunnel.idleUntilMs = nowMs + this.idleRetentionMs();
+      tunnel.idleUntilMs = addMonotonicMs(nowMs, this.idleRetentionMs());
     }
   }
 
@@ -573,7 +580,7 @@ export class OnDemandForwardPool<THandle> {
       };
       this.ready = tunnel;
       this.dialing = null;
-      this.backoff.markReady(clock.currentTimeMillisUnsafe());
+      this.backoff.markReady(clockMonotonicMs(clock));
       return Scope.addFinalizer(tunnel.scope, release).pipe(
         Effect.andThen(
           Effect.suspend(() => {
@@ -591,7 +598,7 @@ export class OnDemandForwardPool<THandle> {
   /** 隧道已断：立即让位给下一次拨号，并计入退避。 */
   invalidateBrokenTunnel(
     brokenHandle: THandle,
-    nowMs: number,
+    nowMs: MonotonicMs,
     hint?: BackoffServerHint,
   ): Effect.Effect<void> {
     return Effect.suspend(() => {
@@ -618,8 +625,9 @@ export class OnDemandForwardPool<THandle> {
   private runDial(dial: SharedDial<THandle>): Effect.Effect<void> {
     const connect = Effect.gen({ self: this }, function* () {
       // 等待期间冷却时间可能又被推后，所以醒来后要重新核对。
+      const clock = yield* Clock.Clock;
       while (true) {
-        const waitMs = this.backoff.remainingCooldownMs(yield* Clock.currentTimeMillis);
+        const waitMs = this.backoff.remainingCooldownMs(clockMonotonicMs(clock));
         if (waitMs === 0) break;
         yield* Effect.sleep(`${waitMs} millis`);
       }
@@ -630,7 +638,7 @@ export class OnDemandForwardPool<THandle> {
         Effect.clockWith((clock) => {
           if (this.dialing !== dial) return Effect.void;
           this.dialing = null;
-          const nowMs = clock.currentTimeMillisUnsafe();
+          const nowMs = clockMonotonicMs(clock);
           if (exit._tag === "Success") {
             const tunnel: PooledTunnel<THandle> = {
               handle: exit.value,
@@ -680,7 +688,7 @@ export class OnDemandForwardPool<THandle> {
     }
     const tunnel = this.ready;
     if (!tunnel || tunnel.streams > 0) return Effect.void;
-    tunnel.idleUntilMs = clock.currentTimeMillisUnsafe() + this.idleRetentionMs();
+    tunnel.idleUntilMs = addMonotonicMs(clockMonotonicMs(clock), this.idleRetentionMs());
     if (tunnel.reaperRunning) return Effect.void;
     tunnel.reaperRunning = true;
     return Effect.asVoid(Effect.forkIn(this.reap(tunnel), this.scope));
@@ -698,7 +706,7 @@ export class OnDemandForwardPool<THandle> {
         tunnel.reaperRunning = false;
         return Effect.void;
       }
-      const leftMs = tunnel.idleUntilMs - clock.currentTimeMillisUnsafe();
+      const leftMs = tunnel.idleUntilMs - clockMonotonicMs(clock);
       if (leftMs > 0) {
         return Effect.andThen(Effect.sleep(`${leftMs} millis`), this.reap(tunnel));
       }

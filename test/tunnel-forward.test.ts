@@ -20,6 +20,7 @@ import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { asMonotonicMs } from "@starlink/gateway-contracts";
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { createTestIdentityProvider, registerTestAgent, startEnrolledHost } from "@starlink/gateway-testkit";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
@@ -207,7 +208,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         const tunnel = yield* Effect.scoped(pool.acquireStream({ budgetMs: 1_000 }));
         for (let i = 1; i <= 4; i++) {
           yield* TestClock.adjust("30 seconds");
-          pool.noteTraffic(tunnel, i * 30_000);
+          pool.noteTraffic(tunnel, asMonotonicMs(i * 30_000));
         }
         yield* TestClock.adjust("59 seconds");
         assert.equal(closed, 0);
@@ -235,7 +236,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
         fleetWindowMs: windowMs,
         rng: makeSeededUniformRng(0x10000 + i * 7919),
       });
-      const res = ctrl.onRetryableFailure(0);
+      const res = ctrl.onRetryableFailure(asMonotonicMs(0));
       const sec = Math.min(49, Math.floor((res.delayMs - res.floorMs) / 1000));
       perSecBuckets[sec]! += 1;
     }
@@ -251,28 +252,28 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
       capMs: 60_000,
       rng: () => 0.99,
     });
-    flapping.onRetryableFailure(1_000);
+    flapping.onRetryableFailure(asMonotonicMs(1_000));
     assert.equal(flapping.state.failures, 1);
 
     // Connects at t=2_000, receives 2 Pongs, but drops after 59s (< 60s!) -> failures MUST advance to 2!
-    flapping.markReady(2_000);
-    assert.equal(flapping.recordValidPong(22_000), false);
-    assert.equal(flapping.recordValidPong(42_000), false);
+    flapping.markReady(asMonotonicMs(2_000));
+    assert.equal(flapping.recordValidPong(asMonotonicMs(22_000)), false);
+    assert.equal(flapping.recordValidPong(asMonotonicMs(42_000)), false);
     assert.equal(flapping.state.failures, 1);
-    flapping.onRetryableFailure(61_000);
+    flapping.onRetryableFailure(asMonotonicMs(61_000));
     assert.equal(flapping.state.failures, 2);
 
     // Connects at t=100_000, stays up 65s, but only receives 1 Pong -> STILL MUST NOT reset!
-    flapping.markReady(100_000);
-    assert.equal(flapping.recordValidPong(165_000), false);
+    flapping.markReady(asMonotonicMs(100_000));
+    assert.equal(flapping.recordValidPong(asMonotonicMs(165_000)), false);
     assert.equal(flapping.state.failures, 2);
 
     // Receives 2nd Pong at t=166_000 (>= 60s continuous READY AND >= 2 valid Pongs) -> RESETS to 0!
-    assert.equal(flapping.recordValidPong(166_000), true);
+    assert.equal(flapping.recordValidPong(asMonotonicMs(166_000)), true);
     assert.equal(flapping.state.failures, 0);
 
     // 3. `Retry-After` HTTP-date floor & Layered Admission Gate (`429` tenant vs `503` pool):
-    const waitWithHeader = flapping.onRetryableFailure(200_000, {
+    const waitWithHeader = flapping.onRetryableFailure(asMonotonicMs(200_000), {
       retryAfterHeader: "Wed, 21 Oct 2026 07:28:15 GMT",
       responseDateHeaderMs: Date.parse("Wed, 21 Oct 2026 07:28:00 GMT"),
     });

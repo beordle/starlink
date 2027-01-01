@@ -145,3 +145,26 @@ test("契约包与客户端核心零 Node.js 依赖（面向 QuickJS / 原生宿
     }
   }
 });
+
+/** 所有 WebSocket / 隧道网络边界必须经 effect/Schema 严格解码，禁止裸 `JSON.parse(...) as Frame`。 */
+const NETWORK_BOUNDARY_FILES = [
+  "apps/agent-gateway/index.ts",
+  "apps/agent-gateway/southHandshake.ts",
+  "apps/machine-connector/index.ts",
+  "packages/agent-host-runtime/index.ts",
+  "packages/gateway-client-runtime/driver.ts",
+  "packages/tunnel-forward/webSocketTunnel.ts",
+];
+
+test("全网络边界禁止裸 JSON.parse，必须走 effect/Schema 严格解码器", () => {
+  for (const rel of NETWORK_BOUNDARY_FILES) {
+    const code = fs
+      .readFileSync(path.join(ROOT, rel), "utf8")
+      .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+    assert.doesNotMatch(
+      code,
+      /\bJSON\.parse\s*\(/,
+      `${rel} 不得直接调用裸 JSON.parse，应使用 @starlink/platform/wireSchemas 或 ./wireSchemas.ts 的 Schema 解码器`,
+    );
+  }
+});

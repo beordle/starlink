@@ -14,6 +14,7 @@ import {
 } from "@starlink/gateway-contracts";
 
 import type { Timers } from "@starlink/platform";
+import { decodeTunnelControlJson } from "@starlink/platform/wireSchemas";
 
 import { FourTierStreamMux, PodMemoryBudget } from "./index.ts";
 import type {
@@ -341,13 +342,9 @@ class WebSocketTunnel implements TunnelConnection {
 }
 
 const parseJson = (payload: Buffer): Record<string, unknown> => {
-  try {
-    const value: unknown = JSON.parse(payload.toString("utf8"));
-    if (typeof value === "object" && value !== null) return value as Record<string, unknown>;
-  } catch {
-    // 与非对象同样处理
-  }
-  throw new PeerViolation("Malformed JSON payload");
+  const decoded = decodeTunnelControlJson(payload);
+  if (!decoded.ok) throw new PeerViolation(decoded.reason);
+  return decoded.value;
 };
 
 abstract class MuxStream extends Duplex {

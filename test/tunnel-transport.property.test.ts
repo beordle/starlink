@@ -10,7 +10,7 @@ import { test } from "node:test";
 import * as Effect from "effect/Effect";
 import * as fc from "fast-check";
 
-import { ProtocolInvariantError } from "@starlink/gateway-contracts";
+import { ProtocolInvariantError, asMonotonicMs } from "@starlink/gateway-contracts";
 import { PodMemoryBudget } from "@starlink/tunnel-forward";
 import type { InboundTunnelStream, OutboundTunnelStream } from "@starlink/tunnel-forward/transport";
 import {
@@ -27,7 +27,7 @@ const WINDOW = 16;
 const SLICE = 3;
 const QUEUE = 8;
 /** 时间不前进。 */
-const frozen: TunnelTimers = { monotonic: () => 0, every: () => () => {} };
+const frozen: TunnelTimers = { monotonic: () => asMonotonicMs(0), every: () => () => {} };
 /** 交给读取方之前最多停留多少：额度，加上 Node 流自己的缓冲。 */
 const MAX_UNREAD = WINDOW + WINDOW / 4 + SLICE;
 const DATA = 3;
@@ -388,7 +388,7 @@ const connectedPair = (onStream: (stream: InboundTunnelStream) => void) => {
   let nowMs = 0;
   const ticks = new Set<() => void>();
   const timers: TunnelTimers = {
-    monotonic: () => nowMs,
+    monotonic: () => asMonotonicMs(nowMs),
     every: (_ms, run) => {
       ticks.add(run);
       return () => ticks.delete(run);

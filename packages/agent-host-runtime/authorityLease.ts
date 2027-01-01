@@ -5,12 +5,13 @@
  * 从本机发出“被网关确认的那一帧”的时刻起算，网络延迟只会缩短租约。
  * 单调时钟与系统时钟都要在期内，任何一个跳变都按过期处理。
  */
-import { AUTHORITY_LEASE_MS } from "@starlink/gateway-contracts";
+import { AUTHORITY_LEASE_MS, type MonotonicMs, type WallClockMs } from "@starlink/gateway-contracts";
 
-interface Instant {
-  readonly monotonicMs: number;
-  readonly wallMs: number;
+export interface LeaseInstant {
+  readonly monotonicMs: MonotonicMs;
+  readonly wallMs: WallClockMs;
 }
+type Instant = LeaseInstant;
 
 /** 只需记住最近几次应答；更早的早已不足以续租。 */
 const MAX_REMEMBERED_PONGS = 16;
