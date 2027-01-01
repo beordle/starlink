@@ -569,6 +569,15 @@ module networkProtocol {
       s.rows.get(c).status == "claimed",
       s.calls.get((pod, c)).generation == s.rows.get(c).claimedBy,
     }).size() <= 1)
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要宿主机处理请求、网关接收应答、断链感知与周期复核保持弱公平，在途调用最终必全部清空，不会永久卡死。
+  temporal inFlightEventuallyClears =
+    (HostHandles.weakFair(s) and GatewayReceives.weakFair(s) and
+      PodNoticesClose.weakFair(s) and Recheck.weakFair(s)) implies
+      (s.calls.keys().exists(at => s.calls.get(at).op != "none") leadsTo
+        s.calls.keys().forall(at => s.calls.get(at).op == "none"))
 }
 
 module network {
@@ -627,4 +636,13 @@ module network {
     nondet scenario = NAMED.keys().exclude(Set("busy")).map(name => NAMED.get(name)).oneOf()
     s' = initialState(scenario)
   }
+
+  /// 活性检查用（TLC 时序检验开销远高于安全性，聚焦跨副本迁移 + 崩溃 + 升级单场景）。
+  action initLiveness = s' = initialState({
+    commands: Map(
+      "submit1" -> { agent: "a1", waitsFor: Set() },
+      "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
+    ),
+    agents: Set("a1"), connects: 2, credentialChanges: 1, crashes: 1, upgrades: 1,
+  })
 }

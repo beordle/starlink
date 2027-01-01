@@ -9,10 +9,11 @@ import Quint
 `Calm` 里：从某个时刻起连接一直保持，发出的请求在放弃之前得到应答，时钟在走。证明先给出排队的规律（`Lined`、
 `Front`），再说明每一步怎样改变信箱（`Moves`、`Hears`），最后对“前面还有几条没结清”做归纳。
 
-没有证明的：引擎收到中断之后真的停下来（取决于引擎），`readyIsDispatched` 等其余三条不变量（只穷举过）。 -/
+没有证明的：引擎收到中断之后真的停下来（取决于引擎）。 -/
 
 quint_module "../mailbox.qnt" (main := mailboxProtocol)
-  (invariants := [startsAtMostOncePerAttempt, stopIsFinal, settledOutcomeIsTrue])
+  (invariants := [startsAtMostOncePerAttempt, stopIsFinal, settledOutcomeIsTrue,
+                  dispatchRespectsOrder, readyIsDispatched, conversationIsSerial])
 
 #gen_steps
 
@@ -3040,6 +3041,943 @@ theorem submitted_stop_takes_effect (v : Run.Valid th σ) (calm : Calm σ N) {n 
   · exact Or.inr ⟨m, hm, h⟩
 
 end
+
+/-! ## 其余三条安全不变量的任意规模证明 -/
+
+theorem reachable_sound_slots : ∀ {SCENARIOS} (th : Theory SCENARIOS) s,
+    (relationalTransitionSystem SCENARIOS).reachable th s →
+    Sound s.s ∧ 0 ≤ s.s.scenario.orderedSlots ∧ 0 ≤ s.s.scenario.controlSlots := by
+  refine reachable_induction
+    (fun _ s => Sound s.s ∧ 0 ≤ s.s.scenario.orderedSlots ∧ 0 ≤ s.s.scenario.controlSlots)
+    (fun _ _ _ h => by
+      cases h with
+      | init _ _ ho hc => exact ⟨Sound.initial, ho, hc⟩)
+    (fun _ s t _ h hstep => by
+      have g := goes_step h.1.inv h.1.lined h.1.front hstep
+      exact ⟨h.1.step hstep, by rw [g.advances.moves.scenario]; exact h.2⟩)
+
+theorem readyIsDispatched_holds : holds% readyIsDispatched := by
+  intro _ th s h
+  obtain ⟨snd, ho, hc⟩ := reachable_sound_slots th s h
+  simp [readyIsDispatched]
+  intro c hon hcm
+  by_cases hu : isUnsettled (Map.get s.s.rows c) = true
+  · by_cases hl : 0 < (Map.get s.s.rows c).lease
+    · exact Or.inl (Or.inl (Or.inr hl))
+    · by_cases hr : isReady s.s c = true
+      · right
+        have hu' : Unsettled (rowOf s.s c) := by simpa [rowOf, isUnsettled_iff] using hu
+        have hge0 := snd.lined.lease c hcm
+        have hl0 : (rowOf s.s c).lease = 0 := by simp only [rowOf] at *; omega
+        have hns := snd.front hon c hcm hu' hl0 hr
+        rw [Ne, hasSlot_iff] at hns
+        have hle := snd.lined.slots (laneOf s.s c) (by unfold slotsOf; split <;> assumption)
+        have heq : inFlight s.s (laneOf s.s c) = slotsOf s.s (laneOf s.s c) := by omega
+        unfold laneOf slotsOf at heq
+        constructor
+        · intro hord; rw [show isOrdered (commandOf s.s c) = true from hord] at heq; simp only [ite_true] at heq; exact heq
+        · intro hord; rw [show isOrdered (commandOf s.s c) = false from hord] at heq; simp only [Bool.false_eq_true, ite_false] at heq; exact heq
+      · exact Or.inl (Or.inr (Bool.eq_false_iff.mpr hr))
+  · exact Or.inl (Or.inl (Or.inl (Bool.eq_false_iff.mpr hu)))
+
+/-- 在途的指令必处于就绪态。 -/
+abbrev CallsReady (s : State_) : Prop :=
+  ∀ c ∈ s.rows, (callOf s c).op ≠ "none" → isReady s c = true
+
+theorem CallsReady.of_inner {s t : State_} (cr : CallsReady s) (i : Inner s t) : CallsReady t := by
+  intro c hc hop
+  rw [i.rows] at hc; rw [callOf, i.calls] at hop
+  have hr := cr c hc hop
+  rw [isReady_iff] at hr ⊢
+  intro p hp hup hconv hmw hbef
+  rw [i.rows] at hp; rw [rowOf, i.rows] at hup
+  rw [commandOf_same i.scenario] at hconv hmw; rw [before_same i.mailbox] at hbef
+  exact hr p hp hup hconv hmw hbef
+
+theorem isReady_of_moves {s t : State_} (m : Moves s t) (h : Lined s) {c : String}
+    (hc : c ∈ s.rows) (hna : (rowOf s c).status ≠ "absent") (hr : isReady s c = true) :
+    isReady t c = true := by
+  rw [isReady_iff] at hr ⊢
+  have hcm : c ∈ s.mailbox := h.queued c hc hna
+  intro p hp hup hconv hmw hbef
+  have hb := before_back m hcm hbef
+  have hpm := (before_mem hb).1
+  have hps := (m.rows p).mp hp
+  have hups := m.rises p hpm hup
+  have hcmd := commandOf_same m.scenario
+  rw [hcmd] at hconv hmw
+  exact hr p hps hups hconv hmw hb
+
+theorem CallsReady.dispatch {s : State_} (cr : CallsReady s)
+    (hl : ∀ c ∈ s.mailbox, c ∈ s.rows) : CallsReady (dispatchReady s) := by
+  by_cases on : s.online = true
+  case neg => rw [dispatch_offline on]; exact cr
+  obtain ⟨d, _, _⟩ := dispatch_spec hl on
+  generalize dispatchReady s = t at d
+  have hready_s : ∀ c ∈ s.rows, isReady s c = true → isReady t c = true := by
+    intro c _ hr
+    rw [isReady_iff] at hr ⊢
+    intro p hp hup hconv hmw hbef
+    have hps := (d.rows p).mp hp
+    have hcmd := commandOf_same d.scenario
+    rw [hcmd] at hconv hmw
+    have hbef' : isBefore s p c = true := by rw [← before_same d.mailbox]; exact hbef
+    have hups : Unsettled (rowOf s p) := by have := d.each p; grind
+    exact hr p hps hups hconv hmw hbef'
+  intro c hc hop
+  have hcs := (d.rows c).mp hc
+  rcases d.each c with ⟨_, hcall⟩ | ⟨⟨_, _, _, hr⟩, _⟩
+  · rw [hcall] at hop
+    exact hready_s c hcs (cr c hcs hop)
+  · exact hready_s c hcs hr
+
+theorem CallsReady.step {SCENARIOS} {th : Theory SCENARIOS} {s t : State (FieldAbstractType SCENARIOS)}
+    (snd : Sound s.s) (cr : CallsReady s.s) (hstep : Step th s t) : CallsReady t.s := by
+  have g := goes_step snd.inv snd.lined snd.front hstep
+  have m := g.advances.moves
+  have keep_old : ∀ c ∈ t.s.rows, (callOf s.s c).op ≠ "none" → isReady t.s c = true := by
+    intro c hc hop
+    have hcs := (m.rows c).mp hc
+    have hst := snd.inv.ledger.calling c hcs hop
+    exact isReady_of_moves m snd.lined hcs (by rw [hst]; decide) (cr c hcs hop)
+  have keys : ∀ c, c ∈ Map.keys s.s.rows → c ∈ s.s.rows := by simp
+  have called : ∀ c, c ∈ Map.keys s.s.calls → c ∈ s.s.rows := by simp [snd.inv.ledger.calls]
+  cases hstep
+  case Submit c hc ha =>
+    have hc' := keys c hc
+    intro d hd hop
+    have hds := (m.rows d).mp hd
+    by_cases hcond : (s.s.online && isReady { s.s with mailbox := s.s.mailbox ++ [c] } c &&
+        hasSlot { s.s with mailbox := s.s.mailbox ++ [c] } c) = true
+    · have ht_eq : mailboxProtocol.submit s.s c =
+          mailboxProtocol.call { s.s with mailbox := s.s.mailbox ++ [c] } c "consume" true := by
+        unfold mailboxProtocol.submit; simp [hcond]
+      simp only [Bool.and_eq_true] at hcond
+      by_cases hdc : d = c
+      · subst hdc
+        rw [ht_eq] at hd ⊢
+        have hready_reg : isReady { s.s with mailbox := s.s.mailbox ++ [d] } d = true := hcond.1.2
+        rw [isReady_iff] at hready_reg ⊢
+        intro p hp hup hconv hmw hbef
+        have hcm : d ∉ s.s.mailbox := fun hm => (snd.inv.ledger.listed d hm).2 ha
+        have hpd : p ≠ d := by
+          rintro rfl
+          rw [isBefore_iff] at hbef
+          obtain ⟨a, b, hab, hpa, hpb⟩ := hbef
+          simp only [mailboxProtocol.call] at hab
+          have hnd : (s.s.mailbox ++ [p]).Nodup := by
+            rw [_root_.List.nodup_append]
+            exact ⟨snd.lined.once, by simp, fun x hx y hy hxy => by simp at hy; subst hy; subst hxy; exact hcm hx⟩
+          rw [hab, _root_.List.nodup_append] at hnd
+          exact hnd.2.2 p hpa p hpb rfl
+        have hps : p ∈ s.s.rows := by simp [mailboxProtocol.call] at hp; grind
+        have hups : Unsettled (rowOf s.s p) := by
+          simp only [rowOf, mailboxProtocol.call, Map.get_put_of_ne _ (Ne.symm hpd)] at hup; exact hup
+        exact hready_reg p hps hups hconv hmw hbef
+      · rw [ht_eq] at hop
+        simp only [callOf, mailboxProtocol.call, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+        exact keep_old d hd hop
+    · by_cases hoff : offlineAllowed (commandOf s.s c) = true
+      · have ht_eq : mailboxProtocol.submit s.s c =
+            { s.s with mailbox := s.s.mailbox ++ [c], rows := Map.put s.s.rows c { NO_ROW with status := "pending" } } := by
+          unfold mailboxProtocol.submit; simp [hcond, hoff]
+        rw [ht_eq] at hop
+        exact keep_old d hd hop
+      · have ht_eq : mailboxProtocol.submit s.s c = s.s := by
+          unfold mailboxProtocol.submit; simp [hcond, hoff]
+        rw [ht_eq] at hd hop ⊢
+        exact cr d hd hop
+  case Cancel c hc hp =>
+    have hc' := keys c hc
+    apply CallsReady.dispatch
+    · intro d hd hop
+      by_cases hdc : d = c
+      · subst hdc; simp [callOf, NO_CALL] at hop
+      · simp only [callOf, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+        have hds : d ∈ s.s.rows := by grind
+        have hr := cr d hds hop
+        rw [isReady_iff] at hr ⊢
+        intro p hpm hup hconv hmw hbef
+        by_cases hpc : p = c
+        · subst hpc; simp [rowOf, NO_ROW, Unsettled] at hup
+        · have hps : p ∈ s.s.rows := by grind
+          have hups : Unsettled (rowOf s.s p) := by
+            simpa [rowOf, Map.get_put_of_ne _ (Ne.symm hpc)] using hup
+          exact hr p hps hups hconv hmw hbef
+    · intro d hd; exact (Map.mem_put _ _ _ _).mpr (Or.inr (snd.inv.ledger.listed d hd).1)
+  case Connect =>
+    unfold mailboxProtocol.connect
+    apply CallsReady.dispatch
+    · intro c hc hop
+      have hlost := (snd.inv.lost snd.lined).each c ((snd.inv.lost snd.lined).rows c |>.mp hc)
+      exact absurd hlost.2.2.1 hop
+    · intro c hc
+      have hlost := snd.inv.lost snd.lined
+      rw [hlost.mailbox] at hc
+      exact (hlost.rows c).mpr (snd.inv.ledger.listed c hc).1
+  case Disconnect =>
+    intro c hc hop
+    have hlost := (snd.inv.lost snd.lined).each c ((snd.inv.lost snd.lined).rows c |>.mp hc)
+    exact absurd hlost.2.2.1 hop
+  case GatewayCrash =>
+    intro c hc hop
+    have hlost := (lost_of_fold snd.inv snd.lined fun _ _ => Or.inr rfl).each c
+      ((lost_of_fold snd.inv snd.lined fun _ _ => Or.inr rfl).rows c |>.mp hc)
+    exact absurd hlost.2.2.1 hop
+  case GatewayReceives c hc hrep =>
+    have hc' := called c hc
+    have hhop : (callOf s.s c).op ≠ "none" := fun h0 => hrep (snd.inv.ledger.silent c hc' h0)
+    have hconclude : ∀ st : String, st ≠ "pending" → st ≠ "claimed" → st ≠ "unconfirmed" →
+        CallsReady (mailboxProtocol.settle s.s c st) := by
+      intro st hp1 hp2 hp3
+      unfold mailboxProtocol.settle
+      apply CallsReady.dispatch
+      · intro d hd hop
+        by_cases hdc : d = c
+        · subst hdc; simp [callOf, NO_CALL] at hop
+        · simp only [callOf, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+          have hds : d ∈ s.s.rows := by grind
+          have hr := cr d hds hop
+          rw [isReady_iff] at hr ⊢
+          intro p hpm hup hconv hmw hbef
+          by_cases hpc : p = c
+          · subst hpc; simp [rowOf, Unsettled] at hup; grind
+          · have hps : p ∈ s.s.rows := by grind
+            have hups : Unsettled (rowOf s.s p) := by
+              simpa [rowOf, Map.get_put_of_ne _ (Ne.symm hpc)] using hup
+            exact hr p hps hups hconv hmw hbef
+      · intro d hd; exact (Map.mem_put _ _ _ _).mpr (Or.inr (snd.inv.ledger.listed d hd).1)
+    have hdrop : CallsReady (forget s.s c) := by
+      unfold forget
+      apply CallsReady.dispatch
+      · intro d hd hop
+        by_cases hdc : d = c
+        · subst hdc; simp [callOf, NO_CALL] at hop
+        · simp only [callOf, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+          have hds : d ∈ s.s.rows := by grind
+          have hr := cr d hds hop
+          rw [isReady_iff] at hr ⊢
+          intro p hpm hup hconv hmw hbef
+          by_cases hpc : p = c
+          · subst hpc; simp [rowOf, NO_ROW, Unsettled] at hup
+          · have hps : p ∈ s.s.rows := by grind
+            have hups : Unsettled (rowOf s.s p) := by
+              simpa [rowOf, Map.get_put_of_ne _ (Ne.symm hpc)] using hup
+            have hbef' := before_select (s := s.s) (q := fun x => decide (x ≠ c)) rfl hbef
+            exact hr p hps hups hconv hmw hbef'
+      · intro d hd
+        exact (Map.mem_put _ _ _ _).mpr (Or.inr (snd.inv.ledger.listed d ((List.mem_select _ _ _).mp hd).1).1)
+    unfold receiveReply
+    dsimp only
+    split
+    · exact hconclude "committed" (by decide) (by decide) (by decide)
+    split
+    · exact hconclude "expired" (by decide) (by decide) (by decide)
+    split
+    · split
+      · exact hconclude "rejected" (by decide) (by decide) (by decide)
+      · exact hdrop
+    split
+    · intro d hd hop
+      have hds : d ∈ s.s.rows := by simp only [mailboxProtocol.call, Map.mem_put] at hd; grind
+      have hr : isReady s.s d = true := by
+        by_cases hdc : d = c
+        · subst hdc; exact cr d hds hhop
+        · simp only [callOf, mailboxProtocol.call, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+          exact cr d hds hop
+      rw [isReady_iff] at hr ⊢
+      intro p hp hup hconv hmw hbef
+      have hps : p ∈ s.s.rows := by simp only [mailboxProtocol.call, Map.mem_put] at hp; grind
+      have hups : Unsettled (rowOf s.s p) := by
+        by_cases hpc : p = c
+        · subst hpc; exact Or.inr (Or.inl (snd.inv.ledger.calling p hps hhop))
+        · simp only [rowOf, mailboxProtocol.call, Map.get_put_of_ne _ (Ne.symm hpc)] at hup; exact hup
+      exact hr p hps hups hconv hmw hbef
+    · exact hdrop
+  case Tick _ =>
+    unfold mailboxProtocol.tick
+    apply CallsReady.dispatch
+    · generalize hag : ({ s.s with rows := Map.mapBy (Map.keys s.s.rows) fun c =>
+          let row := Map.get s.s.rows c
+          { row with lease := if decide (row.lease > 0) = true then row.lease - 1 else 0 } } : State_) = aged
+      have haged_cr : CallsReady aged := by
+        intro c hc hop
+        have hcs : c ∈ s.s.rows := by subst hag; simpa using hc
+        have hr := cr c hcs (by subst hag; exact hop)
+        rw [isReady_iff] at hr ⊢
+        intro p hp hup hconv hmw hbef
+        have hps : p ∈ s.s.rows := by subst hag; simpa using hp
+        have hpk : p ∈ Map.keys s.s.rows := by simpa using hps
+        have hups : Unsettled (rowOf s.s p) := by
+          subst hag; simp [rowOf, Map.get_mapBy _ hpk] at hup; exact hup
+        exact hr p hps hups (by subst hag; exact hconv) (by subst hag; exact hmw) (by subst hag; exact hbef)
+      have haged_mail : aged.mailbox = s.s.mailbox := by subst hag; rfl
+      have haged_rows : ∀ c, c ∈ aged.rows ↔ c ∈ s.s.rows := by subst hag; simp
+      refine (foldl_keeps (P := fun acc => CallsReady acc ∧ acc.scenario = aged.scenario ∧
+          acc.mailbox = aged.mailbox ∧ (∀ c, c ∈ acc.rows ↔ c ∈ aged.rows) ∧
+          (∀ c ∈ aged.rows, Unsettled (rowOf acc c) ↔ Unsettled (rowOf aged c)) ∧
+          (∀ c ∈ aged.rows, (callOf acc c).op ≠ "none" → (callOf aged c).op ≠ "none"))
+        ?_ ⟨haged_cr, rfl, rfl, fun _ => Iff.rfl, fun _ _ => Iff.rfl, fun _ _ h => h⟩).1
+      rintro acc c hc ⟨_, hsc, hm, hdom, hu, hop_sub⟩
+      have hcm : c ∈ s.s.mailbox := ((mem_callsInOrder aged c).mp ((List.mem_select _ _ _).mp hc).1).1 |> (haged_mail ▸ ·)
+      have hcs : c ∈ s.s.rows := (snd.inv.ledger.listed c hcm).1
+      have hck : c ∈ Map.keys s.s.rows := by simpa using hcs
+      have hca : c ∈ aged.rows := (haged_rows c).mpr hcs
+      have hcop : (callOf aged c).op ≠ "none" := ((mem_callsInOrder aged c).mp ((List.mem_select _ _ _).mp hc).1).2
+      have hready_c : isReady aged c = true := haged_cr c hca hcop
+      have hcmd := commandOf_same hsc
+      have haged_claimed : (rowOf aged c).status = "claimed" := by
+        have hst := snd.inv.ledger.calling c hcs (by subst hag; exact hcop)
+        subst hag; simp [rowOf, Map.get_mapBy _ hck, hst]
+      dsimp only
+      split
+      · refine ⟨?_, hsc, hm, ?_, ?_, ?_⟩
+        · intro d hd hop
+          have hda : d ∈ aged.rows := by have := hdom d; simp only [mailboxProtocol.call, mailboxProtocol.abandon] at hd; grind
+          have hready_d : isReady aged d = true := by
+            by_cases hdc : d = c
+            · subst hdc; exact hready_c
+            · simp only [callOf, mailboxProtocol.call, mailboxProtocol.abandon, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+              exact haged_cr d hda (hop_sub d hda hop)
+          rw [isReady_iff] at hready_d ⊢
+          intro p hp hup hconv hmw hbef
+          have hpa : p ∈ aged.rows := by have := hdom p; simp only [mailboxProtocol.call, mailboxProtocol.abandon] at hp; grind
+          simp only [commandOf, mailboxProtocol.call, mailboxProtocol.abandon, hsc] at hconv hmw
+          have hbef' : isBefore aged p d = true := by
+            have hm' : (mailboxProtocol.call (mailboxProtocol.abandon acc c) c "reconcile" true).mailbox = aged.mailbox := hm
+            rw [← before_same hm']; exact hbef
+          have hupa : Unsettled (rowOf aged p) := by
+            by_cases hpc : p = c
+            · subst hpc; exact Or.inr (Or.inl haged_claimed)
+            · simp only [rowOf, mailboxProtocol.call, mailboxProtocol.abandon, Map.get_put_of_ne _ (Ne.symm hpc)] at hup
+              exact (hu p hpa).mp hup
+          exact hready_d p hpa hupa hconv hmw hbef'
+        · intro d; have := hdom d; simp only [mailboxProtocol.call, mailboxProtocol.abandon]; grind
+        · intro d hd
+          by_cases hdc : d = c
+          · subst hdc; simp [rowOf, mailboxProtocol.call, mailboxProtocol.abandon, Unsettled, haged_claimed]
+          · simp only [rowOf, mailboxProtocol.call, mailboxProtocol.abandon, Map.get_put_of_ne _ (Ne.symm hdc)]
+            exact hu d hd
+        · intro d hd hop
+          by_cases hdc : d = c
+          · subst hdc; exact hcop
+          · simp only [callOf, mailboxProtocol.call, mailboxProtocol.abandon, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+            exact hop_sub d hd hop
+      · refine ⟨?_, hsc, hm, ?_, ?_, ?_⟩
+        · intro d hd hop
+          have hda : d ∈ aged.rows := by have := hdom d; simp only [markUnconfirmed, mailboxProtocol.abandon] at hd; grind
+          have hdc : d ≠ c := by rintro rfl; simp [callOf, markUnconfirmed, mailboxProtocol.abandon, NO_CALL] at hop
+          simp only [callOf, markUnconfirmed, mailboxProtocol.abandon, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+          have hready_d : isReady aged d = true := haged_cr d hda (hop_sub d hda hop)
+          rw [isReady_iff] at hready_d ⊢
+          intro p hp hup hconv hmw hbef
+          have hpa : p ∈ aged.rows := by have := hdom p; simp only [markUnconfirmed, mailboxProtocol.abandon] at hp; grind
+          simp only [commandOf, markUnconfirmed, mailboxProtocol.abandon, hsc] at hconv hmw
+          have hbef' : isBefore aged p d = true := by
+            have hm' : (markUnconfirmed (mailboxProtocol.abandon acc c) c).mailbox = aged.mailbox := hm
+            rw [← before_same hm']; exact hbef
+          have hupa : Unsettled (rowOf aged p) := by
+            by_cases hpc : p = c
+            · subst hpc; exact Or.inr (Or.inl haged_claimed)
+            · simp only [rowOf, markUnconfirmed, mailboxProtocol.abandon, Map.get_setBy_of_ne _ (Ne.symm hpc)] at hup
+              exact (hu p hpa).mp hup
+          exact hready_d p hpa hupa hconv hmw hbef'
+        · intro d; have := hdom d; simp only [markUnconfirmed, mailboxProtocol.abandon]; grind
+        · intro d hd
+          by_cases hdc : d = c
+          · subst hdc; simp [rowOf, markUnconfirmed, mailboxProtocol.abandon, Map.get_setBy_self, Unsettled, haged_claimed]
+          · simp only [rowOf, markUnconfirmed, mailboxProtocol.abandon, Map.get_setBy_of_ne _ (Ne.symm hdc)]
+            exact hu d hd
+        · intro d hd hop
+          by_cases hdc : d = c
+          · subst hdc; simp [callOf, markUnconfirmed, mailboxProtocol.abandon, NO_CALL] at hop
+          · simp only [callOf, markUnconfirmed, mailboxProtocol.abandon, Map.get_put_of_ne _ (Ne.symm hdc)] at hop
+            exact hop_sub d hd hop
+    · intro c hc
+      generalize hfold : Quint.List.foldl _ _ _ = res at hc ⊢
+      have hres : res.mailbox = s.s.mailbox ∧ ∀ x, x ∈ s.s.rows → x ∈ res.rows := by
+        rw [← hfold]
+        exact foldl_keeps (P := fun acc : State_ => acc.mailbox = s.s.mailbox ∧ ∀ x, x ∈ s.s.rows → x ∈ acc.rows)
+          (by
+            rintro acc d _ ⟨hm, hdom⟩
+            dsimp only
+            split
+            · exact ⟨hm, fun x hx => by simp only [mailboxProtocol.call, mailboxProtocol.abandon, Map.mem_put]; exact Or.inr (hdom x hx)⟩
+            · exact ⟨hm, fun x hx => by simp only [markUnconfirmed, mailboxProtocol.abandon, Map.mem_setBy]; exact Or.inr (hdom x hx)⟩)
+          ⟨rfl, fun x hx => by simpa using hx⟩
+      rw [hres.1] at hc
+      exact hres.2 c (snd.inv.ledger.listed c hc).1
+  case HostHandles c hc hop _ =>
+    intro d hd hop'
+    have hd_old : (callOf s.s d).op ≠ "none" := by
+      have hct : (handle s.s c (Map.get s.s.calls c).op (Map.get s.s.rows c).overdue).state.calls = s.s.calls :=
+        (told s.s c _ _).calls
+      by_cases hdc : d = c
+      · subst hdc; exact hop
+      · simp only [callOf, Map.get_put_of_ne _ (Ne.symm hdc), hct] at hop'; exact hop'
+    exact keep_old d hd hd_old
+  case HostHandlesLate m' hm' =>
+    intro d hd hop'
+    have hct : (handle s.s m'.cmd m'.op m'.overdue).state.calls = s.s.calls := (told s.s m'.cmd m'.op m'.overdue).calls
+    exact keep_old d hd (by simpa [callOf, hct] using hop')
+  case HostCrash =>
+    intro c hc hop
+    have hlost := (snd.inv.lost_restart snd.lined).1
+    exact absurd (hlost.each c ((hlost.rows c).mp hc)).2.2.1 hop
+  case CrashWhileWorking reached _ hw _ hk =>
+    have after := snd.inv.work hw
+    have i := inner_work s.s
+    have g1 := i.goes snd.lined snd.front
+    cases reached
+    · intro c hc hop
+      have i2 : Inner s.s { work s.s with runs := Map.setBy (work s.s).runs (nextEffect s.s).task fun task =>
+            { task with starts := task.starts - 1 } } := i.trans (by constructor <;> rfl)
+      have back := after.unreached hw hk rfl (snd.inv.engine.steady _).starts.1
+      have hlost := (Lost.before i2 (back.lost_restart (i2.goes snd.lined snd.front).advances.lined).1)
+      exact absurd (hlost.each c ((hlost.rows c).mp hc)).2.2.1 hop
+    · intro c hc hop
+      have hlost := (Lost.before i (after.lost_restart g1.advances.lined).1)
+      exact absurd (hlost.each c ((hlost.rows c).mp hc)).2.2.1 hop
+  case StayOffline =>
+    intro d hd hop
+    exact keep_old d hd hop
+  case Work => exact cr.of_inner (inner_work s.s)
+  case TurnFinished r outcome _ _ _ _ => exact cr.of_inner (inner_finish s.s r outcome)
+  case EarlyStopTimeout outcome _ _ => exact cr.of_inner (inner_finishAll s.s _ outcome)
+  case Retry r _ _ _ => exact cr.of_inner ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  all_goals exact cr.of_inner ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem reachable_sound_callsReady : ∀ {SCENARIOS} (th : Theory SCENARIOS) s,
+    (relationalTransitionSystem SCENARIOS).reachable th s → Sound s.s ∧ CallsReady s.s := by
+  refine reachable_induction (fun _ s => Sound s.s ∧ CallsReady s.s) (fun _ _ _ h => ?_) (fun _ s _ _ ih hstep => ?_)
+  · cases h with
+    | init chosen _ _ _ =>
+      refine ⟨Sound.initial, fun c hc hop => ?_⟩
+      have hck : c ∈ Map.keys chosen.commands := by simpa [initialState] using hc
+      have : callOf (initialState chosen) c = NO_CALL := by
+        simp [callOf, initialState, Map.get_mapBy _ hck]
+      rw [this] at hop; simp [NO_CALL] at hop
+  · exact ⟨ih.1.step hstep, ih.2.step ih.1 hstep⟩
+
+theorem dispatchRespectsOrder_holds : holds% dispatchRespectsOrder := by
+  intro _ th s h
+  obtain ⟨snd, ho, hc⟩ := reachable_sound_slots th s h
+  have cr := (reachable_sound_callsReady th s h).2
+  have hgoal : (∀ c ∈ s.s.calls, (callOf s.s c).op ≠ "none" → isReady s.s c = true) ∧
+      inFlight s.s true ≤ s.s.scenario.orderedSlots ∧
+      inFlight s.s false ≤ s.s.scenario.controlSlots :=
+    ⟨fun c hcm hop => cr c ((snd.inv.ledger.calls c).mp hcm) hop,
+     snd.lined.slots true ho, snd.lined.slots false hc⟩
+  simp [dispatchRespectsOrder]
+  exact ⟨⟨hgoal.1, hgoal.2.1⟩, hgoal.2.2⟩
+
+/-- 同一会话里，活跃或结果不明的任务至多一个。 -/
+abbrev Blocking (run : Run) : Prop := isActive run = true ∨ run.status = "unknown"
+
+abbrev Serial (s : State_) : Prop :=
+  ∀ r₁ ∈ s.runs, ∀ r₂ ∈ s.runs, convOf s r₁ = convOf s r₂ →
+    Blocking (runOf s r₁) → Blocking (runOf s r₂) → r₁ = r₂
+
+theorem close_runs (s : State_) (c : String) : (mailboxProtocol.close s c).runs = s.runs := by
+  unfold mailboxProtocol.close mailboxProtocol.record; split <;> rfl
+
+theorem Serial.promote {s : State_} (ser : Serial s) (conv : String) : Serial (mailboxProtocol.promote s conv) := by
+  unfold mailboxProtocol.promote
+  dsimp only
+  split
+  · exact ser
+  case isFalse hnb =>
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hnb
+    have hnotblk : ∀ r ∈ s.runs, convOf s r = conv → ¬ Blocking (runOf s r) := by
+      intro r hr hc hb
+      apply hnb.1
+      simp only [isBlocked, Set.exists_eq_true, Map.mem_keys, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+      exact ⟨r, hr, hc, hb⟩
+    generalize hq : Quint.List.select (runsIn s conv) (fun r => decide ((Map.get s.runs r).status = "queued")) = qs at hnb ⊢
+    cases qs with
+    | nil => simp [Quint.List.length] at hnb
+    | cons x xs =>
+      have hx : x ∈ x :: xs := by simp
+      rw [← hq, List.mem_select] at hx
+      have hxc : convOf s x = conv := by
+        have := ((List.mem_select _ _ _).mp hx.1).2; simpa using this
+      simp only [Quint.List.head, _root_.List.headD_cons]
+      intro r₁ hr₁ r₂ hr₂ hconv hb₁ hb₂
+      have hspawn_get : ∀ y, runOf (mailboxProtocol.spawn s x) y =
+          if y = x then { runOf s x with status := "pending", attempt := (runOf s x).attempt + 1, turnStarted := false, card := "none" }
+          else runOf s y := by
+        intro y; by_cases hyx : y = x
+        · subst hyx; simp [runOf, mailboxProtocol.spawn, Map.get_setBy_self]
+        · simp [runOf, mailboxProtocol.spawn, Map.get_setBy_of_ne _ (Ne.symm hyx), hyx]
+      have hconv_eq : ∀ y, convOf (mailboxProtocol.spawn s x) y = convOf s y := by
+        intro y; change (runOf (mailboxProtocol.spawn s x) y).conv = (runOf s y).conv
+        rw [hspawn_get y]; split
+        · subst_vars; rfl
+        · rfl
+      have hx_dom : x ∈ s.runs := by
+        by_contra hn
+        have hget : Map.get s.runs x = default := by
+          rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+        have hd : (default : Run).status = "" := rfl
+        have hq : (Map.get s.runs x).status = "queued" := by simpa using hx.2
+        rw [hget, hd] at hq; simp at hq
+      have hdom : ∀ y, y ∈ (mailboxProtocol.spawn s x).runs ↔ y ∈ s.runs := by
+        intro y; simp only [mailboxProtocol.spawn, Map.mem_setBy]
+        exact ⟨fun h => h.elim (fun e => e ▸ hx_dom) id, Or.inr⟩
+      rw [hconv_eq, hconv_eq] at hconv
+      by_cases h1 : r₁ = x <;> by_cases h2 : r₂ = x
+      · exact h1.trans h2.symm
+      · subst h1
+        rw [hspawn_get r₂, ite_eq_right h2] at hb₂
+        exact absurd hb₂ (hnotblk r₂ ((hdom r₂).mp hr₂) (hconv.symm.trans hxc))
+      · subst h2
+        rw [hspawn_get r₁, ite_eq_right h1] at hb₁
+        exact absurd hb₁ (hnotblk r₁ ((hdom r₁).mp hr₁) (hconv.trans hxc))
+      · rw [hspawn_get r₁, ite_eq_right h1] at hb₁
+        rw [hspawn_get r₂, ite_eq_right h2] at hb₂
+        exact ser r₁ ((hdom r₁).mp hr₁) r₂ ((hdom r₂).mp hr₂) hconv hb₁ hb₂
+
+theorem Serial.change_run {s t : State_} (ser : Serial s) {r : String} {run : Run}
+    (hruns : t.runs = Map.put s.runs r run)
+    (hconv : run.conv = (runOf s r).conv)
+    (hblk : Blocking run → r ∈ s.runs ∧ Blocking (runOf s r)) : Serial t := by
+  intro r₁ hr₁ r₂ hr₂ hc hb₁ hb₂
+  have hget : ∀ y, runOf t y = if y = r then run else runOf s y := by
+    intro y; rw [runOf, hruns]; by_cases hyr : y = r
+    · subst hyr; simp
+    · simp [runOf, Map.get_put_of_ne _ (Ne.symm hyr), hyr]
+  have hce : ∀ y, convOf t y = convOf s y := by
+    intro y; change (runOf t y).conv = (runOf s y).conv
+    rw [hget y]; split
+    · subst_vars; exact hconv
+    · rfl
+  rw [hce, hce] at hc
+  by_cases h1 : r₁ = r <;> by_cases h2 : r₂ = r
+  · exact h1.trans h2.symm
+  · subst h1
+    rw [hget r₁, ite_eq_left rfl] at hb₁
+    rw [hget r₂, ite_eq_right h2] at hb₂
+    have hr₂' : r₂ ∈ s.runs := by rw [hruns] at hr₂; grind
+    exact ser r₁ (hblk hb₁).1 r₂ hr₂' hc (hblk hb₁).2 hb₂
+  · subst h2
+    rw [hget r₁, ite_eq_right h1] at hb₁
+    rw [hget r₂, ite_eq_left rfl] at hb₂
+    have hr₁' : r₁ ∈ s.runs := by rw [hruns] at hr₁; grind
+    exact ser r₁ hr₁' r₂ (hblk hb₂).1 hc hb₁ (hblk hb₂).2
+  · rw [hget r₁, ite_eq_right h1] at hb₁
+    rw [hget r₂, ite_eq_right h2] at hb₂
+    have hr₁' : r₁ ∈ s.runs := by rw [hruns] at hr₁; grind
+    have hr₂' : r₂ ∈ s.runs := by rw [hruns] at hr₂; grind
+    exact ser r₁ hr₁' r₂ hr₂' hc hb₁ hb₂
+
+theorem Serial.finish {s : State_} (ser : Serial s) {r status : String}
+    (hok : (status = "unknown" ∨ isActive { runOf s r with status := status } = true) → r ∈ s.runs ∧ Blocking (runOf s r)) :
+    Serial (mailboxProtocol.finish s r status) := by
+  apply Serial.promote
+  exact ser.change_run (r := r) rfl rfl (fun hb => hok (by
+    rcases hb with h1 | h2
+    · exact Or.inr h1
+    · exact Or.inl h2))
+
+theorem Serial.handle {s : State_} (ser : Serial s) (c op : String) (overdue : Bool) :
+    Serial (handle s c op overdue).state := by
+  unfold mailboxProtocol.handle
+  split
+  case isFalse =>
+    unfold handleReconcile; split
+    · exact ser
+    · simpa [Serial, convOf, runOf, close_runs] using ser
+  case isTrue =>
+    unfold handleConsume; dsimp only
+    split
+    · exact ser
+    split
+    · simpa [Serial, convOf, runOf, close_runs] using ser
+    split
+    · simpa [Serial, convOf, runOf, close_runs] using ser
+    split
+    · exact ser
+    split
+    · exact ser
+    split
+    case isTrue =>
+      split
+      case isTrue =>
+        have hser_q : Serial { s with
+            runs := Map.put s.runs (commandOf s c).task { NO_RUN with conv := (commandOf s c).conv, status := "queued" },
+            runOrder := s.runOrder ++ [(commandOf s c).task] } := by
+          intro r₁ hr₁ r₂ hr₂ hc hb₁ hb₂
+          have hnbq : ¬ Blocking { NO_RUN with conv := (commandOf s c).conv, status := "queued" } := by
+            simp [Blocking, isActive]
+          have h1 : r₁ ≠ (commandOf s c).task := by rintro rfl; simp [runOf] at hb₁; exact hnbq hb₁
+          have h2 : r₂ ≠ (commandOf s c).task := by rintro rfl; simp [runOf] at hb₂; exact hnbq hb₂
+          have hr₁' : r₁ ∈ s.runs := by grind
+          have hr₂' : r₂ ∈ s.runs := by grind
+          simp only [runOf, convOf, Map.get_put_of_ne _ (Ne.symm h1), Map.get_put_of_ne _ (Ne.symm h2)] at hc hb₁ hb₂
+          exact ser r₁ hr₁' r₂ hr₂' hc hb₁ hb₂
+        exact hser_q.promote (commandOf s c).conv
+      case isFalse => exact ser
+    split
+    case isTrue =>
+      unfold stopRun; dsimp only
+      split; · exact ser
+      split
+      · exact ser.finish (by simp [isActive])
+      · case isFalse hguard _ =>
+        have hg := (stop_guard (runOf s (commandOf s c).task) (commandOf s c).conv).mp hguard
+        have hdom : (commandOf s c).task ∈ s.runs := by
+          by_contra hn
+          have : Map.get s.runs (commandOf s c).task = default := by
+            rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+          have hd : (default : Run).status = "" := rfl
+          grind
+        have hact : isActive (runOf s (commandOf s c).task) = true := by grind
+        exact ser.change_run (r := (commandOf s c).task) rfl rfl (fun _ => ⟨hdom, Or.inl hact⟩)
+    split
+    case isTrue =>
+      rename_i ho
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at ho
+      have hdom : (commandOf s c).task ∈ s.runs := by
+        by_contra hn
+        have : Map.get s.runs (commandOf s c).task = default := by
+          rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+        have hd : (default : Run).card = "" := rfl
+        rw [this, hd] at ho; simp at ho
+      exact ser.change_run (r := (commandOf s c).task) (run := { runOf s (commandOf s c).task with card := "accepted" })
+        (by simp [commit, mailboxProtocol.record, Map.setBy]) rfl
+        (fun hb => ⟨hdom, by simpa [Blocking, isActive] using hb⟩)
+    case isFalse => exact ser
+
+theorem Serial.work {s : State_} (ser : Serial s) (inv : Inv s) (hw : Quint.List.length s.effects > 0) :
+    Serial (work s) := by
+  have he := nextEffect_mem hw
+  unfold mailboxProtocol.work
+  generalize nextEffect s = e at he
+  obtain ⟨kind, r⟩ := e
+  have steady := inv.engine.steady r
+  dsimp only
+  split
+  case isTrue hk =>
+    obtain rfl : kind = "start" := by simpa using hk
+    have hp := steady.start he
+    have hdom : r ∈ s.runs := by
+      by_contra hn
+      have : Map.get s.runs r = default := by rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+      have hd : (default : Run).status = "" := rfl
+      simp [runOf] at hp; rw [this, hd] at hp; simp at hp
+    exact ser.change_run (r := r) rfl rfl (fun _ => ⟨hdom, Or.inl (by simp [isActive, hp])⟩)
+  split
+  case isTrue hk =>
+    obtain rfl : kind = "respond" := by simpa using hk
+    have hacc := steady.respond he
+    have hwait := (steady.card (Or.inr hacc)).1
+    have hdom : r ∈ s.runs := by
+      by_contra hn
+      have : Map.get s.runs r = default := by rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+      have hd : (default : Run).status = "" := rfl
+      simp [runOf] at hwait; rw [this, hd] at hwait; simp at hwait
+    exact ser.change_run (r := r) (run := { runOf s r with card := "sent" })
+      (by simp [sendDecision, Map.setBy]) rfl (fun _ => ⟨hdom, Or.inl (by simp [isActive, hwait])⟩)
+  case isFalse => exact ser
+
+theorem Serial.restart {s : State_} (ser : Serial s) : Serial (restartHost s) := by
+  unfold restartHost
+  have hser_down : Serial { loseConnection s with late := Set.ofList [] } := by
+    have hr : (loseConnection s).runs = s.runs :=
+      foldl_keeps (P := fun acc : State_ => acc.runs = s.runs) (by intro acc c _ h; exact h) rfl
+    simpa [Serial, convOf, runOf, hr] using ser
+  refine (foldl_keeps (P := fun acc => Serial acc ∧
+      ∀ r ∈ Quint.List.select s.runOrder (fun r => isActive (Map.get s.runs r) && decide ((Map.get s.runs r).status ≠ "pending")),
+        r ∈ acc.runs ∧ (runOf acc r = runOf s r ∨ (runOf acc r).status = "unknown"))
+    ?_ ⟨hser_down, fun r hr => ?_⟩).1
+  · rintro acc r hr ⟨ih, hrel⟩
+    have ⟨hdom, hst⟩ := hrel r hr
+    have hact_s : isActive (runOf s r) = true := by
+      have := ((List.mem_select _ _ _).mp hr).2; simp at this; exact this.1
+    have hblk : Blocking (runOf acc r) := by
+      rcases hst with heq | hunk
+      · left; rw [heq]; exact hact_s
+      · right; exact hunk
+    refine ⟨ih.finish (fun _ => ⟨hdom, hblk⟩), fun x hx => ?_⟩
+    have ⟨hxdom, hxst⟩ := hrel x hx
+    have hx_nq : (runOf acc x).status ≠ "queued" := by
+      rcases hxst with heq | hunk
+      · rw [heq]; have := ((List.mem_select _ _ _).mp hx).2; simp [isActive] at this; grind
+      · rw [hunk]; decide
+    have hfr := finish_run acc r "unknown" x (Or.inr hx_nq) (by decide)
+    have hdom' : ∀ y, y ∈ (mailboxProtocol.finish acc r "unknown").runs ↔ y ∈ acc.runs := by
+      intro y; unfold mailboxProtocol.finish; dsimp only
+      generalize hmid : { acc with
+        runs := Map.put acc.runs r
+          { attempt := (Map.get acc.runs r).attempt,
+            card := if Set.mem (Map.get acc.runs r).card (Set.ofList ["open", "accepted"]) = true then "void" else (Map.get acc.runs r).card,
+            conv := (Map.get acc.runs r).conv,
+            starts := (Map.get acc.runs r).starts,
+            status := "unknown",
+            turnStarted := false },
+        effects := Quint.List.select acc.effects fun e => decide (e.task ≠ r) } = mid
+      have hmid_dom : ∀ z, z ∈ mid.runs ↔ z ∈ acc.runs := by
+        intro z; rw [← hmid]; simp only [Map.mem_put]
+        exact ⟨fun h' => h'.elim (fun e => e ▸ hdom) id, Or.inr⟩
+      rcases promote_cases mid (convOf acc r) with h | ⟨q, hq, h⟩
+      · rw [h]; exact hmid_dom y
+      · have hq_dom : q ∈ acc.runs := by
+          apply (hmid_dom q).mp
+          by_contra hn
+          have hget : Map.get mid.runs q = default := by
+            rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+          have hd : (default : Run).status = "" := rfl
+          simp only [runOf] at hq; rw [hget, hd] at hq; simp at hq
+        rw [h]; simp only [mailboxProtocol.spawn, Map.mem_setBy, hmid_dom]
+        exact ⟨fun h' => h'.elim (fun e => e ▸ hq_dom) id, Or.inr⟩
+    refine ⟨(hdom' x).mpr hxdom, ?_⟩
+    by_cases hxr : x = r
+    · subst hxr; right; exact (hfr.2 rfl).1
+    · rw [hfr.1 hxr]; exact hxst
+  · have hact_s : isActive (runOf s r) = true := by
+      have := ((List.mem_select _ _ _).mp hr).2; simp at this; exact this.1
+    have hdom_s : r ∈ s.runs := by
+      by_contra hn
+      have : Map.get s.runs r = default := by rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+      have hd : (default : Run).status = "" := rfl
+      simp [runOf, isActive] at hact_s; rw [this, hd] at hact_s; simp at hact_s
+    have hr' : (loseConnection s).runs = s.runs :=
+      foldl_keeps (P := fun acc : State_ => acc.runs = s.runs) (by intro acc c _ h; exact h) rfl
+    exact ⟨by simpa [hr'] using hdom_s, Or.inl (by simp [runOf, hr'])⟩
+
+theorem reachable_inv_serial : ∀ {SCENARIOS} (th : Theory SCENARIOS) s,
+    (relationalTransitionSystem SCENARIOS).reachable th s → Inv s.s ∧ Serial s.s := by
+  refine reachable_induction (fun _ s => Inv s.s ∧ Serial s.s) (fun _ _ _ h => ?_) (fun _ s _ _ ih hstep => ?_)
+  · cases h with
+    | init chosen _ _ _ =>
+      refine ⟨Inv.initial, fun r₁ hr₁ _ _ _ hb₁ _ => ?_⟩
+      have hrk : r₁ ∈ Set.exclude (Set.map (Map.keys chosen.commands) fun c => (Map.get chosen.commands c).task) (Set.ofList [""]) := by
+        simpa [initialState] using hr₁
+      have : runOf (initialState chosen) r₁ = NO_RUN := by
+        simp [runOf, initialState, Map.get_mapBy _ hrk]
+      rw [this] at hb₁; simp [Blocking, isActive, NO_RUN] at hb₁
+  · refine ⟨ih.1.step hstep, ?_⟩
+    have inv := ih.1
+    have ser := ih.2
+    have hruns_dispatch : ∀ u : State_, (dispatchReady u).runs = u.runs := by
+      intro u; unfold dispatchReady; split
+      · rfl
+      · exact foldl_keeps (P := fun acc : State_ => acc.runs = u.runs)
+          (by intro acc c _ h; dsimp only; split <;> simpa [mailboxProtocol.call] using h) rfl
+    have hruns_lose : ∀ u : State_, (loseConnection u).runs = u.runs := by
+      intro u
+      exact foldl_keeps (P := fun acc : State_ => acc.runs = u.runs) (by intro acc c _ h; exact h) rfl
+    cases hstep
+    case Submit =>
+      unfold mailboxProtocol.submit; dsimp only; split
+      · exact ser
+      · split
+        · exact ser
+        · exact ser
+    case Resend => exact ser
+    case Cancel =>
+      simpa [Serial, convOf, runOf, mailboxProtocol.settle, hruns_dispatch] using ser
+    case Connect =>
+      simpa [Serial, convOf, runOf, mailboxProtocol.connect, hruns_dispatch, hruns_lose] using ser
+    case Disconnect =>
+      simpa [Serial, convOf, runOf, hruns_lose] using ser
+    case GatewayCrash =>
+      have hr' : (goOffline (Quint.List.foldl (callsInOrder s.s) s.s fun acc c => mailboxProtocol.abandon acc c)).runs = s.s.runs :=
+        foldl_keeps (P := fun acc : State_ => acc.runs = s.s.runs) (by intro acc c _ h; exact h) rfl
+      simpa [Serial, convOf, runOf, hr'] using ser
+    case StayOffline => exact ser
+    case HostHandles c _ _ _ => exact ser.handle c _ _
+    case HostHandlesLate m _ => exact ser.handle m.cmd m.op m.overdue
+    case GatewayReceives c _ _ =>
+      unfold receiveReply; dsimp only
+      split
+      · simpa [Serial, convOf, runOf, mailboxProtocol.settle, hruns_dispatch] using ser
+      split
+      · simpa [Serial, convOf, runOf, mailboxProtocol.settle, hruns_dispatch] using ser
+      split
+      · split
+        · simpa [Serial, convOf, runOf, mailboxProtocol.settle, hruns_dispatch] using ser
+        · simpa [Serial, convOf, runOf, forget, hruns_dispatch] using ser
+      split
+      · exact ser
+      · simpa [Serial, convOf, runOf, forget, hruns_dispatch] using ser
+    case Tick =>
+      have hr' : (tick s.s).runs = s.s.runs := by
+        unfold mailboxProtocol.tick
+        rw [hruns_dispatch]
+        exact foldl_keeps (P := fun acc : State_ => acc.runs = s.s.runs)
+          (by intro acc c _ h; dsimp only; split <;> simpa [markUnconfirmed, mailboxProtocol.abandon, mailboxProtocol.call] using h) rfl
+      simpa [Serial, convOf, runOf, hr'] using ser
+    case Work hw _ => exact ser.work inv hw
+    case HostCrash => exact ser.restart
+    case CrashWhileWorking reached _ hw _ hkind =>
+      have ser1 := ser.work inv hw
+      split
+      · exact ser1.restart
+      · have htask_work : (nextEffect s.s).task ∈ (work s.s).runs := by
+          have he : { kind := "start", task := (nextEffect s.s).task } ∈ s.s.effects := by
+            have hm := nextEffect_mem hw
+            cases hne : nextEffect s.s with
+            | mk k t => rw [hne] at hkind hm; dsimp only at hkind; subst hkind; exact hm
+          have hp := (inv.engine.steady (nextEffect s.s).task).start he
+          unfold mailboxProtocol.work startTurn; simp [hkind, hp]
+        have ser2 : Serial { work s.s with runs := Map.setBy (work s.s).runs (nextEffect s.s).task fun task =>
+            { task with starts := task.starts - 1 } } := by
+          intro r₁ hr₁ r₂ hr₂ hc hb₁ hb₂
+          have hdom : ∀ y, y ∈ Map.setBy (work s.s).runs (nextEffect s.s).task (fun task => { task with starts := task.starts - 1 }) ↔
+              y ∈ (work s.s).runs := by
+            intro y; simp only [Map.mem_setBy]
+            exact ⟨fun h => h.elim (fun e => e ▸ htask_work) id, Or.inr⟩
+          have hst_eq : ∀ y, (Map.get (Map.setBy (work s.s).runs (nextEffect s.s).task
+              (fun task => { task with starts := task.starts - 1 })) y).status = (runOf (work s.s) y).status ∧
+              (Map.get (Map.setBy (work s.s).runs (nextEffect s.s).task
+              (fun task => { task with starts := task.starts - 1 })) y).conv = (runOf (work s.s) y).conv := by
+            intro y; by_cases hy : y = (nextEffect s.s).task
+            · subst hy; simp [runOf, Map.get_setBy_self]
+            · simp [runOf, Map.get_setBy_of_ne _ (Ne.symm hy)]
+          exact ser1 r₁ ((hdom r₁).mp hr₁) r₂ ((hdom r₂).mp hr₂)
+            (by simpa [convOf, (hst_eq r₁).2, (hst_eq r₂).2] using hc)
+            (by simpa [Blocking, isActive, runOf, (hst_eq r₁).1] using hb₁)
+            (by simpa [Blocking, isActive, runOf, (hst_eq r₂).1] using hb₂)
+        exact ser2.restart
+    case TurnStarted r hr hs _ =>
+      have hr' : r ∈ s.s.runs := by simpa using hr
+      have hact : isActive (runOf s.s r) = true := by simp [isActive] at hs ⊢; grind
+      exact ser.change_run (r := r) rfl rfl (fun _ => ⟨hr', Or.inl hact⟩)
+    case AskApproval r hr hs _ _ _ _ _ =>
+      have hr' : r ∈ s.s.runs := by simpa using hr
+      have hact : isActive (runOf s.s r) = true := by simp [isActive, hs]
+      exact ser.change_run (r := r) rfl rfl (fun _ => ⟨hr', Or.inl hact⟩)
+    case TurnFinished r outcome _ hout _ _ =>
+      exact ser.finish (by
+        simp at hout
+        rintro (h | h)
+        · grind
+        · simp [isActive] at h; grind)
+    case EarlyStopTimeout outcome hout _ =>
+      refine (foldl_keeps (P := fun acc => Serial acc ∧
+          ∀ r ∈ Quint.List.select s.s.runOrder (fun r => decide ((Map.get s.s.runs r).status = "cancelling") && !((Map.get s.s.runs r).turnStarted)),
+            r ∈ acc.runs ∧ ((runOf acc r).status = "cancelling" ∨ (runOf acc r).status = outcome))
+        ?_ ⟨ser, fun r hr => ?_⟩).1
+      · rintro acc r hr ⟨ih', hrel⟩
+        have ⟨hdom, hst⟩ := hrel r hr
+        have hok : (outcome = "unknown" ∨ isActive { runOf acc r with status := outcome } = true) →
+            r ∈ acc.runs ∧ Blocking (runOf acc r) := by
+          intro ho
+          have hno : outcome = "unknown" := by
+            simp at hout
+            rcases hout with rfl | rfl
+            · simp [isActive] at ho
+            · rfl
+          subst hno
+          refine ⟨hdom, ?_⟩
+          rcases hst with h1 | h2
+          · left; simp [isActive, h1]
+          · right; exact h2
+        refine ⟨ih'.finish hok, fun x hx => ?_⟩
+        have ⟨hxdom, hxst⟩ := hrel x hx
+        have hx_nq : (runOf acc x).status ≠ "queued" := by
+          simp at hout; rcases hxst with h1 | h2 <;> grind
+        have hfr := finish_run acc r outcome x (Or.inr hx_nq) (by simp at hout; grind)
+        have hdom' : ∀ y, y ∈ (mailboxProtocol.finish acc r outcome).runs ↔ y ∈ acc.runs := by
+          intro y; unfold mailboxProtocol.finish; dsimp only
+          generalize hmid : { acc with
+            runs := Map.put acc.runs r
+              { attempt := (Map.get acc.runs r).attempt,
+                card := if Set.mem (Map.get acc.runs r).card (Set.ofList ["open", "accepted"]) = true then "void" else (Map.get acc.runs r).card,
+                conv := (Map.get acc.runs r).conv,
+                starts := (Map.get acc.runs r).starts,
+                status := outcome,
+                turnStarted := false },
+            effects := Quint.List.select acc.effects fun e => decide (e.task ≠ r) } = mid
+          have hmid_dom : ∀ z, z ∈ mid.runs ↔ z ∈ acc.runs := by
+            intro z; rw [← hmid]; simp only [Map.mem_put]
+            exact ⟨fun h' => h'.elim (fun e => e ▸ hdom) id, Or.inr⟩
+          rcases promote_cases mid (convOf acc r) with h | ⟨q, hq, h⟩
+          · rw [h]; exact hmid_dom y
+          · have hq_dom : q ∈ acc.runs := by
+              apply (hmid_dom q).mp
+              by_contra hn
+              have hget : Map.get mid.runs q = default := by
+                rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+              have hd : (default : Run).status = "" := rfl
+              simp only [runOf] at hq; rw [hget, hd] at hq; simp at hq
+            rw [h]; simp only [mailboxProtocol.spawn, Map.mem_setBy, hmid_dom]
+            exact ⟨fun h' => h'.elim (fun e => e ▸ hq_dom) id, Or.inr⟩
+        refine ⟨(hdom' x).mpr hxdom, ?_⟩
+        by_cases hxr : x = r
+        · subst hxr; right; exact (hfr.2 rfl).1
+        · rw [hfr.1 hxr]; exact hxst
+      · have hcanc : (runOf s.s r).status = "cancelling" := by
+          have := ((List.mem_select _ _ _).mp hr).2; simp at this; exact this.1
+        have hdom_s : r ∈ s.s.runs := by
+          by_contra hn
+          have : Map.get s.s.runs r = default := by rw [Map.get, Std.ExtTreeMap.getD_eq_fallback (by simpa using hn)]
+          have hd : (default : Run).status = "" := rfl
+          simp [runOf] at hcanc; rw [this, hd] at hcanc; simp at hcanc
+        exact ⟨hdom_s, Or.inl hcanc⟩
+    case Retry r hr hunk _ =>
+      have hr' : r ∈ s.s.runs := by simpa using hr
+      exact ser.change_run (r := r)
+        (run := { runOf s.s r with status := "pending", attempt := (runOf s.s r).attempt + 1, turnStarted := false, card := "none" })
+        (by simp [mailboxProtocol.spawn, Map.setBy, runOf]) rfl
+        (fun _ => ⟨hr', Or.inr (by simpa [runOf] using hunk)⟩)
+
+theorem conversationIsSerial_holds : holds% conversationIsSerial := by
+  intro _ th s h
+  have ser := (reachable_inv_serial th s h).2
+  have hgoal : ∀ conv ∈ s.s.convs,
+      let here := Set.filter (Map.keys s.s.runs) fun r => decide (convOf s.s r = conv)
+      let active := Set.filter here fun r => isActive (Map.get s.s.runs r)
+      Set.size active ≤ 1 ∧
+        ((∃ r ∈ here, (Map.get s.s.runs r).status = "unknown") → active = Set.ofList []) := by
+    intro conv _
+    intro here active
+    have hmem_act : ∀ r, r ∈ active ↔ r ∈ s.s.runs ∧ convOf s.s r = conv ∧ isActive (runOf s.s r) = true := by
+      intro r; simp [active, here, runOf, and_assoc]
+    constructor
+    · by_cases hex : ∃ r0, r0 ∈ active
+      · obtain ⟨r0, hr0⟩ := hex
+        have h1 := (hmem_act r0).mp hr0
+        have hle : Set.size active ≤ Set.size (Set.ofList [r0]) := by
+          apply Set.size_le_of_subseteq
+          intro r hr
+          have h2 := (hmem_act r).mp hr
+          have heq : r = r0 := ser r h2.1 r0 h1.1 (h2.2.1.trans h1.2.1.symm) (Or.inl h2.2.2) (Or.inl h1.2.2)
+          subst heq; simp
+        have hsz1 : Set.size (Set.ofList [r0]) = 1 := by rw [Set.size_ofList (by simp)]; rfl
+        omega
+      · have hle : Set.size active ≤ Set.size (Set.ofList ([] : _root_.List String)) := by
+          apply Set.size_le_of_subseteq
+          intro r hr; exact absurd ⟨r, hr⟩ hex
+        have hsz0 : Set.size (Set.ofList ([] : _root_.List String)) = 0 := by rw [Set.size_ofList (by simp)]; rfl
+        omega
+    · intro hunk
+      obtain ⟨r1, hr1h, hr1u⟩ := hunk
+      have hr1 : r1 ∈ s.s.runs ∧ convOf s.s r1 = conv := by simpa [here] using hr1h
+      apply Std.ExtTreeSet.ext_get?
+      intro k
+      have hna : k ∉ active := by
+        intro hka
+        have hk := (hmem_act k).mp hka
+        have heq : k = r1 := ser k hk.1 r1 hr1.1 (hk.2.1.trans hr1.2.symm) (Or.inl hk.2.2) (Or.inr hr1u)
+        subst heq
+        have := hk.2.2; simp [runOf, isActive, hr1u] at this
+      have hg1 : active.get? k = none := by
+        cases hg : active.get? k with
+        | none => rfl
+        | some _ => exact absurd (Std.ExtTreeSet.mem_iff_isSome_get?.mpr (by simp [hg])) hna
+      have hg2 : (Set.ofList ([] : _root_.List String)).get? k = none := by
+        cases hg : (Set.ofList ([] : _root_.List String)).get? k with
+        | none => rfl
+        | some _ =>
+          have : k ∈ Set.ofList ([] : _root_.List String) := Std.ExtTreeSet.mem_iff_isSome_get?.mpr (by simp [hg])
+          simp at this
+      rw [hg1, hg2]
+  simp [conversationIsSerial]
+  intro conv hconv
+  have ⟨h1, h2⟩ := hgoal conv hconv
+  exact ⟨h1, fun r hr hrc hru => h2 ⟨r, by simp; exact ⟨hr, hrc⟩, hru⟩⟩
 
 -- 这两条不是 Quint 的不变量，`quint verify` 不会替我们检查，所以在这里确认它们没有借助别的公理。
 /-- info: 'mailboxProtocol.every_command_settles' depends on axioms: [propext, Classical.choice, Quot.sound] -/

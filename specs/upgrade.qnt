@@ -7,7 +7,12 @@
 ///
 /// 本机与平台托管的宿主机规则相同；平台托管换实例时的密钥与租约见 launch.qnt。网关副本的滚动升级见
 /// network.qnt，回滚到旧备份见 recovery.qnt，指令的送达见 mailbox.qnt。未建模：审批、引擎切换。
-module upgrade {
+module upgradeProtocol {
+  /// 证明对任何取值成立；重放与穷举的规模见文件末尾。
+  const CONVERSATION: str -> str
+  const CRASHES: int
+  const RESTARTS: int
+
   // ---------------------------------------------------------------- 类型
 
   /// status: "none" | "queued" | "pending" | "running" | "stopping" | "completed" | "interrupted" | "unknown"
@@ -31,9 +36,6 @@ module upgrade {
 
   /// 每个版本的程序各有一个协议版本与数据版本，编号相同。
   pure val VERSION = Map("old" -> 1, "new" -> 2)
-
-  /// 同一会话的任务依次执行；两个会话互不等待。
-  pure val CONVERSATION = Map("r1" -> "cv1", "r2" -> "cv1", "r3" -> "cv2")
 
   // ---------------------------------------------------------------- 规则
 
@@ -66,23 +68,23 @@ module upgrade {
 
   var s: State
 
-  action init = {
-    nondet gatewayVersion = Set(1, 2).oneOf()
-    s' = {
-      processes: Map("old" -> "serving", "new" -> "off"),
-      dataVersion: 1,
-      gatewayVersion: gatewayVersion,
-      runs: CONVERSATION.keys().mapBy(r =>
-        { conversation: CONVERSATION.get(r), status: "none", starts: 0 }),
-      runOrder: [],
-      crashes: 1,
-      restarts: 2,
-      crashed: false,
-      startedWhileDraining: false,
-    }
+  pure def initialState(gatewayVersion: int, crashes: int, restarts: int): State = {
+    processes: Map("old" -> "serving", "new" -> "off"),
+    dataVersion: 1,
+    gatewayVersion: gatewayVersion,
+    runs: CONVERSATION.keys().mapBy(r =>
+      { conversation: CONVERSATION.get(r), status: "none", starts: 0 }),
+    runOrder: [],
+    crashes: crashes,
+    restarts: restarts,
+    crashed: false,
+    startedWhileDraining: false,
   }
 
-  action initExhaustive = init
+  action init = {
+    nondet gatewayVersion = Set(1, 2).oneOf()
+    s' = initialState(gatewayVersion, CRASHES, RESTARTS)
+  }
 
   /// 排空期间照常收指令：新任务留在本地队列里。
   action Submit = {
@@ -218,4 +220,15 @@ module upgrade {
     (TurnFinished.weakFair(s) and ExitDrained.weakFair(s)) implies
       (inUseBy(s).exists(p => s.processes.get(p) == "draining")
         leadsTo not(inUseBy(s).exists(p => s.processes.get(p) == "draining")))
+}
+
+module upgrade {
+  /// 同一会话的任务依次执行；两个会话互不等待。
+  import upgradeProtocol(
+    CONVERSATION = Map("r1" -> "cv1", "r2" -> "cv1", "r3" -> "cv2"),
+    CRASHES = 1,
+    RESTARTS = 2
+  ).*
+
+  action initExhaustive = init
 }

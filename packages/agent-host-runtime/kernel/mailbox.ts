@@ -66,6 +66,22 @@ export function reconcileOrCloseCommandEligibility(ctx: HostKernelContext, input
   }
   ctx.db.exec("BEGIN IMMEDIATE");
   try {
+    const metaRow = ctx.db
+      .prepare(
+        "SELECT event_log_id, receipt_history_floor_ms FROM sync_state WHERE singleton_id = 1",
+      )
+      .get() as {
+      event_log_id: string;
+      receipt_history_floor_ms: number;
+    };
+    const currentLogId = metaRow.event_log_id;
+    const trustedOriginLogId =
+      input.dispatchedEventLogId !== undefined
+        ? input.dispatchedEventLogId
+        : input.submittedEventLogId;
+    const hasLogGenerationGap =
+      trustedOriginLogId === null || trustedOriginLogId !== currentLogId;
+
     const existing = ctx.db
       .prepare(
         "SELECT payload_sha256, receipt_status FROM command_receipts WHERE principal_id = ? AND command_id = ?",
@@ -85,25 +101,16 @@ export function reconcileOrCloseCommandEligibility(ctx: HostKernelContext, input
           false,
         );
       }
+      // 只有 `committed` 回执在跨灾备时间线上单调有效；旧时间线留下的 `expired_closed` 无法排除
+      // 指令曾在另一条兄弟灾备时间线上已提交执行（见 specs/recovery.qnt 与 test/recovery-branched-dr.test.ts）。
+      const status: CommandReceiptStatus =
+        existing.receipt_status === "expired_closed" && hasLogGenerationGap
+          ? "indeterminate_closed"
+          : existing.receipt_status;
       ctx.db.exec("COMMIT");
-      return { status: existing.receipt_status };
+      return { status };
     }
 
-    const metaRow = ctx.db
-      .prepare(
-        "SELECT event_log_id, receipt_history_floor_ms FROM sync_state WHERE singleton_id = 1",
-      )
-      .get() as {
-      event_log_id: string;
-      receipt_history_floor_ms: number;
-    };
-    const currentLogId = metaRow.event_log_id;
-    const trustedOriginLogId =
-      input.dispatchedEventLogId !== undefined
-        ? input.dispatchedEventLogId
-        : input.submittedEventLogId;
-    const hasLogGenerationGap =
-      trustedOriginLogId === null || trustedOriginLogId !== currentLogId;
     const hasGcFloorGap =
       input.commandCreatedAtMs !== undefined
         ? Number(metaRow.receipt_history_floor_ms) > input.commandCreatedAtMs
