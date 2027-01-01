@@ -133,7 +133,7 @@ npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本
 npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
 ```
 
-`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
 
 ### 属性测试
 
