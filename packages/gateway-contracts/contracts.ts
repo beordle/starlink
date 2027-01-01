@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex, utf8ByteLength } from "./sha256.ts";
 
 export const PROTOCOL_LIMITS = {
   MAX_INLINE_PAYLOAD_BYTES: 4 * 1024,
@@ -1097,9 +1097,7 @@ function canonicalizeSemanticPayload(value: unknown): unknown {
 }
 
 export function computeCommandPayloadSha256(payload: unknown): string {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalizeSemanticPayload(payload)), "utf8")
-    .digest("hex");
+  return sha256Hex(JSON.stringify(canonicalizeSemanticPayload(payload)));
 }
 
 export function computeRecoveryScopeDigest(scope: {
@@ -1191,7 +1189,7 @@ export type MailboxTurnSubmitCommand = Extract<MailboxCommand, { readonly kind: 
  *   `<= MAX_SUMMARY_NATIVE_THREAD_REF_BYTES` (256B) content-addressed wire handle `ref:sha256:<64-hex>` when oversized.
  */
 export function jsonEscapedStringBytes(value: string): number {
-  return Buffer.byteLength(JSON.stringify(value), "utf8") - 2;
+  return utf8ByteLength(JSON.stringify(value)) - 2;
 }
 
 export function assertRoutingIdentifierBounds(
@@ -1216,7 +1214,7 @@ export function projectBoundedNativeThreadRef(rawNativeThreadRef: string): strin
   ) {
     return rawNativeThreadRef;
   }
-  const digest = createHash("sha256").update(rawNativeThreadRef, "utf8").digest("hex");
+  const digest = sha256Hex(rawNativeThreadRef);
   return `ref:sha256:${digest}`;
 }
 
@@ -1236,7 +1234,7 @@ export function deriveBoundedAttemptId(runId: string, attemptNo: number): string
     }
     return `${runId}:att${attemptNo}`;
   }
-  const digest64 = createHash("sha256").update(runId, "utf8").digest("hex");
+  const digest64 = sha256Hex(runId);
   return `at_${digest64}:att${attemptNo}~`;
 }
 

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import * as Deferred from "effect/Deferred";
@@ -15,9 +14,10 @@ import type * as Scope from "effect/Scope";
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import {
-  ClientDatabaseRegistry,
   GatewayClientRuntime,
   createAmgMobileWebSdk,
+  createNodeDatabaseRegistry,
+  type SqliteDatabase,
 } from "@starlink/gateway-client-runtime";
 import { makeOutbox, type Outbox } from "@starlink/gateway-client-runtime/outbox";
 import { OutboxStore } from "@starlink/gateway-client-runtime/outboxStore";
@@ -66,11 +66,12 @@ const approve = (conversationId: string): MailboxCommand => ({
 
 /** 同一台手机：数据库与墙钟一直都在，每次 `boot` 换一个启动标识，单调时钟重新计时。 */
 function phone() {
-  const registry = new ClientDatabaseRegistry();
+  const registry = createNodeDatabaseRegistry();
   const kernel = new GatewayClientRuntime({
     env: "test",
     accountId: "acc-1",
     deviceId: "dev-1",
+    bootId: "boot-phone-init",
     registry,
   });
   const clock = { monotonic: 1_000, wall: 100 * DAY, server: null as number | null };
@@ -175,10 +176,16 @@ test("发出过的事实不会丢：重启后仍在，被拒绝后重新提交�
 });
 
 test("旧库升级：保留排队中的指令并按可能已送达处理，也不作废已有来源证据的缓存行", () => {
-  const registry = new ClientDatabaseRegistry();
+  const registry = createNodeDatabaseRegistry();
   const open = () =>
-    new GatewayClientRuntime({ env: "test", accountId: "acc-1", deviceId: "dev-1", registry });
-  const db: DatabaseSync = open().db;
+    new GatewayClientRuntime({
+      env: "test",
+      accountId: "acc-1",
+      deviceId: "dev-1",
+      bootId: "boot-upgrade-test",
+      registry,
+    });
+  const db: SqliteDatabase = open().db;
   db.exec(`
     ALTER TABLE local_pending_commands DROP COLUMN attempted;
     ALTER TABLE local_pending_commands DROP COLUMN reject_code;
@@ -191,9 +198,13 @@ test("旧库升级：保留排队中的指令并按可能已送达处理，也�
      VALUES ('acc-1', 'ag-1', 't1', 'cv', 'turn.submit', ?, 'queued')`,
   ).run(JSON.stringify(submitTurn("cv", "r1")));
   open();
-  const row = db.prepare("SELECT attempted FROM local_pending_commands").get()!;
+  const row = db.prepare("SELECT attempted FROM local_pending_commands").get() as {
+    attempted: number;
+  };
   assert.equal(row.attempted, 1);
-  const cached = db.prepare("SELECT cached_timeline_revision AS rev FROM local_conversations").get()!;
+  const cached = db.prepare("SELECT cached_timeline_revision AS rev FROM local_conversations").get() as {
+    rev: number;
+  };
   assert.equal(cached.rev, 7);
 });
 

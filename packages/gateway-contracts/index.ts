@@ -14,6 +14,7 @@ export * from "./machine.ts";
 export * from "./mailboxOrdering.ts";
 export * from "./protocolVersion.ts";
 export * from "./schema.ts";
+export * from "./sha256.ts";
 
 import type { SouthboundPoolKind } from "./agentAuth.ts";
 import type { HostStateFrame } from "./cloudAgent.ts";

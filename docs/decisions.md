@@ -60,4 +60,6 @@
 
 **全部外部依赖可替换。**（所有者）时间、随机数、网络、子进程只从 `@starlink/platform` 取得，所以生产代码能原样跑在全 mock 世界里。
 
+**客户端 App 采用原生实现、不接 Expo，核心面向 QuickJS 嵌入。**（所有者）`@starlink/gateway-contracts` 与 `@starlink/gateway-client-runtime/core` 零 `node:*`、`ws`、`Buffer` 与 `TextEncoder` 依赖，所有宿主能力通过 Effect `Context.Service`（`ClientSqlite`、`ClientHttp`、`ClientWebSocket`、`ClientRandomId`）注入，并用 `test/architecture.test.ts` 锁死；仓库内目前只维护 Node.js 适配层（`node.ts`）。
+
 **QUIC 以后再说，WebSocket 一直保留。** Node.js 的 QUIC 还不稳定，而且有些网络封 UDP。传输接口已经抽好。

@@ -20,6 +20,7 @@ import * as fc from "fast-check";
 import {
   AmgClientService,
   NorthboundTransportDriver,
+  nodeClientLocalLayer,
   type NorthboundRpcCallPayload,
   type ScopedNorthboundTransport,
 } from "@starlink/gateway-client-runtime";
@@ -221,6 +222,7 @@ const startApp = (gateway: ReturnType<typeof makeGateway>, dbDir: string) =>
             NorthboundTransportDriver.of({ connect: gateway.connect }),
           ),
         ),
+        Layer.provide(nodeClientLocalLayer),
       ),
     ).pipe(Scope.provide(scope), Random.withSeed(0));
     return { scope, client: yield* Effect.provide(AmgClientService, context) };

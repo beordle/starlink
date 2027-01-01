@@ -4,8 +4,6 @@
  * 指令先写进这里，才算被 SDK 接下；得到网关的持久受理或终态答复后才删除。何时发送由 `outbox.ts` 决定，
  * 这里只负责保存，以及回答“这条指令已经等了多久”。
  */
-import type { DatabaseSync } from "node:sqlite";
-
 import {
   COMMAND_POLICIES,
   PROTOCOL_LIMITS,
@@ -14,10 +12,12 @@ import {
   computeCommandExecutionBudget,
   computeCommandPayloadSha256,
   targetRunIdOf,
+  utf8ByteLength,
   type CommandKind,
   type MailboxCommand,
   type MailboxRoute,
 } from "@starlink/gateway-contracts";
+import type { SqliteDatabase } from "./host.ts";
 
 export interface OutboxEntry extends MailboxRoute {
   readonly agentId: string;
@@ -52,12 +52,12 @@ export interface OutboxClock {
 }
 
 export class OutboxStore {
-  private readonly db: DatabaseSync;
+  private readonly db: SqliteDatabase;
   private readonly accountId: string;
   private readonly clock: OutboxClock;
 
   constructor(opts: {
-    readonly db: DatabaseSync;
+    readonly db: SqliteDatabase;
     readonly accountId: string;
     readonly clock: OutboxClock;
   }) {
@@ -145,23 +145,24 @@ export class OutboxStore {
     } else if (command.kind === "conversation.create" && command.providerInstanceId !== undefined) {
       assertRoutingIdentifierBounds("providerInstanceId", command.providerInstanceId);
     }
-    if (Buffer.byteLength(payloadJson, "utf8") > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
+    if (utf8ByteLength(payloadJson) > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
       throw new ProtocolInvariantError("MAILBOX_COMMAND_TOO_LARGE", "Exceeds 16KiB", false);
     }
   }
 
   /** 全部记录，按提交顺序。 */
   list(): OutboxEntry[] {
-    return this.db
-      .prepare("SELECT * FROM local_pending_commands WHERE account_id = ? ORDER BY seq ASC")
-      .all(this.accountId)
-      .map(toEntry);
+    return (
+      this.db
+        .prepare("SELECT * FROM local_pending_commands WHERE account_id = ? ORDER BY seq ASC")
+        .all(this.accountId) as Record<string, unknown>[]
+    ).map(toEntry);
   }
 
   find(clientCommandId: string): OutboxEntry | undefined {
     const row = this.db
       .prepare("SELECT * FROM local_pending_commands WHERE account_id = ? AND client_command_id = ?")
-      .get(this.accountId, clientCommandId);
+      .get(this.accountId, clientCommandId) as Record<string, unknown> | undefined;
     return row && toEntry(row);
   }
 
