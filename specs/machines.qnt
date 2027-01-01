@@ -7,7 +7,11 @@
 /// 只建模一台机器与一台 Agent：不同 Agent 的执行进程互不相干。票据的有效期不以时间表示，任何时刻都可能过期。
 /// 直连与中转共用这些规则，因此不区分路径。
 /// 未建模：工作目录是否独占（一次事务内的检查）、票据签名、字节转发。
-module machines {
+module machinesProtocol {
+  /// 证明对任何取值成立；重放与穷举的规模见文件末尾。
+  const MAX_BINDINGS: int
+  const MAX_EPOCHS: int
+
   // ---------------------------------------------------------------- 类型
 
   type Ticket = { binding: int, epoch: int }
@@ -80,12 +84,7 @@ module machines {
     newestAdmitted: 0,
   }
 
-  action init = {
-    nondet scenario = Set("default").oneOf()
-    s' = initialState(5, 6)
-  }
-
-  action initExhaustive = s' = initialState(3, 4)
+  action init = s' = initialState(MAX_BINDINGS, MAX_EPOCHS)
 
   /// 绑定，或换一个工作目录：旧绑定同时作废。
   action Bind = all {
@@ -169,4 +168,17 @@ module machines {
     s.machine.process.connections > 0 implies s.machine.process.binding > 0
 
   invariant floorCoversProcess = s.machine.process.epoch <= s.machine.floor
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要机器最终与网关同步，一旦网关持续处于未绑定状态，机器上的执行进程最终必被清理。
+  temporal unbindEventuallyClearsProcess =
+    SyncMachine.weakFair(s) implies
+      (always(s.binding == 0) implies eventually(s.machine.process.binding == 0))
+}
+
+module machines {
+  import machinesProtocol(MAX_BINDINGS = 5, MAX_EPOCHS = 6).*
+
+  action initExhaustive = s' = initialState(3, 4)
 }

@@ -210,4 +210,12 @@ module upgrade {
       s.runs.get(other).conversation == s.runs.get(r).conversation,
       Set("pending", "running", "stopping", "unknown").contains(s.runs.get(other).status),
     }))
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要在途任务最终结束且排空进程最终退出，任何进程都不会永久卡在 draining 状态。
+  temporal drainingEventuallyExits =
+    (TurnFinished.weakFair(s) and ExitDrained.weakFair(s)) implies
+      (inUseBy(s).exists(p => s.processes.get(p) == "draining")
+        leadsTo not(inUseBy(s).exists(p => s.processes.get(p) == "draining")))
 }

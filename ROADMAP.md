@@ -10,10 +10,10 @@
 | --- | --- | --- |
 | 信箱、会话排队、停止、审批、崩溃恢复 | 已实现 | 模型穷举，核心性质有 Lean 证明，模型序列在真实代码上重放，另有端到端测试 |
 | 宿主机配对、密钥握手、吊销 | 已实现 | 同上；App 里的配对界面没有做 |
-| 客户端 SDK：离线发件箱、断线重连、同步、审批 | 已实现，核心已零 Node 依赖（仅含 Node 适配，不接 Expo，面向 QuickJS） | 驱动与审批交错属性测试、`specs/client.qnt` TLC 穷举与真实代码重放；尚未嵌入真实原生 App / QuickJS 宿主 |
-| 大脑操作另一台机器，经网关中转 | 已实现 | 真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
+| 客户端 SDK：离线发件箱、断线重连、同步、审批 | 已实现，核心已零 Node 依赖（仅含 Node 适配，不接 Expo，面向 QuickJS） | 驱动与审批交错属性测试、`specs/client.qnt` 7 条安全不变量 Lean 任意规模证明、TLC 穷举（含活性）与真实代码重放；尚未嵌入真实原生 App / QuickJS 宿主 |
+| 大脑操作另一台机器，经网关中转 | 已实现 | `specs/machines.qnt` 4 条安全不变量 Lean 任意规模证明与 TLC 活性检查、真实代码重放；真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
 | 同上，直连 | 已实现 | 只用 Codex 替身测过 |
-| 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | 真实 vmia 与 Codex、假模型、模拟对象存储手工跑通，2027-01-01 在最新代码上重跑通过，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
+| 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | `specs/launch.qnt` / `orchestrator.qnt` / `deletion.qnt` Lean 任意规模证明与 TLC 活性检查；真实 vmia 与 Codex、假模型、模拟对象存储手工跑通，2027-01-01 在最新代码上重跑通过，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
 | 隧道流式转发（大文件、SSE、WebSocket） | 已实现 | 自动测试；浏览器还不能直接打开 Agent 上的网页 |
 | 系统推送（APNs / FCM） | **只有判断逻辑** | 网关算出该推给谁后只存进内存数组，没有登记推送设备的接口，也没有发送 |
 | 多 Cell 切换（规范 §6.4） | 只有规范和模型 | 代码没有实现 |

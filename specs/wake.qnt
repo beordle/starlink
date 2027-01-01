@@ -204,4 +204,15 @@ module wake {
 
   /// 结清过的指令确实被大脑收下了。
   invariant committedIsTrue = COMMANDS.forall(c => s.rows.get(c) == "committed" implies s.receipts.contains(c))
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要机器保持在线，且大脑按需重连、处理指令、完成任务、网关接收回执，所有需唤醒的排队指令与在途任务最终都会结清，大脑回到可休眠状态。
+  temporal workEventuallySettles =
+    (Connect.weakFair(s) and HostHandles.weakFair(s) and Finish.weakFair(s) and GatewayReceives.weakFair(s)) implies
+      (always(s.machineOnline) implies eventually(and {
+        s.work == Set(),
+        COMMANDS.exclude(Set("read1")).forall(c => not(isOpen(s.rows.get(c)))),
+        not(needed(s)),
+      }))
 }

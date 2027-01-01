@@ -1331,7 +1331,12 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    - `deletion.qnt` 的全部性质；
    - `orchestrator.qnt` 的“声明旧实例已终止时必属实”“至多一条未结束的启动”“记为已退出的启动确已没有进程，也不会再有”。“安定下来时与需要相符”仍只有穷举；
    - `network.qnt` 的全部性质，包括：一条指令不论经哪个副本、重发几次、Agent 迁移几次，至多执行一次；凭证一旦作废（吊销或被新凭证取代），就不能再凭它连上来，凭它建立的旧连接也从那一刻起领不到指令；
-   - `mailbox.qnt` 的“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”。“停止生效”这一条以任务编号只用于一次提交为前提：编号由客户端随机生成，重复使用时说不清停止针对哪一次。其余关于名额与同会话串行的性质仍只有穷举。
+   - `mailbox.qnt` 的“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”。“停止生效”这一条以任务编号只用于一次提交为前提：编号由客户端随机生成，重复使用时说不清停止针对哪一次。其余关于名额与同会话串行的性质仍只有穷举；
+   - `machines.qnt` 的全部安全性质（`olderBrainNeverReturns`、`processMatchesKnownBinding`、`connectionsNeedProcess`、`floorCoversProcess`）：任意多次绑定与代次演进下，旧大脑永不能回到机器上，解绑后同步即清进程；
+   - `launch.qnt` 的全部安全性质（`atMostOneInstanceClaims`、`staleVolumeIsRecovered`、`endedInstanceStopsInTime`）：任意数量实例与启动授权下，任一时刻至多一个实例可认领副作用，旧备份必按灾备启动，作废凭证必在租约传播上界内停止认领；
+   - `client.qnt` 的全部安全性质（`withdrawnNeverReachesGateway`、`attemptedNeverForgotten`、`stopNeverOvertakesTarget`、`stopWaitsForQueuedTarget`、`approvalAtMostOnce`、`approvalNeverHitsWrongEpoch`、`approvalCommittedIsTrue`）：任意多次重启、断网与时间推进下，撤回指令不入网关、在途/已达指令不丢 `attempted`、停止不越过目标提交、审批至多执行一次且不跨代误批。
+
+   **TLC 活性检查（`npm run verify:liveness`）。** 除 `mailbox.qnt` 的任意规模活性证明外，`machines.qnt`（解绑后机器进程最终清理）、`launch.qnt`（解绑后所有实例最终永久停止认领）、`client.qnt`（断线重连后发件箱队列最终排空）、`upgrade.qnt`（排空进程最终退出、不卡死在 `draining`）与 `wake.qnt`（机器在线时排队任务与唤醒指令最终结清并回到可休眠）均在有界状态空间上经 TLC 时序逻辑（weak fairness）穷举验证无活锁。
 
    **停止必定生效。** 上面都是“坏事不会发生”，网络再差、进程随时崩溃也成立；“停止最终生效”则必须对网络有所要求，否则机器永远不上线就是反例。前提（证明里的 `Calm`）是：从某个时刻起，Host 一直连着网关，网关发出的请求都在放弃等待之前得到应答，时钟在走，每条车道至少有一个名额。在此前提下已证明，对任意规模：
    - 每条没结清的指令最终都会结清，不论前面排着多少条；
