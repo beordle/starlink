@@ -1,32 +1,78 @@
-# `@starlink/workspace` — AMG `v6.0` (SSOT 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `t3code` 原生 `effect-acp` 真多进程参考实现)
+# starlink
 
-本工作区将 **AMG `v6.0` 领域与同步协议内核**、**`Starlink-Forward` 多集群反向隧道与四级流控织网** 以及 **`t3code` 原生 `packages/effect-acp`（`Effect v4` 双向 ACP v1/v2 引擎）** 完整合体为可直接运行验证的七包参考实现，并附带合并后的终版总规范 `docs/agent-messaging-gateway-unified-spec-v6.0.md`。
+starlink 是一套**个人云端 Agent 与设备托管**系统：用手机或网页，随时指挥、查看和停止自己的 Agent，不管它运行在家里的电脑上，还是在云端。
 
-## 七包架构
+它要解决的问题：
 
-1. **`packages/gateway-contracts`**：纯 TypeScript 领域、线帧与多集群四元组/流复用契约（**零 `effect` / `ws` 依赖红线**，`test/architecture.test.ts` 守护：各包只能导入自己声明的依赖）。
-2. **`packages/tunnel-forward`**：`Starlink-Forward` 反向隧道核心库（`Effect v4` 控制面 + **零 Fiber 分配同步 `Uint8Array` 热路径**）：
-   - `OnDemandForwardPool`（100 并发冷请求单飞合并为 1 次拨号、部分/全取消隔离、`60s ± 20%` 空闲自动释放回 `0` 连接）；
-   - `TunnelBackoffController` & `LayeredGatewayAdmissionGate`（`W >= N / R` 机群首波散列、`>= 60s + >= 2 Pongs` 稳定度重置、`Retry-After` 下限、`429` 租户 / `503` 池双层令牌桶）；
-   - `FourTierStreamMux` & `PodMemoryBudget`（`16KiB` 切片、`3:1` 交互优先轮转、读得慢则反压到对端、停滞 `120s` 才单流重置、`2MiB` 隧道 / `512MiB` Pod `80% -> 65%×30s` 批流削峰、断链**零自动重放** `OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）；
-   - `transport.ts`（与 WebSocket 无关的隧道传输接口：流、短消息、断线事件）与它的首个实现 `webSocketTunnel.ts`（二进制帧、双向额度、心跳）；
-   - `MultiClusterDirectory` & `WorkerActiveConnectionFence`（`(clusterId, gatewayId, bootId, connId)` 四元组路由、心跳 **`0` Redis 写**、CAS 注销、Redis 主从回滚 `A -> B -> A` 免疫与路由自愈）；
-   - `BidirectionalHeartbeatMonitor`（`20s ± 10%` 双向探测，2 次丢 `Pong` 掐断半开连接）、`PodDrainStateMachine`（K8s `105s` 四阶段幂等摘流）、`ByomSecurityGate`（跨租户与内网 Pod IP SSRF 拦截、零敏感载荷脱敏审计）。
-3. **`packages/effect-acp`**：直接引入 `t3code` 的纯 `Effect v4` ACP v1.21 + v2 alpha.3 双向协议引擎与官方测试桩 `test/fixtures/acp-mock-peer.ts`。
-4. **`apps/agent-gateway`**：云端轻网关进程（`bin.ts`），集成 `POST /v1/ws-tickets`（须带访问令牌）、`WS /northbound`、`/v1/agent-enrollments`（宿主机配对）、`WS /southbound/control`（双向 `SOUTH_PING/PONG` + `SOUTH_PUB_ACK` + `ENSURE_FORWARD_TUNNEL`）、`WS /southbound/data`（按需 `Forward` 池）与 **`ALL /a/{agentId}/*` 实时 HTTP Endpoint 反向代理**（`endpointProxy.ts`：前置鉴权/防 SSRF/禁 HTML `406`，请求与响应边收边转，支持大文件、SSE 与 WebSocket 升级）。
-5. **`packages/agent-host-runtime`**：Agent 宿主守护进程（`bin.ts`），`1 + 0` 稳态南向连接（常驻 `Control` + 按需单飞 `Data`，何时空闲关闭由网关决定）、`--endpoint-origin` 指定的本机 HTTP 服务转发、`deferPublicationAck`（凭网关 `SOUTH_PUB_ACK` 推进 `published_pts` 与 `push_outbox`，免疫 TCP 半开黑洞）、14 表 SQLite WAL `EventSink` 与 `T3EffectAcpProvider`（含 `fs.realpathSync` 工作区沙箱）。
-6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，断线退避重连、后台 `30s` 停止重连、`150ms` 亮屏竞速）、本地发件箱（`outbox.ts`，指令先落盘再按会话顺序发送）、`1s` 静默探活、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
-7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
+- **电脑合盖、手机没信号时也能下任务。** 指令先存着，连上后自动送达，按会话顺序执行，不会执行两遍。
+- **电脑不需要公网地址。** 电脑主动连到网关，手机也只连网关。
+- **云端 Agent 不用时不占资源。** 有消息才唤醒，空闲就休眠，换一台服务器也记得之前的内容。
+- **出了意外时说实话。** 进程崩溃、断网导致结果不明，就如实标为“未知”交给人决定，不自动重跑。
 
-此外，“大脑操作另一台机器”（规范 §6.7）由三个包实现：
+它不是聚合各种编码 Agent 的工具，不做引擎切换，也不做端到端加密：聊天历史存在 Agent 一侧，但内容经过网关时网关能读到。
 
-- **`apps/machine-connector`**：在每台机器上运行，验证来访的大脑，并为每个大脑单独启动一个 `codex exec-server`。
-- **`packages/machine-link`**：大脑一侧的本机入口，负责领票并连到机器。
-- **`packages/device-identity`**：宿主机与机器共用的密钥文件、配对与进程锁。
+**现状（2027-01-01）：代码已写完，还没有部署过。** 整条链路能在全 mock 世界里跑通，云端部分也用真实的 vmia 与 Codex 加假模型手工跑过；真实的云存储、模型账号和手机 App 都没有接过，客户端 SDK 目前只能在 Node.js 里运行。完整清单见 [ROADMAP.md](ROADMAP.md)。
 
-**`apps/cloudfs-metadata`** 保存云端大脑的数据目录：哪个实例能写、当前版本由哪些数据包组成。数据包本身在对象存储里。它的数据库丢失后，大脑数据无法还原，须单独备份。
+| 文档 | 内容 |
+| --- | --- |
+| [ROADMAP.md](ROADMAP.md) | 做完了什么、接下来做什么、哪些在等决定 |
+| [AGENTS.md](AGENTS.md) | 接手开发先读：合作方式、改代码的规矩、命令 |
+| [docs/decisions.md](docs/decisions.md) | 已定的设计与理由 |
+| [docs/field-notes.md](docs/field-notes.md) | Codex、vmia、Effect、Quint 的坑 |
+| [设计规范](docs/agent-messaging-gateway-unified-spec-v6.0.md) | 精确的协议规则与验收项，按章节查 |
 
-**`apps/vmia-node`** 在一台 Linux 服务器上启动和停止大脑，是唯一调用 vmia 的地方。每个大脑有自己的 cgroup 和系统用户，只能访问公网和明确允许的内部地址。需要 root、cgroup v2、`nft` 和 `setpriv`。每个执行过任务的大脑约占 315 MB 内存，没有执行过的约 105 MB。大脑镜像这样构建（需要 docker），输出镜像摘要：
+想先看它动起来，不需要账号、服务器或模型（Node.js `>= 22.19`）：
+
+```bash
+npm ci && npm run mock
+```
+
+## 它怎样工作
+
+```text
+手机 / 网页 ──▶ 网关 ◀──── 本机 Agent：宿主机 + 引擎，在你的电脑上，命令就在本机执行
+                 ▲
+                 ├──────── 云端大脑：宿主机 + Codex，在 vmia 里 ──直连──▶ 机器
+                 │                                                         │
+                 └──────── 不能直连时经网关中转 ◀───────────────────────────┘
+
+编排方 ──▶ 节点程序 ──▶ vmia（启停大脑）      大脑的数据：元数据服务 + 对象存储
+```
+
+- **宿主机**：守在引擎旁边的常驻程序，会话、排队、审批和历史都以它的本地 SQLite 为准。
+- **网关**：只转发，并暂存还没送达的指令。不保存聊天历史。
+- **大脑与机器**：云端 Agent 拆成两部分。大脑负责对话和决策，在 vmia 里运行，没事就休眠；机器负责执行命令和读写文件，是你的电脑或另一台服务器。一台机器可以接多个大脑，一个大脑目前只能绑定一台机器。
+- **编排方**：给 vmia 写的控制面。网关判断哪个大脑需要运行，编排方决定放在哪个节点。
+
+发一条消息给休眠中的云端 Agent，会依次发生：手机把指令存进本机发件箱并发给网关；网关记入信箱，判断大脑需要运行；编排方选节点，节点启动大脑；大脑连上网关领走指令，让 Codex 思考，命令发到绑定的机器上执行；结果同步回手机；空闲 10 分钟后大脑休眠。
+
+## 代码结构
+
+| 可以独立运行的程序 | 作用 |
+| --- | --- |
+| `apps/agent-gateway` | 网关：鉴权、信箱、配对、机器绑定、中转、唤醒判断 |
+| `packages/agent-host-runtime` | 宿主机，也就是大脑里的那个程序。`kernel.ts` 是会话与任务的核心 |
+| `apps/machine-connector` | 在每台机器上运行，验证来访的大脑，为每个大脑单独启动一个 `codex exec-server` |
+| `apps/agent-orchestrator` | 编排方：决定哪个大脑在哪个节点上运行，到期删除数据 |
+| `apps/vmia-node` | 节点程序：在一台 Linux 服务器上启停大脑，唯一调用 vmia 的地方；也放着大脑镜像 |
+| `apps/cloudfs-metadata` | 大脑数据目录的元数据：谁能写、当前版本由哪些数据包组成。**它的库丢失后大脑数据无法还原，须单独备份** |
+| `apps/simulation` | 全 mock 世界，`npm run mock` |
+
+| 库 | 作用 |
+| --- | --- |
+| `packages/gateway-contracts` | 各方共用的类型、线上格式、表结构与排队规则。没有任何依赖 |
+| `packages/gateway-client-runtime` | 客户端 SDK：连接、发件箱、同步、本地缓存 |
+| `packages/tunnel-forward` | 反向隧道：按需建连、流控、与 WebSocket 无关的传输接口。其中多集群路由只有测试在用 |
+| `packages/machine-link` | 大脑一侧：领票、选路、连到机器 |
+| `packages/device-identity` | 宿主机与机器共用的密钥文件、配对、进程锁 |
+| `packages/access-tokens` | 验证 JWT 访问令牌，网关与编排方共用 |
+| `packages/platform` | 时间、随机数、网络、子进程的唯一入口，可整个换成替身 |
+| `packages/effect-acp` | 引擎协议 ACP 的实现，来自 t3code |
+| `packages/gateway-testkit` | 测试用的启动器与替身 |
+
+`specs/` 是协议的可执行模型与证明，`test/` 是测试。依赖方向由各包的 `package.json` 声明，`test/architecture.test.ts` 检查。
+
+节点需要 root、cgroup v2、`nft` 和 `setpriv`。每个大脑有自己的 cgroup 和系统用户，只能访问公网和明确允许的内部地址；执行过任务的约占 315 MB 内存，没有执行过的约 105 MB。大脑镜像这样构建（需要 docker），输出镜像摘要：
 
 ```bash
 sudo sh apps/vmia-node/image/build.sh /var/lib/starlink/images
@@ -135,14 +181,20 @@ node apps/agent-orchestrator/bin.ts jwks --config orchestrator.json > orchestrat
 node apps/agent-orchestrator/bin.ts --config orchestrator.json
 ```
 
-2. 在每台节点上放好镜像，按 `apps/vmia-node/bin.ts` 中的 `NodeConfig` 写好配置。访问令牌由编排方生成：
+2. 启动元数据服务，它保存大脑数据的目录。密钥与编排方配置里的 `storage.metadataSecret` 相同，地址写进 `storage.metadataUrl`，数据库须单独备份：
+
+```bash
+CLOUDFS_SECRET=... node apps/cloudfs-metadata/bin.ts --db /var/lib/cloudfs/metadata.sqlite
+```
+
+3. 在每台节点上放好镜像，按 `apps/vmia-node/bin.ts` 中的 `NodeConfig` 写好配置。访问令牌由编排方生成：
 
 ```bash
 node apps/agent-orchestrator/bin.ts node-token node-1 --config orchestrator.json
 sudo node apps/vmia-node/bin.ts --config node.json
 ```
 
-3. 用带 `agent.manage` 权限的令牌创建 Agent：编排方的 `POST /v1/cloud-agents`（`requestId`、`displayName`），再照上一节绑定机器。
+4. 用带 `agent.manage` 权限的令牌创建 Agent：编排方的 `POST /v1/cloud-agents`（`requestId`、`displayName`），再照上一节绑定机器。
 
 - 模型凭据写在编排方配置的 `engineEnv` 里，以环境变量交给 Codex，目前所有大脑共用一份。
 - 只能运行一个编排方进程；它停机时，运行中的大脑和消息收发不受影响。
