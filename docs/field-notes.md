@@ -34,7 +34,10 @@
 - **新测试要故意弄坏代码，确认它会失败。** 验证回归测试时用 git 里真实的旧代码，不要手写近似的旧行为。
 - 客户端属性测试不要总是整体替换 `NorthboundTransportDriver`，否则会绕过 `driver.ts` 里的看门狗、续期与 `ws.send` 清理；应切在最薄的 `ClientWebSocket` / `ClientHttp` Service 上。看门狗判活必须用单调递增的帧计数，不能比较墙钟时间戳（NTP 回拨或同毫秒收帧会误杀健康连接）。
 - 子进程被杀或崩溃时，stdout 管道 EOF（`AcpTransportError` / `AcpInputStreamEndedError`）可能早于内核收割 `handle.exitCode` 到达；`T3EffectAcpProvider` 若只在 `exitCode` 回调里清理连接，下一轮 Turn 就会复用死连接并超时/失败（探针 B5 偶发超时的根因）。
-- 编排方计算网关时差与空闲倒计时必须用单调时钟（`timers.monotonic()`）而不是墙钟（`timers.now()`），否则 NTP 墙钟前跳会把健康大脑误判为超期停机；同理，WebSocket 握手完成后到异步初始化结束之间的 `close` / `error` / 首帧业务消息窗口必须提前挂好或卸载监听。
+- 编排方计算网关时差与空闲倒计时必须用单调时钟（`timers.monotonic()`）而不是墙钟（`timers.now()`），否则 NTP 墙钟前跳会把健康大脑误判为超期停机；同理，编排方 `LaunchStore` 的节点判活（`last_seen_ms`）与重试退避也必须用单调时钟，否则 NTP 前跳会一口气把全部健康节点标为 `node_lost`（由 B.4 全链路 DST 首次运行直接捕获）。
+- 用 Effect `Queue` 接管 WebSocket 握手再交接给 `makeWebSocketTunnel` 时，紧随 `DATA_WELCOME` / `MACHINE_WELCOME` 同批到达的二进制流帧可能已被握手监听器先收入 `Queue`；交接后必须先 `Queue.clear` 并把残留事件原样 `ws.emit("message", data, isBinary)` 重放给新监听器，否则首条流会静默挂死。
+- `ws.terminate()` 中止尚处于 `CONNECTING` 状态的连接时会同步触发 `"error"` 事件（`WebSocket was closed before the connection was established`）；`acquireRelease` 清理函数绝不能在调用 `ws.terminate()` 之前就 `ws.off("error")`，必须保留空兜底直到 `"close"` 触发。
+- `test/machines.test.ts` 关闭云端大脑前若 `s.phone` 尚未完成后台 `syncAgent`，在途的 `sync.getDifference` 撞上刚下线的 `AGENT_OFFLINE` + `hasNewerThan` 会合法触发 `requestWake`；测试里断言 `needed === false` 前须先 `await s.phone.syncAgent(agentId)`。
 
 ## 全 mock 世界
 

@@ -19,6 +19,7 @@ import { makeMachineTicketSigner } from "@starlink/machine-link";
 
 import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { startLiveGatewayServer } from "./index.ts";
+import { loadMailboxCipherFromFile } from "./mailboxCipher.ts";
 import { makeJwtOrchestratorAuthenticator } from "./orchestratorAuth.ts";
 
 function getArg(flag: string, fallback: string): string {
@@ -43,6 +44,7 @@ const clientAuth = {
   audience: requireArg("--auth-audience"),
 };
 const machineTicketKey = getArg("--machine-ticket-key", "");
+const mailboxKeyFile = getArg("--mailbox-key-file", "");
 const orchestratorJwks = getArg("--orchestrator-jwks", "");
 
 const server = await startLiveGatewayServer({
@@ -53,6 +55,7 @@ const server = await startLiveGatewayServer({
   machineTicketSigner: machineTicketKey
     ? await makeMachineTicketSigner(JSON.parse(readFileSync(machineTicketKey, "utf8")))
     : undefined,
+  mailboxCipher: mailboxKeyFile ? loadMailboxCipherFromFile(mailboxKeyFile) : undefined,
   clientAuthenticator: makeJwtClientAuthenticator(clientAuth),
   orchestratorAuthenticator: orchestratorJwks
     ? makeJwtOrchestratorAuthenticator({

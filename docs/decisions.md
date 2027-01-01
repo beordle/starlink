@@ -66,4 +66,6 @@
 
 **客户端 App 采用原生实现、不接 Expo，核心面向 QuickJS 嵌入。**（所有者）`@starlink/gateway-contracts` 与 `@starlink/gateway-client-runtime/core` 零 `node:*`、`ws`、`Buffer` 与 `TextEncoder` 依赖，所有宿主能力通过 Effect `Context.Service`（`ClientSqlite`、`ClientHttp`、`ClientWebSocket`、`ClientRandomId`）注入，并用 `test/architecture.test.ts` 锁死；仓库内目前只维护 Node.js 适配层（`node.ts`）。
 
+**工程防御全部锁进类型系统、运行期 Schema、Effect 结构化并发与自动化门禁。**（实现）包括：① 单调时钟（`MonotonicMs`）与墙钟（`WallClockMs`）类型级隔离，编译期拦截超时/租约/判活混用墙钟；② 所有网络边界统一走 `effect/Schema` 严格解码（含大小、嵌套深度与原型污染拦截）并由 `test/architecture.test.ts` 禁止裸 `JSON.parse`；③ 关键连接与子进程状态机统一收口为 Effect `Scope` + `acquireRelease` + `FiberHandle` + 单写者 `Queue`；④ 实时输出（`DATA_OUTPUT_CHUNK` / `OUTPUT_STREAM_FRAME`）全链路经 `BoundedOutputRelay` 实施高水位反压与 `mode: "replace"` 尾部合并；⑤ 8 份核心协议模型达到任意规模 Lean 证明 + 6 份 TLC 活性检查 + 自动化防空壳变异门禁（`npm run test:mutations`）；⑥ `mailbox_commands.command_json` 支持 §6.5 KMS 兼容 AES-256-GCM 信封加密与 AAD 绑定，实时网关摘流满 75 秒经 `advanceDrainClock` 自动强制切断。
+
 **QUIC 以后再说，WebSocket 一直保留。** Node.js 的 QUIC 还不稳定，而且有些网络封 UDP。传输接口已经抽好。

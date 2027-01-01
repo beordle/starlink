@@ -238,8 +238,9 @@ npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的证明（8 个模型
 `apps/simulation` 让整套生产代码在一个进程里运行，外界全部换成替身：虚拟时间、内存网络、假的 Codex、vmia 与对象存储（规范 §11.6）。
 
 - `npm run mock -- --seed 7`：换一组网络延迟，走一遍演示。
-- `test/simulation.test.ts` 是固定场景；`test/simulation.property.test.ts` 随机安排任务与故障（崩溃、断电、断网），检查命令不重复执行、数据不误删、任务都有结局。
-- 新增会访问外界的代码时，时间、随机数、网络与子进程一律从 `@starlink/platform` 取得，否则架构测试会失败。
+- `test/simulation.test.ts` 是固定场景；`test/simulation.property.test.ts` 与 `test/dst-full-stack.property.test.ts` 在同一确定性虚拟世界内随机安排任务与故障（崩溃、断电、断网、半开黑洞、NTP 墙钟跳变），检查命令不重复执行、数据不误删、任务都有结局。
+- 新增会访问外界的代码时，时间（单调时钟 `MonotonicMs` 与墙钟 `WallClockMs` 编译期隔离）、随机数、网络与子进程一律从 `@starlink/platform` 取得，否则架构测试会失败。
+- 网关可通过 `--mailbox-key-file` 启用信箱正文静态信封加密（规范 §6.5），见 `apps/agent-gateway/mailboxCipher.ts`。
 
 ### 属性测试
 
