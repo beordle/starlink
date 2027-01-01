@@ -5,7 +5,10 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./domainErrors": "./domainErrors.ts",
+    "./observability": "./observability.ts",
     "./requestJson": "./requestJson.ts",
+    "./schedules": "./schedules.ts",
     "./wireSchemas": "./wireSchemas.ts"
   },
   "dependencies": {

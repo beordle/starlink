@@ -33,6 +33,7 @@ import {
   type MachineTicketGrant,
 } from "@starlink/gateway-contracts";
 import type { Platform } from "@starlink/platform";
+import { exponentialBackoffSchedule, makeBackoffStepper } from "@starlink/platform/schedules";
 import { safeParseJsonText } from "@starlink/platform/wireSchemas";
 
 /** 直连多久没有建立就改走中转；建立之后，等答复的时间与中转相同。 */
@@ -84,6 +85,9 @@ export async function startEngineEndpoint(opts: {
   const withClock = <A, E, R>(eff: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.provideService(eff, Clock.Clock, timers.clock);
   const activeConnections = Effect.runSync(Scope.provide(serverScope)(FiberSet.make<void, never>()));
+  const retryBackoff = Effect.runSync(
+    withClock(makeBackoffStepper(exponentialBackoffSchedule({ baseMs: RETRY_BASE_MS, maxMs: RETRY_MAX_MS }))),
+  );
 
   let failures = 0;
   let lastRefusal = "";
@@ -111,12 +115,14 @@ export async function startEngineEndpoint(opts: {
           connectTimeoutMs,
         });
       let directFailure: string | undefined;
-      const connected = (route: MachineRoute): void => {
-        failures = 0;
-        lastRefusal = "";
-        if (route !== lastRoute) opts.onConnected?.({ route, directFailure });
-        lastRoute = route;
-      };
+      const connected = (route: MachineRoute): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          failures = 0;
+          yield* retryBackoff.reset;
+          lastRefusal = "";
+          if (route !== lastRoute) opts.onConnected?.({ route, directFailure });
+          lastRoute = route;
+        });
       if (directUrl) {
         let safeDirectOrigin: string | null = null;
         try {
@@ -129,7 +135,7 @@ export async function startEngineEndpoint(opts: {
         if (safeDirectOrigin !== null) {
           const directExit = yield* Effect.exit(dialAt(safeDirectOrigin, DIRECT_CONNECT_TIMEOUT_MS));
           if (directExit._tag === "Success") {
-            connected("direct");
+            yield* connected("direct");
             return directExit.value;
           }
           if (Cause.hasInterruptsOnly(directExit.cause)) {
@@ -140,7 +146,7 @@ export async function startEngineEndpoint(opts: {
         }
       }
       const upgraded = yield* dialAt(relay, RESPONSE_TIMEOUT_MS);
-      connected("relay");
+      yield* connected("relay");
       return upgraded;
     });
 
@@ -169,7 +175,7 @@ export async function startEngineEndpoint(opts: {
 
         const connectAndBridge = Effect.gen(function* () {
           if (failures > 1) {
-            const delayMs = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10));
+            const delayMs = yield* retryBackoff.nextDelayMs;
             yield* Effect.sleep(`${delayMs} millis`);
           }
           const grant = yield* Effect.tryPromise({

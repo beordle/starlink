@@ -10,11 +10,13 @@
  */
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
+import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 
 import {
@@ -110,7 +112,26 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
     /** 是否自动保持连接：由请求开启；拨号得到不可重试的错误（例如需要重新登录）后停下，等下一次请求。 */
     let keepConnected = false;
     let retry: RetryTimer | null = null;
-    let attempts = 0;
+    /** 声明式指数退避上限序列（纯 Effect，零 Node 依赖，QuickJS 安全）。 */
+    const reconnectSchedule = Schedule.exponential(Duration.millis(RECONNECT_BASE_MS), 2).pipe(
+      Schedule.modifyDelay(({ duration }) =>
+        Effect.succeed(Duration.min(duration, Duration.millis(RECONNECT_CAP_MS))),
+      ),
+    );
+    const makeReconnectStep = Schedule.toStep(reconnectSchedule);
+    let reconnectStep = yield* makeReconnectStep;
+    const resetReconnectBackoff = Effect.gen(function* () {
+      reconnectStep = yield* makeReconnectStep;
+    });
+    const nextReconnectCeilingMs = Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      const stepped = yield* Effect.exit(reconnectStep(now, undefined));
+      if (stepped._tag === "Success") {
+        return Math.round(Duration.toMillis(stepped.value[1]));
+      }
+      reconnectStep = yield* makeReconnectStep;
+      return RECONNECT_CAP_MS;
+    });
     /** 在后台时，最近一次进入后台或处理完请求的时刻；前台为 null。 */
     let backgroundQuietSinceMs: number | null = null;
 
@@ -155,8 +176,11 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
 
     const releaseDead = (dead: Lease<T> | null): Effect.Effect<void> => {
       if (!dead) return Effect.void;
-      if (nowMs() - dead.installedAtMs >= STABLE_CONNECTION_MS) attempts = 0;
-      return Scope.close(dead.scope, Exit.void);
+      const shouldReset = nowMs() - dead.installedAtMs >= STABLE_CONNECTION_MS;
+      return Effect.andThen(
+        shouldReset ? resetReconnectBackoff : Effect.void,
+        Scope.close(dead.scope, Exit.void),
+      );
     };
 
     /** 候选连接的 scope 先于拨号存在：要么随 `install` 成为租约，要么在离开时关闭。 */
@@ -310,8 +334,7 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
       if (lease?.transport.isAlive()) return;
       if (lease) yield* settlePhase;
       if (!keepConnected || retry || backgroundRetryExpired()) return;
-      const ceilingMs = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** attempts);
-      attempts += 1;
+      const ceilingMs = yield* nextReconnectCeilingMs;
       const delayMs = yield* Random.nextBetween(0, ceilingMs);
       const timer: RetryTimer = { fiber: null };
       retry = timer;
@@ -334,9 +357,11 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
           );
         case "resume":
           keepConnected = true;
-          attempts = 0;
-          return Effect.exit(handleResume).pipe(
-            Effect.flatMap((exit) => Deferred.done(req.reply, exit)),
+          return Effect.andThen(
+            resetReconnectBackoff,
+            Effect.exit(handleResume).pipe(
+              Effect.flatMap((exit) => Deferred.done(req.reply, exit)),
+            ),
           );
         case "report":
           // 断线由随后的 `reconcile` 处理；静默则与亮屏一样探测并竞速，没有应答的连接会被取代。

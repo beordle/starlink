@@ -37,6 +37,12 @@ import {
   type NodeSyncResponse,
 } from "@starlink/gateway-contracts";
 import { Network, openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import { incrementCounter, orchestratorReconcileTotal } from "@starlink/platform/observability";
+import {
+  exponentialBackoffSchedule,
+  makeBackoffStepper,
+  pollSchedule,
+} from "@starlink/platform/schedules";
 
 import { BrainData, brainDataLayer } from "./brainData.ts";
 import { GatewayClient } from "./gatewayClient.ts";
@@ -185,7 +191,12 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
       );
     };
 
-    const plan = Effect.sync(() => {
+    const gatewayRetryBackoff = yield* makeBackoffStepper(
+      exponentialBackoffSchedule({ baseMs: 250, maxMs: GATEWAY_RETRY_MS }),
+    );
+
+    const plan = Effect.gen(function* () {
+      yield* incrementCounter(orchestratorReconcileTotal);
       const nowMs = timers.monotonic();
       try {
         if (!store.plan({ demands: demands(), imageDigest: opts.imageDigest, nowMs })) return;
@@ -196,7 +207,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
       const waiters = changed;
       changed = Deferred.makeUnsafe<void>();
       Deferred.doneUnsafe(waiters, Effect.void);
-    });
+    }).pipe(Effect.withSpan("orchestrator.reconcile"));
 
     /**
      * 删除解绑已满期限的 Agent 的数据。只依据刚从网关读到的状态；失败的留到下一次读取再试。
@@ -234,16 +245,18 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
     });
     const readGateway = Effect.gen(function* () {
       const states = yield* gateway.states(latest?.states.version ?? null);
+      yield* gatewayRetryBackoff.reset;
       latest = { states, clockOffsetMs: states.serverNowMs - timers.monotonic() };
       yield* plan;
       pendingEraseStates = states;
       yield* FiberHandle.run(erasing, drainErase, { onlyIfMissing: true });
     }).pipe(
       Effect.catchCause((cause) =>
-        Effect.andThen(
-          Effect.sync(() => notice("GATEWAY_UNAVAILABLE", Cause.squash(cause))),
-          Effect.sleep(GATEWAY_RETRY_MS),
-        ),
+        Effect.gen(function* () {
+          notice("GATEWAY_UNAVAILABLE", Cause.squash(cause));
+          const delayMs = yield* gatewayRetryBackoff.nextDelayMs;
+          yield* Effect.sleep(`${delayMs} millis`);
+        }),
       ),
     );
 
@@ -369,7 +382,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
         }),
     );
     yield* Effect.forkScoped(Effect.forever(readGateway));
-    yield* Effect.forkScoped(Effect.forever(Effect.andThen(Effect.sleep(PLAN_INTERVAL_MS), plan)));
+    yield* Effect.forkScoped(Effect.repeat(plan, pollSchedule(PLAN_INTERVAL_MS)));
     return { url: `http://${host}:${port}` };
   });
 

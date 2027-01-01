@@ -23,6 +23,11 @@ import {
   type MailboxConsumeOutcome,
   type MailboxLedgerStatus,
 } from "@starlink/gateway-contracts";
+import {
+  gatewayMailboxDispatchedTotal,
+  gatewayMailboxSettledTotal,
+  incrementCounter,
+} from "@starlink/platform/observability";
 import type {
   AgentConnectionHandle,
   ClaimedMailboxEntry,
@@ -189,7 +194,13 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
             ledger.broadcastMailboxUpdated(connection.accountId, connection.agentId);
           }
           return settled;
-        });
+        }).pipe(
+          Effect.tap((settled) =>
+            isTerminalMailboxStatus(settled.currentStatus)
+              ? incrementCounter(gatewayMailboxSettledTotal)
+              : Effect.void,
+          ),
+        );
 
       const markUnconfirmed = (error: ProtocolInvariantError) =>
         settle({
@@ -260,6 +271,7 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
           mailboxSeq: entry.mailboxSeq,
         }),
       );
+      yield* incrementCounter(gatewayMailboxDispatchedTotal);
       const dispatchNowMs = now();
       const exit = yield* Effect.exit(
         withTimeout(
@@ -294,7 +306,7 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
           outcome,
           applied: settled.applied,
           status: settled.currentStatus,
-        };
+        } satisfies Delivery;
       }
 
       const error = toProtocolError(Cause.squash(exit.cause));
@@ -306,10 +318,17 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
       }
       if (callerWaiting && !TRANSPORT_LOSS_CODES.has(error.code)) {
         yield* settle({ kind: "abort_pre_registered_online_rejection" });
-        return { kind: "refused", error };
+        return { kind: "refused", error } satisfies Delivery;
       }
       return yield* markUnconfirmed(error);
-    });
+    }).pipe(
+      Effect.withSpan("mailbox.dispatch", {
+        attributes: {
+          agentId: connection.agentId,
+          commandKind: entry.commandKind,
+        },
+      }),
+    );
 
   /**
    * 派发一条已认领的指令，并负责它结束之后的接续。它让出了名额，也可能解开了后序，因此立即重新计算；
