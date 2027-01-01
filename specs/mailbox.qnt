@@ -5,8 +5,12 @@
 /// 动作结束时网关已把能立即做的派发都做完，因此可以逐步与真实实现比对（test/model/mailbox.test.ts）。
 ///
 /// 时间只保留协议关心的先后：租约长 LEASE_TICKS 拍，一次调用在租约到期的前一拍超时。
+/// `specs/proofs/mailbox.lean` 证明下列安全性质对任意多的指令、会话、名额和步数成立，并另外证明停止最终必有结果。
 /// 灾备恢复见 recovery.qnt，多副本与吊销见 network.qnt，引擎切换见 handoff.qnt，换进程见 upgrade.qnt。
-module mailbox {
+module mailboxProtocol {
+  /// 有哪些指令、会话与名额。证明对任何取值成立；重放与穷举用到的几组见文件末尾。
+  const SCENARIOS: Set[Scenario]
+
   // ---------------------------------------------------------------- 类型
 
   /// kind: "create" | "submit" | "stop" | "approve"。create 没有目标任务，task 为 ""。
@@ -47,7 +51,7 @@ module mailbox {
   /// status: "none" | "queued" | "pending" | "starting" | "running" | "waiting" | "cancelling"
   ///       | "completed" | "interrupted" | "unknown"
   /// card: "none" | "open" | "accepted" | "sent" | "void"
-  type Run = { status: str, attempt: int, starts: int, turnStarted: bool, card: str }
+  type Run = { conv: str, status: str, attempt: int, starts: int, turnStarted: bool, card: str }
 
   /// kind: "start" | "interrupt" | "respond"
   type Effect = { kind: str, task: str }
@@ -79,70 +83,12 @@ module mailbox {
 
   pure val NO_ROW: Row = { status: "absent", lease: 0, overdue: false }
   pure val NO_CALL: Call = { op: "none", waiting: false, reply: "" }
-  pure val NO_RUN: Run = { status: "none", attempt: 0, starts: 0, turnStarted: false, card: "none" }
-
-  // ---------------------------------------------------------------- 场景
-
-  pure def cmd(kind: str, conv: str, task: str): Command = { kind: kind, conv: conv, task: task }
-
-  /// 每个场景针对一组容易互相影响的指令；除 busy 外，规模以能够穷举为限。
-  pure val SCENARIOS: str -> Scenario = Map(
-    // 先提交后停止、先停止后批准、早停、崩溃后的 unknown
-    "stopOne" -> {
-      commands: Map(
-        "submit1" -> cmd("submit", "cv1", "r1"),
-        "stop1" -> cmd("stop", "cv1", "r1"),
-        "approve1" -> cmd("approve", "cv1", "r1")
-      ),
-      convs: Set("cv1"), orderedSlots: 1, controlSlots: 1, attempts: 2,
-    },
-    // 同会话排队：停止排队中的任务、停掉前一个后提升下一个
-    "stopQueued" -> {
-      commands: Map(
-        "submit1" -> cmd("submit", "cv1", "r1"),
-        "submit2" -> cmd("submit", "cv1", "r2"),
-        "stop2" -> cmd("stop", "cv1", "r2")
-      ),
-      convs: Set("cv1"), orderedSlots: 2, controlSlots: 1, attempts: 1,
-    },
-    // 会话还不存在：拒绝之后不得再被执行
-    "orphan" -> {
-      commands: Map(
-        "submit1" -> cmd("submit", "cv1", "r1"),
-        "create1" -> cmd("create", "cv1", ""),
-        "stop1" -> cmd("stop", "cv1", "r1")
-      ),
-      convs: Set(), orderedSlots: 1, controlSlots: 1, attempts: 1,
-    },
-    // 跨会话争用名额：普通名额占满时停止仍能发出
-    "lanes" -> {
-      commands: Map(
-        "submit1" -> cmd("submit", "cv1", "r1"),
-        "submit2" -> cmd("submit", "cv2", "r2"),
-        "stop1" -> cmd("stop", "cv1", "r1")
-      ),
-      convs: Set("cv1", "cv2"), orderedSlots: 1, controlSlots: 1, attempts: 0,
-    },
-    // 以上全部混在一起；状态太多，只用于随机模拟和重放
-    "busy" -> {
-      commands: Map(
-        "create1" -> cmd("create", "cv1", ""),
-        "submit1" -> cmd("submit", "cv1", "r1"),
-        "submit2" -> cmd("submit", "cv2", "r2"),
-        "submit3" -> cmd("submit", "cv2", "r3"),
-        "stop1" -> cmd("stop", "cv1", "r1"),
-        "stop2" -> cmd("stop", "cv2", "r2"),
-        "stop3" -> cmd("stop", "cv2", "r3"),
-        "approve2" -> cmd("approve", "cv2", "r2")
-      ),
-      convs: Set("cv2"), orderedSlots: 1, controlSlots: 1, attempts: 2,
-    }
-  )
+  pure val NO_RUN: Run = { conv: "", status: "none", attempt: 0, starts: 0, turnStarted: false, card: "none" }
 
   // ---------------------------------------------------------------- 网关：定序与名额
 
   pure def commandOf(s: State, c: str): Command = s.scenario.commands.get(c)
-  pure def offlineAllowed(command: Command): bool = command.kind != "approve"
+  pure def offlineAllowed(command: Command): bool = Set("create", "submit", "stop").contains(command.kind)
   pure def isOrdered(command: Command): bool = Set("create", "submit").contains(command.kind)
   pure def isUnsettled(row: Row): bool = Set("pending", "claimed", "unconfirmed").contains(row.status)
 
@@ -265,9 +211,7 @@ module mailbox {
 
   // ---------------------------------------------------------------- 宿主机：任务与副作用
 
-  pure def convOf(s: State, r: str): str =
-    s.scenario.commands.keys().filter(c => commandOf(s, c).task == r)
-      .fold("", (_, c) => commandOf(s, c).conv)
+  pure def convOf(s: State, r: str): str = s.runs.get(r).conv
 
   pure def isActive(task: Run): bool =
     Set("pending", "starting", "running", "waiting", "cancelling").contains(task.status)
@@ -280,7 +224,7 @@ module mailbox {
 
   pure def spawn(s: State, r: str): State =
     { ...s,
-      runs: s.runs.setBy(r, task => { ...NO_RUN, status: "pending", attempt: task.attempt + 1, starts: task.starts }),
+      runs: s.runs.setBy(r, task => { ...task, status: "pending", attempt: task.attempt + 1, turnStarted: false, card: "none" }),
       effects: s.effects.append({ kind: "start", task: r }) }
 
   pure def promote(s: State, conv: str): State = {
@@ -342,10 +286,10 @@ module mailbox {
   pure def close(s: State, c: str): State =
     if (s.receipts.get(c) == "none") record(s, c, "closed") else s
 
-  /// 停止一个任务。任务不存在、已结束或已重试时不改动它，只留下时间线提示，回执照样是“已提交”（§6.2 第 5 条）。
-  pure def stopRun(s: State, r: str): State = {
+  /// 停止一个任务。会话里没有它、已结束或已重试时不改动它，只留下时间线提示，回执照样是“已提交”（§6.2 第 5 条）。
+  pure def stopRun(s: State, conv: str, r: str): State = {
     val task = s.runs.get(r)
-    if (not(isActive(task) or task.status == "queued") or task.attempt > 1) s
+    if (task.conv != conv or not(isActive(task) or task.status == "queued") or task.attempt > 1) s
     else if (Set("queued", "pending").contains(task.status)) finish(s, r, "interrupted")
     else {
       val interrupt = { kind: "interrupt", task: r }
@@ -360,11 +304,11 @@ module mailbox {
   }
 
   pure def stopCovers(s: State, c: str): bool = {
-    val r = commandOf(s, c).task
+    val stop = commandOf(s, c)
     or {
-      s.runs.get(r).status != "none",
+      s.runs.get(stop.task).status != "none" and convOf(s, stop.task) == stop.conv,
       s.rows.keys().exists(p =>
-        commandOf(s, p).kind == "submit" and commandOf(s, p).task == r and isBefore(s, p, c)),
+        commandOf(s, p) == { ...stop, kind: "submit" } and isBefore(s, p, c)),
     }
   }
 
@@ -384,17 +328,19 @@ module mailbox {
     else if (command.kind == "submit") {
       val r = command.task
       val queued = { ...s,
-        runs: s.runs.set(r, { ...NO_RUN, status: "queued" }),
+        runs: s.runs.set(r, { ...NO_RUN, conv: command.conv, status: "queued" }),
         runOrder: s.runOrder.append(r) }
-      { state: commit(promote(queued, command.conv), c), reply: "committed" }
+      // 任务编号已被别的提交用过：只留下时间线提示，原来的任务不受影响。
+      { state: commit(if (s.runs.get(r).status == "none") promote(queued, command.conv) else s, c),
+        reply: "committed" }
     }
     else if (command.kind == "stop") {
-      val stopped = stopRun(s, command.task)
+      val stopped = stopRun(s, command.conv, command.task)
       { state: commit({ ...stopped,
           stopped: if (stopCovers(s, c)) s.stopped.union(Set(command.task)) else s.stopped }, c),
         reply: "committed" }
     }
-    else if (s.runs.get(command.task).card == "open")
+    else if (s.runs.get(command.task).card == "open" and convOf(s, command.task) == command.conv)
       { state: commit({ ...s,
           runs: s.runs.setBy(command.task, task => { ...task, card: "accepted" }),
           effects: s.effects.append({ kind: "respond", task: command.task }) }, c),
@@ -433,13 +379,7 @@ module mailbox {
   }
 
   action init = {
-    nondet scenario = SCENARIOS.keys().map(name => SCENARIOS.get(name)).oneOf()
-    s' = initialState(scenario)
-  }
-
-  /// 穷举检查用：除 busy 外的全部场景。
-  action initExhaustive = {
-    nondet scenario = SCENARIOS.keys().exclude(Set("busy")).map(name => SCENARIOS.get(name)).oneOf()
+    nondet scenario = SCENARIOS.oneOf()
     s' = initialState(scenario)
   }
 
@@ -547,7 +487,7 @@ module mailbox {
     val task = s.runs.get(r)
     all {
       task.status == "running" and task.card == "none" and task.attempt == 1,
-      s.rows.keys().exists(c => commandOf(s, c) == cmd("approve", convOf(s, r), r)),
+      s.rows.keys().exists(c => commandOf(s, c) == { kind: "approve", conv: convOf(s, r), task: r }),
       s' = { ...s, runs: s.runs.set(r, { ...task, status: "waiting", card: "open" }) },
     }
   }
@@ -599,7 +539,9 @@ module mailbox {
   invariant startsAtMostOncePerAttempt = s.runs.keys().forall(r => s.runs.get(r).starts <= s.runs.get(r).attempt)
 
   /// 先提交后停止：停止生效后，任务不再启动，批准也不再发出。
-  invariant stopIsFinal = s.actedAfterStop == Set()
+  /// 前提是任务编号只用于一次提交；编号由客户端随机生成，重复使用时说不清停止针对哪一次。
+  invariant stopIsFinal = s.actedAfterStop.forall(r =>
+    s.rows.keys().filter(c => commandOf(s, c).kind == "submit" and commandOf(s, c).task == r).size() > 1)
 
   /// 账本的终态与宿主机的事实一致，而且一直一致：说“没执行”的，迟到的请求也不能让它执行。
   invariant settledOutcomeIsTrue = s.rows.keys().forall(c => and {
@@ -631,4 +573,81 @@ module mailbox {
     active.size() <= 1 and
       (here.exists(r => s.runs.get(r).status == "unknown") implies active == Set())
   })
+}
+
+module mailbox {
+  // ---------------------------------------------------------------- 场景
+
+  pure def cmd(kind: str, conv: str, task: str): { kind: str, conv: str, task: str } = { kind: kind, conv: conv, task: task }
+
+  /// 每个场景针对一组容易互相影响的指令；除 busy 外，规模以能够穷举为限。
+  pure val NAMED = Map(
+    // 先提交后停止、先停止后批准、早停、崩溃后的 unknown
+    "stopOne" -> {
+      commands: Map(
+        "submit1" -> cmd("submit", "cv1", "r1"),
+        "stop1" -> cmd("stop", "cv1", "r1"),
+        "approve1" -> cmd("approve", "cv1", "r1")
+      ),
+      convs: Set("cv1"), orderedSlots: 1, controlSlots: 1, attempts: 2,
+    },
+    // 同会话排队：停止排队中的任务、停掉前一个后提升下一个
+    "stopQueued" -> {
+      commands: Map(
+        "submit1" -> cmd("submit", "cv1", "r1"),
+        "submit2" -> cmd("submit", "cv1", "r2"),
+        "stop2" -> cmd("stop", "cv1", "r2")
+      ),
+      convs: Set("cv1"), orderedSlots: 2, controlSlots: 1, attempts: 1,
+    },
+    // 会话还不存在：拒绝之后不得再被执行
+    "orphan" -> {
+      commands: Map(
+        "submit1" -> cmd("submit", "cv1", "r1"),
+        "create1" -> cmd("create", "cv1", ""),
+        "stop1" -> cmd("stop", "cv1", "r1")
+      ),
+      convs: Set(), orderedSlots: 1, controlSlots: 1, attempts: 1,
+    },
+    // 跨会话争用名额：普通名额占满时停止仍能发出
+    "lanes" -> {
+      commands: Map(
+        "submit1" -> cmd("submit", "cv1", "r1"),
+        "submit2" -> cmd("submit", "cv2", "r2"),
+        "stop1" -> cmd("stop", "cv1", "r1")
+      ),
+      convs: Set("cv1", "cv2"), orderedSlots: 1, controlSlots: 1, attempts: 0,
+    },
+    // 两次提交误用同一个任务编号，还落在不同的会话
+    "reused" -> {
+      commands: Map(
+        "submit1" -> cmd("submit", "cv1", "r1"),
+        "submit2" -> cmd("submit", "cv2", "r1"),
+        "stop1" -> cmd("stop", "cv1", "r1")
+      ),
+      convs: Set("cv1", "cv2"), orderedSlots: 1, controlSlots: 1, attempts: 1,
+    },
+    // 以上全部混在一起；状态太多，只用于随机模拟和重放
+    "busy" -> {
+      commands: Map(
+        "create1" -> cmd("create", "cv1", ""),
+        "submit1" -> cmd("submit", "cv1", "r1"),
+        "submit2" -> cmd("submit", "cv2", "r2"),
+        "submit3" -> cmd("submit", "cv2", "r3"),
+        "stop1" -> cmd("stop", "cv1", "r1"),
+        "stop2" -> cmd("stop", "cv2", "r2"),
+        "stop3" -> cmd("stop", "cv2", "r3"),
+        "approve2" -> cmd("approve", "cv2", "r2")
+      ),
+      convs: Set("cv2"), orderedSlots: 1, controlSlots: 1, attempts: 2,
+    }
+  )
+
+  import mailboxProtocol(SCENARIOS = NAMED.keys().map(name => NAMED.get(name))).*
+
+  /// 穷举检查用：除 busy 外的全部场景。
+  action initExhaustive = {
+    nondet scenario = NAMED.keys().exclude(Set("busy")).map(name => NAMED.get(name)).oneOf()
+    s' = initialState(scenario)
+  }
 }

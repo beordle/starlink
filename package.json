@@ -13,7 +13,7 @@
     "pretest:model": "quint run specs/machines.qnt --backend rust --max-samples 1 --max-steps 1",
     "test:model": "node --no-warnings --test ./test/model/*.test.ts",
     "verify:model": "for model in specs/*.qnt; do quint verify $model --backend tlc --init initExhaustive || exit 1; done",
-    "verify:proofs": "quint verify specs/deletion.qnt --main deletionProtocol --backend veil --proofs specs/proofs/deletion.lean && quint verify specs/orchestrator.qnt --main orchestratorProtocol --backend veil --proofs specs/proofs/orchestrator.lean --invariants terminatedIsTrue atMostOneLiveLaunch exitedIsTrue"
+    "verify:proofs": "quint verify specs/deletion.qnt --main deletionProtocol --backend veil --proofs specs/proofs/deletion.lean && quint verify specs/orchestrator.qnt --main orchestratorProtocol --backend veil --proofs specs/proofs/orchestrator.lean --invariants terminatedIsTrue atMostOneLiveLaunch exitedIsTrue && quint verify specs/network.qnt --main networkProtocol --backend veil --proofs specs/proofs/network.lean && quint verify specs/mailbox.qnt --main mailboxProtocol --backend veil --proofs specs/proofs/mailbox.lean --invariants startsAtMostOncePerAttempt stopIsFinal settledOutcomeIsTrue"
   },
   "workspaces": [
     "packages/*",

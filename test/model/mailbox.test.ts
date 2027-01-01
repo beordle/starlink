@@ -39,6 +39,8 @@ import {
 } from "@starlink/gateway-contracts";
 import { connectTestAgent, registerTestAgent } from "@starlink/gateway-testkit";
 
+import { stateOf } from "./support.ts";
+
 const SPEC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../specs/mailbox.qnt");
 const TRACES = Number(process.env.QUINT_TRACES ?? 400);
 const ACCOUNT = "acc-1";
@@ -91,7 +93,7 @@ interface View {
 const mapValues = <A, B>(entries: Iterable<readonly [string, A]>, f: (value: A) => B) =>
   Object.fromEntries([...entries].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, f(v)]));
 
-function viewOfSpec({ s }: { readonly s: SpecState }): View {
+function viewOfSpec(s: SpecState): View {
   return {
     online: s.online,
     rows: mapValues(s.rows, (row) => row.status),
@@ -660,7 +662,7 @@ test("模型生成的操作序列在真实实现上逐步得到相同的状态",
     maxSteps: 50,
     step: "walk",
     driver,
-    stateCheck: stateCheck((raw) => viewOfSpec(raw as { readonly s: SpecState }), isDeepStrictEqual),
+    stateCheck: stateCheck((raw) => viewOfSpec(stateOf<SpecState>(raw)), isDeepStrictEqual),
   }).catch((err: unknown) => {
     t.diagnostic(`动作序列：\n${history.join("\n")}`);
     throw err;
