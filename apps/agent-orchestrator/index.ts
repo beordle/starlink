@@ -5,11 +5,19 @@
  * 也不影响消息收发，只是这段时间里没有大脑被唤醒或休眠。同一时间只能运行一个编排方进程。
  */
 import * as http from "node:http";
-import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { setTimeout as sleep } from "node:timers/promises";
 
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FiberHandle from "effect/FiberHandle";
+import * as FiberSet from "effect/FiberSet";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as RcMap from "effect/RcMap";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 
 import {
   authHttpStatus,
@@ -28,13 +36,14 @@ import {
   type NodeSyncRequest,
   type NodeSyncResponse,
 } from "@starlink/gateway-contracts";
+import { Network, openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 
-import { deleteBrainData } from "./brainData.ts";
-import type { GatewayClient } from "./gatewayClient.ts";
+import { BrainData, brainDataLayer } from "./brainData.ts";
+import { GatewayClient } from "./gatewayClient.ts";
 import { LaunchStore, type BrainDemand } from "./launchStore.ts";
 import { isNodeToken, nodeToken } from "./nodeToken.ts";
 
-export { makeGatewayClient, orchestratorJwks, type GatewayClient } from "./gatewayClient.ts";
+export { GatewayClient, gatewayClientLayer, orchestratorJwks } from "./gatewayClient.ts";
 export { nodeToken } from "./nodeToken.ts";
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -47,7 +56,7 @@ const IDENTIFIER = /^[A-Za-z0-9._-]{1,128}$/;
 
 export interface OrchestratorOptions {
   readonly dbPath: string;
-  readonly gateway: GatewayClient;
+  readonly gateway: Layer.Layer<GatewayClient, never, Network>;
   readonly clientAuthenticator: ClientAuthenticator;
   /** 签发节点令牌，至少 32 字节。 */
   readonly nodeSecret: string;
@@ -65,6 +74,7 @@ export interface OrchestratorOptions {
   readonly host?: string;
   readonly port?: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
+  readonly platform?: PlatformLayer;
 }
 
 export interface OrchestratorHandle {
@@ -82,6 +92,7 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
 
 const refuse = (code: string, message: string, retryable = false): ProtocolInvariantError =>
   new ProtocolInvariantError(code, message, retryable);
+const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const invalidRequest = (): ProtocolInvariantError => refuse("INVALID_REQUEST", "Request body is invalid");
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -100,6 +111,12 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   }
   throw invalidRequest();
 }
+
+const readBody = (req: http.IncomingMessage): Effect.Effect<Record<string, unknown>, ProtocolInvariantError> =>
+  Effect.tryPromise({
+    try: () => readJsonBody(req),
+    catch: (err) => (err instanceof ProtocolInvariantError ? err : invalidRequest()),
+  });
 
 function parseSync({ term, capacity, brains }: Record<string, unknown>): NodeSyncRequest {
   const isBrain = (it: unknown): it is BrainReport => {
@@ -130,225 +147,241 @@ function needsAction(request: NodeSyncRequest, { brains }: NodeSyncResponse): bo
   );
 }
 
+/** 随 `Scope` 运行；关闭后不再接受请求，已向网关要到的授权会先记下来。 */
+const makeOrchestrator = (opts: OrchestratorOptions) =>
+  Effect.gen(function* () {
+    const gateway = yield* GatewayClient;
+    const brainData = yield* BrainData;
+    const { timers, network } = yield* openPlatform;
+    const idleMs = opts.idleMs ?? DEFAULT_IDLE_MS;
+    const dataRetentionMs = opts.dataRetentionMs ?? DEFAULT_DATA_RETENTION_MS;
+    const notice = (code: string, err: unknown): void => opts.onNotice?.({ code, message: describe(err) });
+    const db = yield* Effect.acquireRelease(
+      Effect.sync(() => new DatabaseSync(opts.dbPath)),
+      (it) => Effect.sync(() => it.close()),
+    );
+    const store = new LaunchStore(db, timers.now());
+
+    // -------------------------------------------------------------- 计划
+
+    /** 从网关读到的最近一次状态，以及当时两边时钟之差。 */
+    let latest: { readonly states: CloudAgentStates; readonly clockSkewMs: number } | null = null;
+    /** 应有列表下一次变化时完成。 */
+    let changed = Deferred.makeUnsafe<void>();
+
+    const demands = (nowMs: number): Map<string, BrainDemand> => {
+      const gatewayNowMs = nowMs + (latest?.clockSkewMs ?? 0);
+      return new Map(
+        (latest?.states.agents ?? []).map((agent) => [
+          agent.agentId,
+          agent.revoked
+            ? "must_stop"
+            : agent.needed
+              ? "must_run"
+              : gatewayNowMs - agent.idleSinceMs >= idleMs
+                ? "must_stop"
+                : "may_run",
+        ]),
+      );
+    };
+
+    const plan = Effect.sync(() => {
+      const nowMs = timers.now();
+      try {
+        if (!store.plan({ demands: demands(nowMs), imageDigest: opts.imageDigest, nowMs })) return;
+      } catch (err) {
+        notice("PLAN_FAILED", err); // 数据库暂时不可写，下一次再算。
+        return;
+      }
+      const waiters = changed;
+      changed = Deferred.makeUnsafe<void>();
+      Deferred.doneUnsafe(waiters, Effect.void);
+    });
+
+    /**
+     * 删除解绑已满期限的 Agent 的数据。只依据刚从网关读到的状态；失败的留到下一次读取再试。
+     * 期限用网关的时钟计算，编排方自己的时钟不准也不会提前。
+     */
+    const eraseExpired = ({ agents, serverNowMs }: CloudAgentStates) =>
+      Effect.forEach(
+        agents.filter(
+          ({ revoked, unboundAtMs }) =>
+            revoked && unboundAtMs !== null && serverNowMs - unboundAtMs >= dataRetentionMs,
+        ),
+        ({ agentId }) =>
+          Effect.gen(function* () {
+            if (!store.holdsIdleData(agentId)) return;
+            yield* brainData.erase(agentId);
+            store.markDataDeleted(agentId, timers.now());
+            notice("BRAIN_DATA_DELETED", agentId);
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => notice("BRAIN_DATA_DELETE_FAILED", Cause.squash(cause))),
+            ),
+          ),
+        { discard: true },
+      );
+
+    const erasing = yield* FiberHandle.make();
+    const readGateway = Effect.gen(function* () {
+      const states = yield* gateway.states(latest?.states.version ?? null);
+      latest = { states, clockSkewMs: states.serverNowMs - timers.now() };
+      yield* plan;
+      yield* FiberHandle.run(erasing, eraseExpired(states), { onlyIfMissing: true });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.andThen(
+          Effect.sync(() => notice("GATEWAY_UNAVAILABLE", Cause.squash(cause))),
+          Effect.sleep(GATEWAY_RETRY_MS),
+        ),
+      ),
+    );
+
+    // -------------------------------------------------------------- 节点
+
+    const sync = (nodeId: string, request: NodeSyncRequest) =>
+      Effect.gen(function* () {
+        if (store.accept(nodeId, request, timers.now())) yield* plan;
+        const current = (): NodeSyncResponse => ({ brains: store.desired(nodeId, request.term) });
+        const untilActionNeeded = Effect.gen(function* () {
+          for (;;) {
+            const waiter = changed;
+            if (needsAction(request, current())) return;
+            yield* Deferred.await(waiter);
+          }
+        });
+        yield* Effect.timeoutOption(untilActionNeeded, NODE_SYNC_WAIT_MS);
+        const response = current();
+        store.touchNode(nodeId, timers.now());
+        return response;
+      });
+
+    /** 同一台 Agent 的授权依次签发：网关只认最后一份，后来的启动不能被先前那次的请求覆盖。 */
+    const granting = yield* RcMap.make({ lookup: (_agentId: string) => Semaphore.make(1) });
+    const secretsFor = (nodeId: string, launchId: string) =>
+      Effect.gen(function* () {
+        const { agentId } = store.launchRequest(nodeId, launchId);
+        const turn = yield* RcMap.get(granting, agentId);
+        // 网关签发了就必须记下，所以这两步不能从中间打断。
+        const { launchGrant } = yield* Effect.gen(function* () {
+          const { request } = store.launchRequest(nodeId, launchId);
+          const created = yield* gateway.createLaunch(agentId, request);
+          store.markGranted(nodeId, launchId);
+          return created;
+        }).pipe(Effect.uninterruptible, turn.withPermits(1));
+        const { metadataSecret, ...objectStore } = opts.storage;
+        return {
+          launchGrant,
+          storage: { metadataToken: sessionToken(metadataSecret, agentId), ...objectStore },
+          engineEnv: opts.engineEnv,
+        } satisfies BrainSecrets;
+      }).pipe(Effect.scoped);
+
+    // -------------------------------------------------------------- HTTP
+
+    const createAgent = (req: http.IncomingMessage) =>
+      Effect.gen(function* () {
+        const principal = yield* authenticateBearer(opts.clientAuthenticator, req.headers.authorization);
+        if (!principal.scopes.has("agent.manage")) {
+          return yield* Effect.fail(refuse("INSUFFICIENT_SCOPE", "This token cannot manage agents"));
+        }
+        const { requestId, displayName } = yield* readBody(req);
+        if (
+          typeof requestId !== "string" ||
+          !IDENTIFIER.test(requestId) ||
+          (displayName !== undefined && typeof displayName !== "string")
+        ) {
+          return yield* Effect.fail(invalidRequest());
+        }
+        const { accountId } = principal;
+        const begun = store.beginAgent(accountId, requestId, displayName ?? null, timers.now());
+        const { agentId } = yield* gateway.createAgent({
+          requestId: begun.creationId,
+          accountId,
+          displayName: begun.displayName ?? undefined,
+        });
+        store.finishAgent(begun.creationId, agentId);
+        return { agentId };
+      });
+
+    const answer = (req: http.IncomingMessage): Effect.Effect<unknown, ProtocolInvariantError> =>
+      Effect.suspend((): Effect.Effect<unknown, ProtocolInvariantError> => {
+        const { pathname } = new URL(req.url ?? "/", "http://orchestrator");
+        const route = `${req.method} ${pathname}`;
+        if (route === "POST /v1/cloud-agents") return createAgent(req);
+        const at = /^POST \/v1\/nodes\/([^/]+)\/(open|sync|launches\/([^/]+)\/secrets)$/.exec(route);
+        const nodeId = at?.[1] ?? "";
+        if (!at || !IDENTIFIER.test(nodeId)) return Effect.fail(refuse("NOT_FOUND", "No such route"));
+        const token = bearerToken(req.headers.authorization);
+        if (token === null || !isNodeToken(opts.nodeSecret, nodeId, token)) {
+          return Effect.fail(refuse("UNAUTHENTICATED", "Node token is invalid"));
+        }
+        if (at[2] === "open") return Effect.sync(() => ({ term: store.openNode(nodeId, timers.now()) }));
+        if (at[3] !== undefined) return secretsFor(nodeId, at[3]);
+        return Effect.flatMap(readBody(req), (body) => sync(nodeId, parseSync(body)));
+      });
+
+    const handle = (req: http.IncomingMessage, res: http.ServerResponse): Effect.Effect<void> => {
+      const respond = (status: number, body: unknown): void => {
+        if (res.destroyed) return;
+        // 请求体可能没有读完，出错时不再复用连接。
+        if (status >= 400) res.setHeader("Connection", "close");
+        res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(body));
+      };
+      return Effect.exit(answer(req)).pipe(
+        Effect.map((exit) => {
+          if (Exit.isSuccess(exit)) return respond(200, exit.value);
+          const err = Cause.squash(exit.cause);
+          if (!(err instanceof ProtocolInvariantError)) {
+            notice("REQUEST_FAILED", err);
+            return respond(503, { code: "ORCHESTRATOR_UNAVAILABLE", message: "Try again later", retryable: true });
+          }
+          const { code, message, retryable } = err;
+          respond(authHttpStatus(err) ?? HTTP_STATUS[code] ?? (retryable ? 503 : 400), { code, message, retryable });
+        }),
+      );
+    };
+
+    const serve = yield* FiberSet.makeRuntime();
+    const server = http.createServer((req, res) => {
+      const serving = serve(handle(req, res));
+      res.once("close", () => serving.interruptUnsafe());
+    });
+    const host = opts.host ?? "127.0.0.1";
+    const port = yield* Effect.acquireRelease(
+      Effect.promise(() => network.listen(server, { host, port: opts.port ?? 0 })),
+      () =>
+        Effect.promise(async () => {
+          const closed = new Promise((resolve) => server.close(resolve));
+          server.closeAllConnections();
+          await closed;
+        }),
+    );
+    yield* Effect.forkScoped(Effect.forever(readGateway));
+    yield* Effect.forkScoped(Effect.forever(Effect.andThen(Effect.sleep(PLAN_INTERVAL_MS), plan)));
+    return { url: `http://${host}:${port}` };
+  });
+
 export async function startOrchestrator(opts: OrchestratorOptions): Promise<OrchestratorHandle> {
   nodeToken(opts.nodeSecret, ""); // 密钥太短时在启动时就报错。
   sessionToken(opts.storage.metadataSecret, "");
-  const idleMs = opts.idleMs ?? DEFAULT_IDLE_MS;
-  const dataRetentionMs = opts.dataRetentionMs ?? DEFAULT_DATA_RETENTION_MS;
-  if (!(dataRetentionMs >= 0)) throw new Error("dataRetentionMs must be a non-negative number");
-  const notice = (code: string, err: unknown): void =>
-    opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
-  const db = new DatabaseSync(opts.dbPath);
-  const store = new LaunchStore(db, Date.now());
-  const stopping = new AbortController();
-
-  // ---------------------------------------------------------------- 计划
-
-  /** 从网关读到的最近一次状态，以及当时两边时钟之差。 */
-  let latest: { readonly states: CloudAgentStates; readonly clockSkewMs: number } | null = null;
-  const waiting = new Set<() => void>();
-  const wakeNodes = (): void => {
-    for (const wake of [...waiting]) wake();
+  if (!((opts.dataRetentionMs ?? 0) >= 0)) throw new Error("dataRetentionMs must be a non-negative number");
+  const runtime = ManagedRuntime.make(
+    Layer.merge(opts.gateway, brainDataLayer(opts.storage)).pipe(
+      Layer.provideMerge(opts.platform ?? platformLive),
+    ),
+  );
+  const scope = Effect.runSync(Scope.make());
+  const close = async (): Promise<void> => {
+    await runtime.runPromise(Scope.close(scope, Exit.void));
+    await runtime.dispose();
   };
-
-  const demands = (nowMs: number): Map<string, BrainDemand> => {
-    const gatewayNowMs = nowMs + (latest?.clockSkewMs ?? 0);
-    return new Map(
-      (latest?.states.agents ?? []).map((agent) => [
-        agent.agentId,
-        agent.revoked
-          ? "must_stop"
-          : agent.needed
-            ? "must_run"
-            : gatewayNowMs - agent.idleSinceMs >= idleMs
-              ? "must_stop"
-              : "may_run",
-      ]),
-    );
-  };
-
-  const plan = (): void => {
-    const nowMs = Date.now();
-    try {
-      if (store.plan({ demands: demands(nowMs), imageDigest: opts.imageDigest, nowMs })) wakeNodes();
-    } catch (err) {
-      notice("PLAN_FAILED", err); // 数据库暂时不可写，下一次再算。
-    }
-  };
-
-  /**
-   * 删除解绑已满期限的 Agent 的数据。只依据刚从网关读到的状态；失败的留到下一次读取再试。
-   * 期限用网关的时钟计算，编排方自己的时钟不准也不会提前。
-   */
-  const deleteExpiredData = async ({ agents, serverNowMs }: CloudAgentStates): Promise<void> => {
-    for (const { agentId, revoked, unboundAtMs } of agents) {
-      if (stopping.signal.aborted) return;
-      if (!revoked || unboundAtMs === null || serverNowMs - unboundAtMs < dataRetentionMs) continue;
-      try {
-        if (!store.holdsIdleData(agentId)) continue;
-        await deleteBrainData(opts.storage, agentId, stopping.signal);
-        store.markDataDeleted(agentId, Date.now());
-        notice("BRAIN_DATA_DELETED", agentId);
-      } catch (err) {
-        notice("BRAIN_DATA_DELETE_FAILED", err);
-      }
-    }
-  };
-  let deleting: Promise<void> | null = null;
-
-  const followGateway = async (): Promise<void> => {
-    while (!stopping.signal.aborted) {
-      try {
-        const states = await opts.gateway.states(latest?.states.version ?? null, stopping.signal);
-        latest = { states, clockSkewMs: states.serverNowMs - Date.now() };
-        plan();
-        deleting ??= deleteExpiredData(states).finally(() => (deleting = null));
-      } catch (err) {
-        if (stopping.signal.aborted) return;
-        notice("GATEWAY_UNAVAILABLE", err);
-        await sleep(GATEWAY_RETRY_MS, undefined, { signal: stopping.signal }).catch(() => {});
-      }
-    }
-  };
-
-  // ---------------------------------------------------------------- 节点
-
-  const sync = async (
-    nodeId: string,
-    request: NodeSyncRequest,
-    abandoned: AbortSignal,
-  ): Promise<NodeSyncResponse> => {
-    if (store.accept(nodeId, request, Date.now())) plan();
-    const deadline = AbortSignal.any([stopping.signal, abandoned, AbortSignal.timeout(NODE_SYNC_WAIT_MS)]);
-    for (;;) {
-      const response = { brains: store.desired(nodeId, request.term) };
-      if (deadline.aborted || needsAction(request, response)) {
-        if (!abandoned.aborted) store.touchNode(nodeId, Date.now());
-        return response;
-      }
-      await new Promise<void>((resolve) => {
-        const wake = (): void => {
-          waiting.delete(wake);
-          deadline.removeEventListener("abort", wake);
-          resolve();
-        };
-        waiting.add(wake);
-        deadline.addEventListener("abort", wake);
-      });
-    }
-  };
-
-  /** 同一台 Agent 的授权依次签发：网关只认最后一份，后来的启动不能被先前那次的请求覆盖。 */
-  const granting = new Map<string, Promise<unknown>>();
-  const secretsFor = async (nodeId: string, launchId: string): Promise<BrainSecrets> => {
-    const { agentId } = store.launchRequest(nodeId, launchId);
-    const previous = granting.get(agentId) ?? Promise.resolve();
-    const grant = previous
-      .catch(() => {})
-      .then(async () => {
-        const { request } = store.launchRequest(nodeId, launchId);
-        const created = await opts.gateway.createLaunch(agentId, request);
-        store.markGranted(nodeId, launchId);
-        return created;
-      });
-    granting.set(agentId, grant);
-    try {
-      const { launchGrant } = await grant;
-      const { metadataSecret, ...objectStore } = opts.storage;
-      return {
-        launchGrant,
-        storage: { metadataToken: sessionToken(metadataSecret, agentId), ...objectStore },
-        engineEnv: opts.engineEnv,
-      };
-    } finally {
-      if (granting.get(agentId) === grant) granting.delete(agentId);
-    }
-  };
-
-  // ---------------------------------------------------------------- HTTP
-
-  const createAgent = async (req: http.IncomingMessage) => {
-    const principal = await Effect.runPromise(
-      authenticateBearer(opts.clientAuthenticator, req.headers.authorization),
-    );
-    if (!principal.scopes.has("agent.manage")) {
-      throw refuse("INSUFFICIENT_SCOPE", "This token cannot manage agents");
-    }
-    const { requestId, displayName } = await readJsonBody(req);
-    if (
-      typeof requestId !== "string" ||
-      !IDENTIFIER.test(requestId) ||
-      (displayName !== undefined && typeof displayName !== "string")
-    ) {
-      throw invalidRequest();
-    }
-    const { accountId } = principal;
-    const begun = store.beginAgent(accountId, requestId, displayName ?? null, Date.now());
-    const { agentId } = await opts.gateway.createAgent({
-      requestId: begun.creationId,
-      accountId,
-      displayName: begun.displayName ?? undefined,
-    });
-    store.finishAgent(begun.creationId, agentId);
-    return { agentId };
-  };
-
-  const answer = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<unknown> => {
-    const { pathname } = new URL(req.url ?? "/", "http://orchestrator");
-    const route = `${req.method} ${pathname}`;
-    if (route === "POST /v1/cloud-agents") return createAgent(req);
-    const at = /^POST \/v1\/nodes\/([^/]+)\/(open|sync|launches\/([^/]+)\/secrets)$/.exec(route);
-    const nodeId = at?.[1] ?? "";
-    if (!at || !IDENTIFIER.test(nodeId)) throw refuse("NOT_FOUND", "No such route");
-    const token = bearerToken(req.headers.authorization);
-    if (token === null || !isNodeToken(opts.nodeSecret, nodeId, token)) {
-      throw refuse("UNAUTHENTICATED", "Node token is invalid");
-    }
-    if (at[2] === "open") return { term: store.openNode(nodeId, Date.now()) };
-    if (at[3] !== undefined) return secretsFor(nodeId, at[3]);
-    const abandoned = new AbortController();
-    res.once("close", () => abandoned.abort());
-    return sync(nodeId, parseSync(await readJsonBody(req)), abandoned.signal);
-  };
-
-  const server = http.createServer((req, res) => {
-    const respond = (status: number, body: unknown): void => {
-      if (res.destroyed) return;
-      // 请求体可能没有读完，出错时不再复用连接。
-      if (status >= 400) res.setHeader("Connection", "close");
-      res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(body));
-    };
-    answer(req, res).then(
-      (body) => respond(200, body),
-      (err: unknown) => {
-        if (!(err instanceof ProtocolInvariantError)) {
-          notice("REQUEST_FAILED", err);
-          respond(503, { code: "ORCHESTRATOR_UNAVAILABLE", message: "Try again later", retryable: true });
-          return;
-        }
-        const { code, message, retryable } = err;
-        respond(authHttpStatus(err) ?? HTTP_STATUS[code] ?? (retryable ? 503 : 400), { code, message, retryable });
-      },
-    );
-  });
-  const host = opts.host ?? "127.0.0.1";
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(opts.port ?? 0, host, resolve);
-  });
-  const following = followGateway();
-  const timer = setInterval(plan, PLAN_INTERVAL_MS);
-
-  return {
-    url: `http://${host}:${(server.address() as AddressInfo).port}`,
-    close: async () => {
-      clearInterval(timer);
-      stopping.abort();
-      const closed = new Promise((resolve) => server.close(resolve));
-      server.closeIdleConnections();
-      await Promise.all([closed, following, ...(deleting ? [deleting] : []), ...granting.values()].map((it) => it.catch(() => {})));
-      db.close();
-    },
-  };
+  try {
+    const { url } = await runtime.runPromise(Scope.provide(makeOrchestrator(opts), scope));
+    return { url, close };
+  } catch (err) {
+    await close();
+    throw err;
+  }
 }

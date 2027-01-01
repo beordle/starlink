@@ -4,7 +4,9 @@
  *
  * 编排方连不上时，运行中的大脑不受影响；节点程序重启后从 cgroup 认出它们。
  */
-import { setTimeout as sleep } from "node:timers/promises";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as ManagedRuntime from "effect/ManagedRuntime";
 
 import {
   NODE_SYNC_WAIT_MS,
@@ -16,6 +18,9 @@ import {
   type NodeSyncRequest,
   type NodeSyncResponse,
 } from "@starlink/gateway-contracts";
+
+import { platformLive, type PlatformLayer } from "@starlink/platform";
+import { requestJson } from "@starlink/platform/requestJson";
 
 import type { BrainHost } from "./brainHost.ts";
 
@@ -107,79 +112,61 @@ export function startNodeAgent(opts: {
   /** 最多同时运行多少个大脑。 */
   readonly capacity: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
+  readonly platform?: PlatformLayer;
 }): NodeAgentHandle {
-  const closing = new AbortController();
+  const runtime = ManagedRuntime.make(opts.platform ?? platformLive);
   const notice: NoticeError = (code, err) =>
     opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
 
-  const call = async <T>(route: string, body: object, signal: AbortSignal): Promise<T> => {
-    const url = `${opts.orchestratorUrl.replace(/\/$/, "")}/v1/nodes/${opts.nodeId}/${route}`;
-    const res = await fetch(url, {
+  const call = <T>(route: string, body: object, timeoutMs = REQUEST_TIMEOUT_MS) =>
+    requestJson<T>(`${opts.orchestratorUrl.replace(/\/$/, "")}/v1/nodes/${opts.nodeId}/${route}`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${opts.nodeToken}`, "Content-Type": "application/json" },
-      redirect: "error",
-      signal,
-      body: JSON.stringify(body),
+      token: opts.nodeToken,
+      body,
+      timeoutMs,
     });
-    const json = (await res.json()) as T & Partial<ProtocolInvariantError>;
-    if (res.ok) return json;
-    const { code, message, retryable } = json;
-    throw new ProtocolInvariantError(code ?? `HTTP_${res.status}`, message ?? "Refused", retryable ?? true);
-  };
 
   const brains = new BrainReconciler(
     opts.runner,
-    (launchId) =>
-      call<BrainSecrets>(`launches/${launchId}/secrets`, {}, AbortSignal.timeout(REQUEST_TIMEOUT_MS)),
+    (launchId) => runtime.runPromise(call<BrainSecrets>(`launches/${launchId}/secrets`, {})),
     notice,
   );
 
   /** 同步一次；等待期间本机情况有变化，就放弃这次等待，立即重新上报。 */
-  const syncOnce = async (term: number): Promise<void> => {
-    const report = brains.observe();
-    const reported = JSON.stringify(report);
-    const hasChanged = (): boolean => JSON.stringify(brains.observe()) !== reported;
-    const changed = new AbortController();
-    const watch = setInterval(() => {
-      if (hasChanged()) changed.abort();
-    }, WATCH_MS);
-    try {
-      const desired = await call<NodeSyncResponse>(
-        "sync",
-        { term, capacity: opts.capacity, brains: report } satisfies NodeSyncRequest,
-        AbortSignal.any([closing.signal, changed.signal, AbortSignal.timeout(NODE_SYNC_WAIT_MS + REQUEST_TIMEOUT_MS)]),
+  const syncOnce = (term: number) =>
+    Effect.gen(function* () {
+      const report = brains.observe();
+      const reported = JSON.stringify(report);
+      const hasChanged = (): boolean => JSON.stringify(brains.observe()) !== reported;
+      const untilChanged = Effect.repeat(Effect.as(Effect.sleep(WATCH_MS), null), { until: hasChanged });
+      const answered = yield* Effect.raceFirst(
+        call<NodeSyncResponse>(
+          "sync",
+          { term, capacity: opts.capacity, brains: report } satisfies NodeSyncRequest,
+          NODE_SYNC_WAIT_MS + REQUEST_TIMEOUT_MS,
+        ),
+        untilChanged,
       );
-      brains.apply(desired.brains);
+      if (!answered) return;
+      brains.apply(answered.brains);
       // 照办之后仍是老样子，可能是启动不了或停不下来；稍等再试，不空转。
-      if (!hasChanged()) await sleep(WATCH_MS);
-    } catch (err) {
-      if (!changed.signal.aborted) throw err;
-    } finally {
-      clearInterval(watch);
-    }
-  };
+      if (!hasChanged()) yield* Effect.sleep(WATCH_MS);
+    });
 
-  const loop = (async () => {
-    let term: number | null = null;
-    while (!closing.signal.aborted) {
-      try {
-        term ??= (
-          await call<NodeOpened>("open", {}, AbortSignal.any([closing.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]))
-        ).term;
-        await syncOnce(term);
-      } catch (err) {
-        if (closing.signal.aborted) return;
-        if (err instanceof ProtocolInvariantError && err.code === "NODE_TERM_STALE") term = null;
-        notice("ORCHESTRATOR_SYNC_FAILED", err);
-        await sleep(RETRY_MS, undefined, { signal: closing.signal }).catch(() => {});
-      }
-    }
-  })();
+  let term: number | null = null;
+  const loop = Effect.gen(function* () {
+    term ??= (yield* call<NodeOpened>("open", {})).term;
+    yield* syncOnce(term);
+  }).pipe(
+    Effect.catchCause((cause) => {
+      const err = Cause.squash(cause);
+      if (err instanceof ProtocolInvariantError && err.code === "NODE_TERM_STALE") term = null;
+      notice("ORCHESTRATOR_SYNC_FAILED", err);
+      return Effect.sleep(RETRY_MS);
+    }),
+    Effect.forever,
+  );
+  runtime.runFork(loop);
 
-  return {
-    close: async () => {
-      closing.abort();
-      await loop;
-    },
-  };
+  return { close: () => runtime.dispose() };
 }

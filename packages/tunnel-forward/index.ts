@@ -104,22 +104,22 @@ export class TunnelBackoffController {
   private readonly stableRequiredPongs: number;
   private readonly rng: () => number;
 
-  constructor(opts?: {
+  constructor(opts: {
     readonly baseMs?: number;
     readonly capMs?: number;
     readonly fleetWindowMs?: number;
     readonly minDialBudgetMs?: number;
     readonly stableRequiredMs?: number;
     readonly stableRequiredPongs?: number;
-    readonly rng?: () => number;
+    readonly rng: () => number;
   }) {
-    this.baseMs = opts?.baseMs ?? 500;
-    this.capMs = opts?.capMs ?? 15_000;
-    this.fleetWindowMs = opts?.fleetWindowMs ?? 0;
-    this.minDialBudgetMs = opts?.minDialBudgetMs ?? 1_000;
-    this.stableRequiredMs = opts?.stableRequiredMs ?? 60_000;
-    this.stableRequiredPongs = opts?.stableRequiredPongs ?? 2;
-    this.rng = opts?.rng ?? Math.random;
+    this.baseMs = opts.baseMs ?? 500;
+    this.capMs = opts.capMs ?? 15_000;
+    this.fleetWindowMs = opts.fleetWindowMs ?? 0;
+    this.minDialBudgetMs = opts.minDialBudgetMs ?? 1_000;
+    this.stableRequiredMs = opts.stableRequiredMs ?? 60_000;
+    this.stableRequiredPongs = opts.stableRequiredPongs ?? 2;
+    this.rng = opts.rng;
   }
 
   get state(): {
@@ -447,12 +447,12 @@ export class OnDemandForwardPool<THandle> {
       attemptEpoch: number,
     ) => Effect.Effect<THandle, ProtocolInvariantError, Scope.Scope>;
     readonly idleBaseMs?: number;
-    readonly rng?: () => number;
+    readonly rng: () => number;
   }) {
     this.backoff = opts.backoff;
     this.dialEffect = opts.dial;
     this.idleBaseMs = opts.idleBaseMs ?? 60_000;
-    this.rng = opts.rng ?? Math.random;
+    this.rng = opts.rng;
   }
 
   get snapshot(): {
@@ -1367,14 +1367,14 @@ export class BidirectionalHeartbeatMonitor {
   public totalPingsSent = 0;
   public totalValidPongs = 0;
 
-  constructor(opts?: {
+  constructor(opts: {
     readonly periodBaseMs?: number;
     readonly maxMissedPongs?: number;
-    readonly rng?: () => number;
+    readonly rng: () => number;
   }) {
-    this.periodBaseMs = opts?.periodBaseMs ?? 20_000;
-    this.maxMissedPongs = opts?.maxMissedPongs ?? 2;
-    this.rng = opts?.rng ?? Math.random;
+    this.periodBaseMs = opts.periodBaseMs ?? 20_000;
+    this.maxMissedPongs = opts.maxMissedPongs ?? 2;
+    this.rng = opts.rng;
   }
 
   nextInitialStaggerMs(): number {

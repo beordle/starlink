@@ -230,19 +230,19 @@ export class StatelessAgentGateway {
   private readonly laneSlots: MailboxLaneSlots;
 
   constructor(
-    controlDb?: DatabaseSync,
-    opts?: {
-      readonly now?: () => number;
+    controlDb: DatabaseSync,
+    opts: {
+      readonly now: () => number;
       readonly previousLeaseMs?: number;
       readonly laneSlots?: MailboxLaneSlots;
     },
   ) {
-    this.controlDb = controlDb ?? new DatabaseSync(":memory:");
+    this.controlDb = controlDb;
     this.store = new ControlStore(this.controlDb);
-    this.now = opts?.now ?? Date.now;
-    this.laneSlots = opts?.laneSlots ?? DEFAULT_LANE_SLOTS;
+    this.now = opts.now;
+    this.laneSlots = opts.laneSlots ?? DEFAULT_LANE_SLOTS;
     this.initControlSchema();
-    this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts?.previousLeaseMs });
+    this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts.previousLeaseMs });
     this.machineBindings = new MachineBindings(this.store, this.registry);
     this.machinePresence = new MachinePresence(this.store);
     this.mailbox = new MailboxReadiness(this.controlDb, this.machinePresence);

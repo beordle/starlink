@@ -6,7 +6,7 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
-import type { AddressInfo, Socket } from "node:net";
+import type { Socket } from "node:net";
 
 import {
   ENDPOINT_STREAM_LIMITS,
@@ -14,6 +14,7 @@ import {
   machineConnectPath,
   type EndpointResponseHead,
 } from "@starlink/gateway-contracts";
+import type { Platform } from "@starlink/platform";
 import type { LocalRequestHead } from "@starlink/tunnel-forward/localEndpoint";
 import type { InboundTunnelStream } from "@starlink/tunnel-forward/transport";
 
@@ -35,12 +36,13 @@ const CERT_RELOAD_MS = 60 * 60_000;
 
 const isLoopback = (host: string): boolean => ["127.0.0.1", "::1", "localhost"].includes(host);
 
-export async function startDirectServer(opts: {
+export async function startDirectServer(opts: Pick<Platform, "timers" | "network"> & {
   readonly listen: DirectListenOptions;
   readonly machineId: string;
   readonly onStream: (stream: InboundTunnelStream, head: LocalRequestHead) => void;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
 }): Promise<{ readonly port: number; readonly close: () => Promise<void> }> {
+  const { timers, network } = opts;
   const { host, port, tls } = opts.listen;
   if (!tls && !isLoopback(host)) {
     throw new Error("Direct connections need --tls-cert and --tls-key unless listening on loopback");
@@ -56,15 +58,15 @@ export async function startDirectServer(opts: {
   server.headersTimeout = HEADERS_TIMEOUT_MS;
 
   // 证书会定期更换；为此重启会结束正在执行的命令，所以原地重新读取。
-  const reload =
+  const stopReloading =
     tls &&
-    setInterval(() => {
+    timers.every(CERT_RELOAD_MS, () => {
       try {
         secure!.setSecureContext(loadCertificate(tls));
       } catch (err) {
         opts.onNotice?.({ code: "TLS_CERTIFICATE_RELOAD_FAILED", message: String(err) });
       }
-    }, CERT_RELOAD_MS).unref();
+    });
 
   const sockets = new Set<Socket>();
   server.on("upgrade", (req: http.IncomingMessage, raw, first: Buffer) => {
@@ -72,10 +74,10 @@ export async function startDirectServer(opts: {
     sockets.add(socket);
     socket.on("error", () => {});
     socket.setKeepAlive(true, KEEP_ALIVE_MS);
-    let deadline = setTimeout(() => socket.destroy(), ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS).unref();
+    let cancelDeadline = timers.after(ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS, () => socket.destroy());
     socket.once("close", () => {
       sockets.delete(socket);
-      clearTimeout(deadline);
+      cancelDeadline();
     });
     if (req.url !== machineConnectPath(opts.machineId)) {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", () => socket.destroy());
@@ -92,8 +94,8 @@ export async function startDirectServer(opts: {
       const { status, headers } = answer as EndpointResponseHead;
       const accepted = status === 101;
       if (!accepted) {
-        clearTimeout(deadline);
-        deadline = setTimeout(() => socket.destroy(), REFUSAL_LINGER_MS).unref();
+        cancelDeadline();
+        cancelDeadline = timers.after(REFUSAL_LINGER_MS, () => socket.destroy());
       }
       const lines = Object.entries(headers).flatMap(([name, value]) =>
         (typeof value === "string" ? [value] : value).map((item) => `${name}: ${item}\r\n`),
@@ -107,14 +109,11 @@ export async function startDirectServer(opts: {
     opts.onStream(Object.assign(socket, { head, respond }), head);
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, resolve);
-  });
+  const boundPort = await network.listen(server, { host, port });
   return {
-    port: (server.address() as AddressInfo).port,
+    port: boundPort,
     close: async () => {
-      clearInterval(reload);
+      stopReloading?.();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
       for (const socket of sockets) socket.destroy();

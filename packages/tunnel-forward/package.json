@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",
+    "@starlink/platform": "*",
     "effect": "^4.2.3"
   }
 }

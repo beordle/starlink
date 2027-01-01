@@ -10,7 +10,9 @@
     ".": "./index.ts"
   },
   "dependencies": {
-    "@starlink/gateway-contracts": "*"
+    "@starlink/gateway-contracts": "*",
+    "@starlink/platform": "*",
+    "effect": "^4.2.3"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"

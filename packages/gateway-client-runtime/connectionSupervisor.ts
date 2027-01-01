@@ -3,7 +3,7 @@
  *
  * 只有 supervisor fiber 会拨号、换代和关闭连接；其他代码只能读取已发布的状态，或向它提交请求。
  * supervisor 从不等待使用连接的一方（同步、审批等），所以使用方可以在持有自己的锁时请求连接，
- * 不会形成环路。换代之后要做的事（重新同步）由订阅 `onReplaced` 的一方在自己的 fiber 里完成。
+ * 不会形成环路。换上新连接之后要做的事（重新同步）由订阅 `onInstalled` 的一方在自己的 fiber 里完成。
  *
  * 请求、断线、静默和重试定时器都进入同一个队列，逐个处理；每处理完一个就核对一次状态（`reconcile`）：
  * 没有可用连接而又应当保持连接时，必有一个重试定时器在走。
@@ -100,8 +100,8 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
     report: ReportTransport,
   ) => Effect.Effect<T, ProtocolInvariantError, Scope.Scope>;
   readonly onStateChange: () => void;
-  /** 新连接取代旧连接后同步调用；实现方不得在此阻塞。 */
-  readonly onReplaced: () => void;
+  /** 每条新连接（包括第一条）启用后同步调用一次；实现方不得在此阻塞。 */
+  readonly onInstalled: () => void;
 }): Effect.Effect<ConnectionSupervisor<T>, never, Scope.Scope> =>
   Effect.gen(function* () {
     let lease: Lease<T> | null = null;
@@ -208,9 +208,7 @@ export const makeConnectionSupervisor = <T extends SupervisedTransport>(opts: {
         if (prev) {
           yield* Scope.close(prev.scope, Exit.void);
         }
-        if (next.generation > 1) {
-          opts.onReplaced();
-        }
+        opts.onInstalled();
         return next;
       });
 

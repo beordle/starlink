@@ -32,7 +32,7 @@ interface SpecState {
 }
 
 class World {
-  private readonly gateway = new StatelessAgentGateway(new DatabaseSync(":memory:"));
+  private readonly gateway = new StatelessAgentGateway(new DatabaseSync(":memory:"), { now: Date.now });
   private readonly bindingIds: string[] = [];
   private brains = 0;
   private baseEpoch = 0;
@@ -80,7 +80,7 @@ class World {
           },
         };
       },
-      schedule: (run) => {
+      schedule: (_ms, run) => {
         abandon.add(run);
         return () => abandon.delete(run);
       },

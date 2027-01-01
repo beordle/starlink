@@ -15,7 +15,7 @@ import { PodMemoryBudget } from "@starlink/tunnel-forward";
 import type { InboundTunnelStream, OutboundTunnelStream } from "@starlink/tunnel-forward/transport";
 import {
   makeWebSocketTunnel,
-  type TunnelClock,
+  type TunnelTimers,
   type TunnelSocket,
   type WebSocketTunnelOptions,
 } from "@starlink/tunnel-forward/webSocketTunnel";
@@ -26,6 +26,8 @@ import { checkProperty } from "./support/propertyCheck.ts";
 const WINDOW = 16;
 const SLICE = 3;
 const QUEUE = 8;
+/** 时间不前进。 */
+const frozen: TunnelTimers = { monotonic: () => 0, every: () => () => {} };
 /** 交给读取方之前最多停留多少：额度，加上 Node 流自己的缓冲。 */
 const MAX_UNREAD = WINDOW + WINDOW / 4 + SLICE;
 const DATA = 3;
@@ -230,6 +232,7 @@ test("隧道传输属性：逐字节有序，未读数据不超额度，慢流�
 
             const serviceEnd = makeWebSocketTunnel({
               ...limits,
+              timers: frozen,
               socket: serviceSocket,
               memory: memory.service,
               onMessage: (text) => void messages.push(text),
@@ -249,6 +252,7 @@ test("隧道传输属性：逐字节有序，未读数据不超额度，慢流�
             });
             const callerEnd = makeWebSocketTunnel({
               ...limits,
+              timers: frozen,
               socket: callerSocket,
               memory: memory.caller,
               onMessage: () => check(false, "没有发过的消息"),
@@ -383,15 +387,15 @@ const STALL_MS = 5_000;
 const connectedPair = (onStream: (stream: InboundTunnelStream) => void) => {
   let nowMs = 0;
   const ticks = new Set<() => void>();
-  const clock: TunnelClock = {
-    now: () => nowMs,
+  const timers: TunnelTimers = {
+    monotonic: () => nowMs,
     every: (_ms, run) => {
       ticks.add(run);
       return () => ticks.delete(run);
     },
   };
   const [callerSocket, serviceSocket] = FakeSocket.pair((socket) => setImmediate(() => socket.deliver()));
-  const common = { ...limits, clock, stallTimeoutMs: STALL_MS, onMessage: () => {}, onClosed: () => {} };
+  const common = { ...limits, timers, stallTimeoutMs: STALL_MS, onMessage: () => {}, onClosed: () => {} };
   const service = makeWebSocketTunnel({ ...common, socket: serviceSocket, onStream });
   const caller = makeWebSocketTunnel({ ...common, socket: callerSocket });
   const settle = async (): Promise<void> => {

@@ -5,6 +5,7 @@
  * 账号系统对外只需提供公钥（JWKS），因此更换登录方式不影响它们。
  */
 import * as fs from "node:fs";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import {
   createLocalJWKSet,
@@ -58,13 +59,14 @@ export function makeJwtVerifier<Principal>(
   const keys: JWTVerifyGetKey =
     opts.jwks instanceof URL ? createRemoteJWKSet(opts.jwks) : createLocalJWKSet(opts.jwks);
   return (accessToken) =>
-    Effect.tryPromise({
+    Effect.flatMap(Clock.currentTimeMillis, (nowMs) => Effect.tryPromise({
       try: async () => {
         const { payload } = await jwtVerify(accessToken, keys, {
           issuer: opts.issuer,
           audience: opts.audience,
           algorithms: ALLOWED_ALGORITHMS,
           requiredClaims: ["sub", "exp"],
+          currentDate: new Date(nowMs),
         });
         if (typeof payload.sub !== "string" || payload.sub.length === 0) {
           throw unauthenticated("Access token has no subject");
@@ -81,7 +83,7 @@ export function makeJwtVerifier<Principal>(
             )
           : unauthenticated("Access token is invalid or expired");
       },
-    });
+    }));
 }
 
 export function makeJwtClientAuthenticator(opts: JwtIssuerConfig): ClientAuthenticator {

@@ -8,6 +8,8 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 
+import * as Effect from "effect/Effect";
+
 import { lockHostData, signWithHostKey, type HostKeyStore } from "@starlink/device-identity";
 import {
   AGENT_JWS_TYPE,
@@ -23,6 +25,7 @@ import {
   type MachineToGatewayFrame,
   type SouthProofClaims,
 } from "@starlink/gateway-contracts";
+import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import { bearerTicket, readCodexVersion, verifyMachineTicket } from "@starlink/machine-link";
 import { makeLocalEndpointServer, type LocalRequestHead } from "@starlink/tunnel-forward/localEndpoint";
 import type { InboundTunnelStream } from "@starlink/tunnel-forward/transport";
@@ -76,18 +79,21 @@ export async function startMachineConnector(opts: {
   readonly abandonedAfterMs?: number;
   readonly reconnectDelayMs?: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
+  readonly platform?: PlatformLayer;
   /** 仅供测试替换执行进程，此时不需要 Codex。 */
   readonly executor?: {
     readonly version: string;
     readonly start: (brain: Brain) => Promise<ExecProcess>;
   };
 }): Promise<MachineConnectorHandle> {
+  const platform = opts.platform ?? platformLive;
+  const { timers, network, random } = await Effect.runPromise(Effect.provide(openPlatform, platform));
   const { machineId } = requireMachineIdentity(opts.stateDir);
   const keyStore = opts.keyStore ?? machineKeyStore(opts.stateDir);
   const directUrl = opts.direct && machineDirectOrigin(opts.direct.publicUrl);
   const codexPath = opts.codexPath ?? "codex";
   const executor = opts.executor ?? {
-    version: await readCodexVersion(codexPath),
+    version: await Effect.runPromise(Effect.provide(readCodexVersion(codexPath), platform)),
     start: ({ workspaceDir }: Brain) => startExecServer({ codexPath, machineId, workspaceDir }),
   };
   const unlock = lockHostData(path.join(opts.stateDir, "connector"));
@@ -98,6 +104,7 @@ export async function startMachineConnector(opts: {
   const sessions = new BrainSessions({
     start: executor.start,
     abandonedAfterMs: opts.abandonedAfterMs,
+    schedule: timers.after,
   });
   let ticketKey: AgentPublicJwk | null = null;
   /** 网关时钟减去本机单调时钟。 */
@@ -107,14 +114,14 @@ export async function startMachineConnector(opts: {
   let closing = false;
   let credentialRejected = false;
   let failures = 0;
-  let reconnectTimer: NodeJS.Timeout | null = null;
+  let cancelReconnect = (): void => {};
 
   const admit = async (stream: InboundTunnelStream, head: LocalRequestHead): Promise<void> => {
     if (!ticketKey) throw new Error("Not connected");
     const brain = await verifyMachineTicket(bearerTicket(head.headers["authorization"]), {
       publicKey: ticketKey,
       machineId,
-      nowMs: performance.now() + gatewayClockOffsetMs,
+      nowMs: timers.monotonic() + gatewayClockOffsetMs,
     });
     const peerVersion = String(head.headers[CODEX_VERSION_HEADER] ?? "unknown");
     if (peerVersion !== executor.version) {
@@ -128,7 +135,7 @@ export async function startMachineConnector(opts: {
     if (stream.destroyed) return release();
     stream.once("close", release);
     const { [CODEX_VERSION_HEADER]: _, ...headers } = head.headers;
-    makeLocalEndpointServer(process.origin)(stream, {
+    makeLocalEndpointServer(process.origin, network)(stream, {
       ...head,
       path: "/",
       headers: { ...headers, authorization: process.authorization },
@@ -162,18 +169,17 @@ export async function startMachineConnector(opts: {
   const scheduleReconnect = (): void => {
     const base = Math.min(MAX_RECONNECT_DELAY_MS, (opts.reconnectDelayMs ?? 500) * 2 ** failures);
     failures = Math.min(failures + 1, 16);
-    reconnectTimer = setTimeout(connect, base * (0.5 + Math.random() / 2));
+    cancelReconnect = timers.after(base * (0.5 + random() / 2), connect);
   };
 
   const connect = (): void => {
-    reconnectTimer = null;
     const ws = new WebSocket(
       `${audience.replace(/^http/, "ws")}/southbound/machine?machineId=${encodeURIComponent(machineId)}`,
-      { handshakeTimeout: HANDSHAKE_TIMEOUT_MS, maxPayload: MAX_FRAME_BYTES },
+      { agent: network.agent, maxPayload: MAX_FRAME_BYTES },
     );
     current = ws;
-    const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
-    let stableTimer: NodeJS.Timeout | undefined;
+    const cancelTimeout = timers.after(HANDSHAKE_TIMEOUT_MS, () => ws.terminate());
+    let cancelStable = (): void => {};
 
     const answer = async (nonce: string): Promise<void> => {
       const key = keyStore.load().active;
@@ -204,16 +210,16 @@ export async function startMachineConnector(opts: {
         return;
       }
       if (frame.type !== "MACHINE_WELCOME") return;
-      clearTimeout(handshakeTimer);
+      cancelTimeout();
       ws.off("message", onHandshake);
       ticketKey = frame.ticketKey;
-      gatewayClockOffsetMs = frame.serverNowMs - performance.now();
+      gatewayClockOffsetMs = frame.serverNowMs - timers.monotonic();
       sessions.applyAccess(frame.access);
       isOnline = true;
-      stableTimer = setTimeout(() => (failures = 0), STABLE_AFTER_MS);
-      stableTimer.unref();
+      cancelStable = timers.after(STABLE_AFTER_MS, () => (failures = 0));
       makeWebSocketTunnel({
         socket: ws,
+        timers,
         maxStreams: MAX_BRAIN_STREAMS,
         onMessage,
         onStream: (stream) => serve(stream, stream.head as LocalRequestHead),
@@ -223,8 +229,8 @@ export async function startMachineConnector(opts: {
     ws.on("message", onHandshake);
     ws.on("error", () => {});
     ws.once("close", (code, reason) => {
-      clearTimeout(handshakeTimer);
-      clearTimeout(stableTimer);
+      cancelTimeout();
+      cancelStable();
       if (current !== ws) return;
       isOnline = false;
       if (code === WS_CLOSE_CREDENTIAL_REJECTED) {
@@ -242,6 +248,8 @@ export async function startMachineConnector(opts: {
   const direct = opts.direct
     ? await startDirectServer({
         listen: opts.direct,
+        timers,
+        network,
         machineId,
         onStream: serve,
         onNotice: opts.onNotice,
@@ -260,7 +268,7 @@ export async function startMachineConnector(opts: {
     sessions,
     close: async () => {
       closing = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      cancelReconnect();
       const ws = current;
       if (ws && ws.readyState !== ws.CLOSED) {
         const closed = new Promise((resolve) => ws.once("close", resolve));

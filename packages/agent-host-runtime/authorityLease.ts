@@ -22,10 +22,9 @@ export class AuthorityLease {
   private startedAt: Instant | null = null;
   private abandoned = false;
 
-  constructor(opts: { readonly leaseMs?: number; readonly clock?: () => Instant } = {}) {
+  constructor(opts: { readonly leaseMs?: number; readonly clock: () => Instant }) {
     this.leaseMs = opts.leaseMs ?? AUTHORITY_LEASE_MS;
-    this.clock =
-      opts.clock ?? (() => ({ monotonicMs: performance.now(), wallMs: Date.now() }));
+    this.clock = opts.clock;
   }
 
   now(): Instant {

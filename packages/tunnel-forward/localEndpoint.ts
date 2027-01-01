@@ -13,6 +13,8 @@ import {
   type EndpointRequestHead,
   type EndpointResponseHead,
 } from "@starlink/gateway-contracts";
+import type { Platform } from "@starlink/platform";
+
 import type { InboundTunnelStream } from "./transport.ts";
 
 /** 转给本机服务时用到的部分；流从哪条隧道来与此无关。 */
@@ -27,7 +29,10 @@ export function parseEndpointOrigin(raw: string): URL {
   return url;
 }
 
-export const makeLocalEndpointServer = (origin: URL): EndpointServer => (stream, head) => {
+export const makeLocalEndpointServer = (
+  origin: URL,
+  network: Platform["network"],
+): EndpointServer => (stream, head) => {
   const upstream = http.request(origin, {
     method: head.method,
     path: head.path,
@@ -38,7 +43,7 @@ export const makeLocalEndpointServer = (origin: URL): EndpointServer => (stream,
       ...(head.upgrade ? { upgrade: "websocket" } : {}),
     },
     // 用完由本端关闭，不复用：本机建连很便宜，而复用会撞上服务恰好关闭空闲连接。
-    agent: false,
+    agent: network.agent ?? false,
   });
   stream.once("close", () => upstream.destroy());
 

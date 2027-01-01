@@ -180,7 +180,7 @@ test("supervisor 属性：任意交错下请求都有结果，连接不泄漏，
             const scope = yield* Scope.make();
             let closed = false;
             let released = false;
-            let replaced = 0;
+            let installed = 0;
             let lastGeneration = 0;
             const pending = new Set<string>();
             let requests = 0;
@@ -214,8 +214,8 @@ test("supervisor 属性：任意交错下请求都有结果，连接不泄漏，
                   lastGeneration = generation;
                 }
               },
-              onReplaced: () => {
-                replaced += 1;
+              onInstalled: () => {
+                installed += 1;
               },
             }).pipe(Scope.provide(scope), Random.withSeed(plan.seed));
 
@@ -307,8 +307,8 @@ test("supervisor 属性：任意交错下请求都有结果，连接不泄漏，
                 assert.equal(phase, "connected", "前台且凭证有效时必须自动重连");
               }
               // 刚换上就断开的连接不会被发布，但换代确实发生过，所以通知次数可以更多。
-              assert.ok(replaced >= lastGeneration - 1, "已发布的每次换代都要通知");
-              assert.ok(replaced <= Math.max(0, network.dialCount() - 1), "没有换代就不通知");
+              assert.ok(installed >= lastGeneration, "每条已发布的连接都要通知");
+              assert.ok(installed <= network.dialCount(), "没有新连接就不通知");
             }
             assert.deepEqual(
               network.openIds(),

@@ -17,6 +17,8 @@ import {
   type EnrollmentStatus,
 } from "@starlink/gateway-contracts";
 
+import { livePlatform, type Platform } from "@starlink/platform";
+
 import { gatewayRequest } from "./gatewayHttp.ts";
 import {
   generateHostKey,
@@ -24,8 +26,6 @@ import {
   type HostKeyStore,
   type PendingEnrollment,
 } from "./keyStore.ts";
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface EnrollmentPrompt {
   readonly userCode: string;
@@ -43,6 +43,7 @@ export interface PairingOptions {
   readonly confirmAccount?: (accountLabel: string) => Promise<boolean>;
   readonly onPrompt: (prompt: EnrollmentPrompt) => void;
   readonly pollIntervalMs?: number;
+  readonly platform?: Platform;
 }
 
 /** 可重复调用：未完成的登记会接着进行。 */
@@ -58,7 +59,8 @@ export async function pairWithGateway(
     readonly saveIdentity: (enrolled: EnrolledAgent, pending: PendingEnrollment) => void;
   },
 ): Promise<EnrolledAgent> {
-  const { keyStore, confirmAccount } = opts;
+  const { keyStore, confirmAccount, platform = livePlatform } = opts;
+  const { timers } = platform;
   if (opts.expectAccountId === undefined && !confirmAccount) {
     throw new ProtocolInvariantError(
       "ACCOUNT_CONFIRMATION_REQUIRED",
@@ -79,7 +81,7 @@ export async function pairWithGateway(
   const expectedAccountId = opts.expectAccountId ?? owner;
 
   const begin = async (): Promise<PendingEnrollment> => {
-    const nowMs = Date.now();
+    const nowMs = timers.now();
     const key = await generateHostKey(nowMs);
     const claims: EnrollmentRequestClaims = {
       aud: audience,
@@ -88,7 +90,7 @@ export async function pairWithGateway(
       displayName: opts.displayName ?? os.hostname(),
       platform: `${os.type()} ${os.release()}`,
     };
-    const created = await gatewayRequest<EnrollmentCreated>(base, {
+    const created = await gatewayRequest<EnrollmentCreated>(platform, base, {
       request: await signWithHostKey(key, AGENT_JWS_TYPE.enrollmentRequest, "jwk", claims),
     });
     const pending: PendingEnrollment = {
@@ -105,11 +107,11 @@ export async function pairWithGateway(
   };
 
   const status = (p: PendingEnrollment): Promise<EnrollmentStatus> =>
-    gatewayRequest<EnrollmentStatus>(`${base}/${p.enrollmentId}`);
+    gatewayRequest<EnrollmentStatus>(platform, `${base}/${p.enrollmentId}`);
 
   const resume = async (): Promise<PendingEnrollment | null> => {
     const saved = keyStore.load().pendingEnrollment;
-    if (!saved || saved.audience !== audience || Date.now() >= saved.expiresAtMs) return null;
+    if (!saved || saved.audience !== audience || timers.now() >= saved.expiresAtMs) return null;
     try {
       await status(saved);
       return saved;
@@ -149,7 +151,7 @@ export async function pairWithGateway(
           enrollmentId: pending.enrollmentId,
           expectedAccountId,
         };
-        enrolled = await gatewayRequest<EnrolledAgent>(`${base}/${pending.enrollmentId}/confirm`, {
+        enrolled = await gatewayRequest<EnrolledAgent>(platform, `${base}/${pending.enrollmentId}/confirm`, {
           request: await signWithHostKey(pending.key, AGENT_JWS_TYPE.enrollmentConfirm, "kid", claims),
         });
         break;
@@ -160,10 +162,10 @@ export async function pairWithGateway(
         throw err;
       }
     }
-    if (Date.now() >= pending.expiresAtMs) {
+    if (timers.now() >= pending.expiresAtMs) {
       abandon("ENROLLMENT_EXPIRED", "Pairing was not completed in time");
     }
-    await sleep(opts.pollIntervalMs ?? pending.pollIntervalMs);
+    await timers.sleep(opts.pollIntervalMs ?? pending.pollIntervalMs);
   }
 
   // 先写身份再切换密钥：中间崩溃时 pendingEnrollment 仍在，重新运行即可补完。

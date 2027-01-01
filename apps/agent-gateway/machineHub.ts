@@ -20,6 +20,7 @@ import {
 import { bearerTicket, verifyMachineTicket, type MachineTicketSigner } from "@starlink/machine-link";
 import type { PodMemoryBudget } from "@starlink/tunnel-forward";
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
+import type { Timers } from "@starlink/platform";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 
 import type { AgentRegistry, CredentialEnded } from "./agentRegistry.ts";
@@ -50,6 +51,7 @@ export class MachineHub {
   private readonly onAgentUnblocked: (agentId: string) => void;
   private readonly signer: MachineTicketSigner;
   private readonly memory: PodMemoryBudget;
+  private readonly timers: Timers;
   private readonly sessions = new Map<string, MachineSession>();
 
   constructor(deps: {
@@ -60,6 +62,7 @@ export class MachineHub {
     readonly onAgentUnblocked: (agentId: string) => void;
     readonly signer: MachineTicketSigner;
     readonly memory: PodMemoryBudget;
+    readonly timers: Timers;
   }) {
     this.registry = deps.registry;
     this.bindings = deps.bindings;
@@ -67,6 +70,7 @@ export class MachineHub {
     this.onAgentUnblocked = deps.onAgentUnblocked;
     this.signer = deps.signer;
     this.memory = deps.memory;
+    this.timers = deps.timers;
     this.bindings.setOnChanged(({ agentId, machineId }) => {
       this.syncAccess(machineId);
       this.onAgentUnblocked(agentId);
@@ -82,14 +86,14 @@ export class MachineHub {
       hello.directUrl === undefined ? undefined : machineDirectOrigin(hello.directUrl);
     const machineId = identity.agentId;
     const { connectionGeneration } = this.registry.openConnection(identity);
-    this.presence.keepOnline([{ machineId, connectionGeneration }], Date.now());
+    this.presence.keepOnline([{ machineId, connectionGeneration }], this.timers.now());
     const previous = this.sessions.get(machineId);
     const access = this.bindings.accessFor(machineId);
     const send = (frame: GatewayToMachineFrame): void => ws.send(JSON.stringify(frame));
     send({
       type: "MACHINE_WELCOME",
       ticketKey: this.signer.publicKey,
-      serverNowMs: Date.now(),
+      serverNowMs: this.timers.now(),
       access,
     });
     const session: MachineSession = {
@@ -100,6 +104,7 @@ export class MachineHub {
       tunnel: makeWebSocketTunnel({
         socket: ws,
         memory: this.memory,
+        timers: this.timers,
         onMessage: () => {},
         onClosed: () => {
           if (this.sessions.get(machineId) === session) this.forget(session);
@@ -141,7 +146,7 @@ export class MachineHub {
         workspaceDir,
         authorityEpoch: connection.authorityEpoch,
       },
-      Date.now(),
+      this.timers.now(),
     );
     return { ticket, machineId, workspaceDir, directUrl: this.sessions.get(machineId)?.directUrl };
   }
@@ -150,7 +155,7 @@ export class MachineHub {
     return verifyMachineTicket(bearerTicket(authorization), {
       publicKey: this.signer.publicKey,
       machineId,
-      nowMs: Date.now(),
+      nowMs: this.timers.now(),
     });
   }
 
@@ -186,7 +191,7 @@ export class MachineHub {
         this.drop(session, interrupted("STALE_CONNECTION_GENERATION", "Machine connected elsewhere"));
       }
     }
-    this.presence.keepOnline([...this.sessions.values()], Date.now());
+    this.presence.keepOnline([...this.sessions.values()], this.timers.now());
   }
 
   /** 让出全部连接。执行进程留在机器上，大脑重新连上之后接着用。 */

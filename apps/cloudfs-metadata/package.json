@@ -6,5 +6,9 @@
   "exports": {
     ".": "./index.ts",
     "./sessionToken": "./sessionToken.ts"
+  },
+  "dependencies": {
+    "@starlink/platform": "*",
+    "effect": "^4.2.3"
   }
 }

@@ -52,7 +52,7 @@ const stop: MailboxCommand = {
 
 const setUp = async () => {
   const clock = { nowMs: 1_000 };
-  const ledger = new StatelessAgentGateway(undefined, { now: () => clock.nowMs });
+  const ledger = new StatelessAgentGateway(new DatabaseSync(":memory:"), { now: () => clock.nowMs });
   const { cloudAgents, registry, machineBindings, machinePresence } = ledger;
   cloudAgents.create(
     { agentId: "cloud", accountId: ACCOUNT, displayName: "x", orchestratorId: "o" },
@@ -176,9 +176,9 @@ test("只采信当前连接报告的忙闲；内容没变的重复报告不重�
 test("控制库从 414 升级后可以使用；重复创建会补上编排方", () => {
   const db = new DatabaseSync(":memory:");
   const input = { agentId: "cloud", accountId: ACCOUNT, displayName: "x", orchestratorId: "o" };
-  new StatelessAgentGateway(db).cloudAgents.create(input, 0);
+  new StatelessAgentGateway(db, { now: Date.now }).cloudAgents.create(input, 0);
   db.exec("DROP TABLE cloud_agents; DROP TABLE machine_presence; PRAGMA user_version = 414;");
-  const { cloudAgents } = new StatelessAgentGateway(db);
+  const { cloudAgents } = new StatelessAgentGateway(db, { now: Date.now });
   assert.deepEqual(cloudAgents.list("o", 0).agents, []);
   cloudAgents.create(input, 0);
   assert.equal(cloudAgents.list("o", 0).agents.length, 1);

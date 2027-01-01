@@ -7,8 +7,7 @@
 import { randomBytes } from "node:crypto";
 import * as http from "node:http";
 import * as https from "node:https";
-import type { AddressInfo, Socket } from "node:net";
-import { setTimeout as sleep } from "node:timers/promises";
+import type { Socket } from "node:net";
 
 import {
   CODEX_VERSION_HEADER,
@@ -19,6 +18,7 @@ import {
   type EndpointHeaders,
   type MachineTicketGrant,
 } from "@starlink/gateway-contracts";
+import type { Platform } from "@starlink/platform";
 
 /** 直连多久没有建立就改走中转；建立之后，等答复的时间与中转相同。 */
 const DIRECT_CONNECT_TIMEOUT_MS = 1_000;
@@ -37,6 +37,7 @@ export interface EngineEndpoint {
 }
 
 export async function startEngineEndpoint(opts: {
+  readonly platform: Platform;
   readonly gatewayUrl: string;
   readonly codexVersion: string;
   readonly requestTicket: () => Promise<MachineTicketGrant>;
@@ -48,6 +49,7 @@ export async function startEngineEndpoint(opts: {
     readonly directFailure?: string;
   }) => void;
 }): Promise<EngineEndpoint> {
+  const { timers, network } = opts.platform;
   const relay = gatewayAudience(opts.gatewayUrl);
   const path = `/${randomBytes(24).toString("base64url")}`;
   const sockets = new Set<Socket>();
@@ -73,7 +75,7 @@ export async function startEngineEndpoint(opts: {
     signal: AbortSignal,
   ): Promise<Upgraded> => {
     const dialAt = (origin: string, connectTimeoutMs: number): Promise<Upgraded> =>
-      dial(new URL(machineConnectPath(machineId), origin), {
+      dial(opts.platform, new URL(machineConnectPath(machineId), origin), {
         headers: { ...headers, authorization: `Bearer ${ticket}` },
         connectTimeoutMs,
         signal,
@@ -109,7 +111,7 @@ export async function startEngineEndpoint(opts: {
     engine.once("close", () => abandoned.abort());
     if (failures > 1) {
       const delayMs = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10));
-      await sleep(delayMs, undefined, { ref: false, signal: abandoned.signal });
+      await timers.sleep(delayMs, abandoned.signal);
     }
     const grant = await opts.requestTicket();
     abandoned.signal.throwIfAborted();
@@ -164,12 +166,9 @@ export async function startEngineEndpoint(opts: {
       refuse(engine, new Unreachable(503, code, err instanceof Error ? err.message : String(err)));
     });
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
+  const port = await network.listen(server, { host: "127.0.0.1", port: 0 });
   return {
-    url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}${path}`,
+    url: `ws://127.0.0.1:${port}${path}`,
     close: async () => {
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       for (const socket of sockets) socket.destroy();
@@ -198,6 +197,7 @@ interface Upgraded {
 
 /** 请求升级为 WebSocket；没有升级成功时以 `Unreachable` 拒绝。 */
 const dial = (
+  { timers, network }: Platform,
   url: URL,
   opts: {
     readonly headers: http.OutgoingHttpHeaders;
@@ -208,21 +208,21 @@ const dial = (
   new Promise((resolve, reject) => {
     const secure = url.protocol === "https:";
     const upstream = (secure ? https : http).request(url, {
-      agent: false,
+      agent: network.agent ?? false,
       signal: opts.signal,
       headers: { ...opts.headers, connection: "Upgrade", upgrade: "websocket" },
     });
     const giveUpAfter = (ms: number) =>
-      setTimeout(() => upstream.destroy(new Error("Timed out connecting to the machine")), ms);
-    let timer = giveUpAfter(opts.connectTimeoutMs);
+      timers.after(ms, () => upstream.destroy(new Error("Timed out connecting to the machine")));
+    let cancelTimeout = giveUpAfter(opts.connectTimeoutMs);
     upstream.once("socket", (socket) =>
       socket.once(secure ? "secureConnect" : "connect", () => {
-        clearTimeout(timer);
-        timer = giveUpAfter(RESPONSE_TIMEOUT_MS);
+        cancelTimeout();
+        cancelTimeout = giveUpAfter(RESPONSE_TIMEOUT_MS);
       }),
     );
     upstream.on("error", (err) => {
-      clearTimeout(timer);
+      cancelTimeout();
       reject(new Unreachable(502, "MACHINE_UNREACHABLE", err.message));
     });
     upstream.once("response", (res) => {
@@ -233,13 +233,13 @@ const dial = (
         if (body.length < MAX_ERROR_BYTES) body += chunk;
       });
       res.once("close", () => {
-        clearTimeout(timer);
+        cancelTimeout();
         const { code = "MACHINE_REFUSED", message = `Answered ${res.statusCode}` } = parseReason(body);
         reject(new Unreachable(res.statusCode ?? 502, code, message));
       });
     });
     upstream.once("upgrade", (res, socket, first) => {
-      clearTimeout(timer);
+      cancelTimeout();
       const machine = socket as Socket;
       machine.on("error", () => {});
       resolve({ machine, headers: forwardableHeaders(res.headers, () => true), first });

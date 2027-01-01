@@ -28,6 +28,7 @@ import {
   type ScopedNorthboundTransport,
 } from "@starlink/gateway-client-runtime";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
+import { platformLive } from "@starlink/platform";
 
 interface FakeSocket {
   readonly id: number;
@@ -79,12 +80,12 @@ test("supervisor: 并发请求共用一次拨号，断线后换代并只通知�
   runWithTestClock(
     Effect.gen(function* () {
       const dialer = fakeDialer(() => Effect.sleep("20 millis"));
-      let replaced = 0;
+      let installed = 0;
       const supervisor = yield* makeConnectionSupervisor({
         dial: dialer.dial,
         onStateChange: () => {},
-        onReplaced: () => {
-          replaced += 1;
+        onInstalled: () => {
+          installed += 1;
         },
       });
       const acquireTen = Effect.all(
@@ -95,13 +96,13 @@ test("supervisor: 并发请求共用一次拨号，断线后换代并只通知�
       const first = yield* Effect.forkChild(acquireTen);
       yield* advance("20 millis");
       assert.deepEqual(new Set((yield* Fiber.join(first)).map((s) => s.id)), new Set([1]));
-      assert.equal(replaced, 0);
+      assert.equal(installed, 1);
 
       dialer.sockets[0]!.drop();
       const second = yield* Effect.forkChild(acquireTen);
       yield* advance("20 millis");
       assert.deepEqual(new Set((yield* Fiber.join(second)).map((s) => s.id)), new Set([2]));
-      assert.equal(replaced, 1);
+      assert.equal(installed, 2);
       assert.equal(supervisor.state().generation, 2);
     }),
   ));
@@ -119,7 +120,7 @@ test("supervisor: 拨号失败或超时后回到 disconnected，下一次请求�
       const supervisor = yield* makeConnectionSupervisor({
         dial: dialer.dial,
         onStateChange: () => {},
-        onReplaced: () => {},
+        onInstalled: () => {},
       });
       assert.equal((yield* Effect.flip(supervisor.acquire)).code, "WS_UPGRADE_FAILED");
       assert.equal(supervisor.state().phase, "disconnected");
@@ -150,7 +151,7 @@ test("supervisor: 竞速拨号失败时保留现有连接，且竞速期间普�
       const supervisor = yield* makeConnectionSupervisor({
         dial: dialer.dial,
         onStateChange: () => {},
-        onReplaced: () => {},
+        onInstalled: () => {},
       });
       yield* supervisor.acquire;
       const race = yield* Effect.forkChild(Effect.flip(supervisor.resumeForeground));
@@ -171,7 +172,7 @@ test("supervisor: 竞速期间旧连接断开、拨号又失败时，如实回�
       const supervisor = yield* makeConnectionSupervisor({
         dial: dialer.dial,
         onStateChange: () => {},
-        onReplaced: () => {},
+        onInstalled: () => {},
       });
       yield* supervisor.acquire;
       const race = yield* Effect.forkChild(Effect.flip(supervisor.resumeForeground));
@@ -192,7 +193,7 @@ test("supervisor: 关闭时等待中的请求立即失败，连接被释放", as
           const supervisor = yield* makeConnectionSupervisor({
             dial: dialer.dial,
             onStateChange: () => {},
-            onReplaced: () => {},
+            onInstalled: () => {},
           });
           yield* supervisor.acquire;
           dialer.sockets[0]!.drop();
@@ -221,7 +222,7 @@ const connectedSupervisor = (
     const supervisor = yield* makeConnectionSupervisor({
       dial: dialer.dial,
       onStateChange: () => phases.push(supervisor.state().phase),
-      onReplaced: () => {},
+      onInstalled: () => {},
     });
     yield* supervisor.acquire;
     return { dialer, supervisor, phases, drop: () => dialer.sockets.at(-1)!.drop() };
@@ -320,7 +321,7 @@ test("supervisor: 请求迟迟没有下行帧时探活，有应答则保留，�
           return dialer.dial(send);
         },
         onStateChange: () => {},
-        onReplaced: () => {},
+        onInstalled: () => {},
       });
       yield* supervisor.acquire;
       report("unanswered");
@@ -453,7 +454,7 @@ test("真实驱动：升级握手迟迟没有应答时，拨号按时失败，�
                 accountId: "acc-1",
                 deviceId: "dev-1",
                 platform: "ios",
-              }),
+              }).pipe(Layer.provide(platformLive)),
             ),
           ),
         ),

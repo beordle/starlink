@@ -137,6 +137,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
       // 2. Full cancellation test: all 10 callers time out before dial finishes -> 0 retained idle handle!
       const slowGate = yield* Deferred.make<void>();
       const pool2 = new OnDemandForwardPool<{ readonly id: string }>({
+        rng: () => 0.5,
         backoff,
         dial: (ep) =>
           Effect.gen(function* () {
@@ -169,7 +170,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     await Effect.runPromise(
       Effect.gen(function* () {
         const pool = new OnDemandForwardPool<{ readonly id: number }>({
-          backoff: new TunnelBackoffController(),
+          backoff: new TunnelBackoffController({ rng: () => 0.5 }),
           idleBaseMs: 60_000,
           rng: () => 0.5,
           dial: (id) =>
@@ -198,7 +199,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     await Effect.runPromise(
       Effect.gen(function* () {
         const pool = new OnDemandForwardPool<{ readonly id: number }>({
-          backoff: new TunnelBackoffController(),
+          backoff: new TunnelBackoffController({ rng: () => 0.5 }),
           idleBaseMs: 60_000,
           rng: () => 0.5,
           dial: (id) => Effect.acquireRelease(Effect.succeed({ id }), () => Effect.sync(() => (closed += 1))),
@@ -501,7 +502,7 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
 
     // Verify 1,000 Ping/Pong heartbeats cause ZERO Redis writes:
     const writesBeforePings = dir.redisWriteCount;
-    const hb = new BidirectionalHeartbeatMonitor();
+    const hb = new BidirectionalHeartbeatMonitor({ rng: () => 0.5 });
     for (let i = 0; i < 1_000; i++) {
       const p = hb.stepProbeTick();
       assert.equal(p.status, "send_ping");

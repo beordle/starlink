@@ -7,6 +7,8 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
+import * as Effect from "effect/Effect";
+
 import {
   AGENT_JWS_TYPE,
   ProtocolInvariantError,
@@ -21,6 +23,8 @@ import {
   signWithHostKey,
   type HostKeyStore,
 } from "@starlink/device-identity";
+
+import { openPlatform, platformLive, type Platform } from "@starlink/platform";
 
 import { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 import { startAgentHostDaemon, type AgentHostDaemonHandle } from "./index.ts";
@@ -54,6 +58,7 @@ export async function redeemLaunchGrant(opts: {
   readonly dbPath: string;
   readonly keyStore: HostKeyStore;
   readonly launchGrant: string;
+  readonly platform: Platform;
 }): Promise<void> {
   // 先占用数据再兑换：上一个进程还没退出时，不应让它的凭证失效。
   const unlockData = lockHostData(opts.dbPath);
@@ -65,7 +70,7 @@ export async function redeemLaunchGrant(opts: {
 }
 
 async function redeemWithDataLocked(opts: Parameters<typeof redeemLaunchGrant>[0]): Promise<void> {
-  const { keyStore } = opts;
+  const { keyStore, platform } = opts;
   const grantHash = hashOf(opts.launchGrant);
   const saved = keyStore.load();
   // 实例内仅宿主机进程重启：密钥仍在 tmpfs，直接继续使用。
@@ -73,11 +78,11 @@ async function redeemWithDataLocked(opts: Parameters<typeof redeemLaunchGrant>[0
 
   let pending = saved.pendingLaunch;
   if (pending?.grantHash !== grantHash) {
-    pending = { key: await generateHostKey(Date.now()), grantHash };
+    pending = { key: await generateHostKey(platform.timers.now()), grantHash };
     keyStore.update({ pendingLaunch: pending });
   }
   const audience = gatewayAudience(opts.gatewayUrl);
-  const redeemed = await gatewayRequest<LaunchRedeemed>(`${audience}/v1/agent-launches/redeem`, {
+  const redeemed = await gatewayRequest<LaunchRedeemed>(platform, `${audience}/v1/agent-launches/redeem`, {
     request: await signWithHostKey(pending.key, AGENT_JWS_TYPE.launchRedeem, "jwk", {
       aud: audience,
       launchGrant: opts.launchGrant,
@@ -114,6 +119,7 @@ async function redeemWithDataLocked(opts: Parameters<typeof redeemLaunchGrant>[0
 
 export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
   const retryIntervalMs = opts.retryIntervalMs ?? 2_000;
+  const platform = Effect.runSync(Effect.provide(openPlatform, opts.platform ?? platformLive));
   let daemon: AgentHostDaemonHandle | null = null;
   let closing = false;
   /** 这份授权的那次运行已经结束，不能再用它重新开始。 */
@@ -123,15 +129,15 @@ export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
 
   const pause = (ms: number): Promise<void> =>
     new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
+      const cancel = platform.timers.after(ms, resolve);
       wake = () => {
-        clearTimeout(timer);
+        cancel();
         resolve();
       };
     });
 
   const runOnce = async (grant: string): Promise<void> => {
-    await redeemLaunchGrant({ ...opts, launchGrant: grant });
+    await redeemLaunchGrant({ ...opts, platform, launchGrant: grant });
     if (closing) return;
     const { promise: ended, resolve: end } = Promise.withResolvers<void>();
     const running = await startAgentHostDaemon({

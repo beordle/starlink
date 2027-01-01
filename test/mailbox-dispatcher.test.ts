@@ -38,7 +38,7 @@ const setupWith = (opts: { readonly laneSlots?: MailboxLaneSlots } = {}) => Effe
   // 账本与派发器共用一个随 TestClock 前进的时钟，租约到期才能被真实地重演。
   let nowMs = 1_000;
   const now = () => nowMs;
-  const ledger = new StatelessAgentGateway(undefined, { now, ...opts });
+  const ledger = new StatelessAgentGateway(new DatabaseSync(":memory:"), { now, ...opts });
   registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
   let connection: ReturnType<StatelessAgentGateway["connectAgent"]> | null = null;
   const consumed: ConsumeCommandRequest[] = [];
@@ -400,7 +400,7 @@ test("撤回同会话的前序后，后序立即就绪", () =>
 
 test("T138：两个网关进程共用账本时，序号唯一、同会话至多一条在途、不重复认领", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "amg-t138-"));
-  const open = () => new StatelessAgentGateway(new DatabaseSync(path.join(dir, "gw.sqlite")));
+  const open = () => new StatelessAgentGateway(new DatabaseSync(path.join(dir, "gw.sqlite")), { now: Date.now });
   const pods = [open(), open()];
   registerTestAgent(pods[0]!, { agentId: AGENT, accountId: ACCOUNT });
   try {
@@ -437,7 +437,7 @@ test("T138：两个网关进程共用账本时，序号唯一、同会话至多�
 
 test("T144：只有路由列、没有正文时，认领顺序与明文时一致", () => {
   const claimOrder = (opaque: boolean) => {
-    const ledger = new StatelessAgentGateway();
+    const ledger = new StatelessAgentGateway(new DatabaseSync(":memory:"), { now: Date.now });
     registerTestAgent(ledger, { agentId: AGENT, accountId: ACCOUNT });
     const commands: MailboxCommand[] = [
       createConversation("cv-1"),
@@ -498,7 +498,7 @@ test("旧版账本升级后，存量指令仍按“先提交、后停止”派�
   [submitTurn("cv", "r"), stop("cv", "r"), stop("cv", "r0")].forEach((command, i) =>
     insert.run(AGENT, i + 1, ACCOUNT, `c${i}`, command.kind, JSON.stringify(command)),
   );
-  const ledger = new StatelessAgentGateway(db);
+  const ledger = new StatelessAgentGateway(db, { now: Date.now });
   const connect = () => connectTestAgent(ledger, { agentId: AGENT, eventLogId: "log-1" });
   // 旧的归属是自报的，重新配对之前不可用；配对之后存量指令仍在。
   assert.throws(() => ledger.registry.requireUsable(ACCOUNT, AGENT), { code: "CREDENTIAL_REVOKED" });

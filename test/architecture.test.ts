@@ -75,3 +75,36 @@ test("库不依赖应用，契约包没有任何依赖", () => {
   assert.ok(contracts);
   assert.equal(contracts.declared.size, 0);
 });
+
+/** 真正接触操作系统的地方。全 mock 的世界用替身整个换掉它们，所以里面可以直接用系统的时钟与进程。 */
+const OS_BOUNDARY = [
+  /^packages\/platform\//, // 唯一的实现
+  /^packages\/gateway-testkit\//, // 测试用的子进程与替身
+  /^apps\/simulation\//, // 以上各项的替身
+  /^apps\/[^/]+\/bin\.ts$/,
+  /^apps\/vmia-node\/(brainHost|cgroup|firewall)\.ts$/, // 实现 `BrainRunner`
+  /^apps\/machine-connector\/execServer\.ts$/, // `executor` 的默认实现
+  /^packages\/agent-host-runtime\/realAcpProvider\.ts$/, // `customProvider` 的一种
+];
+const DIRECT_ACCESS: readonly (readonly [RegExp, string])[] = [
+  [/\bDate\.now\b|\bnew Date\(\)|\bperformance\.now\b/, "timers.now / timers.monotonic 或 Effect Clock"],
+  [/\bset(Timeout|Interval)\(|timers\/promises|AbortSignal\.timeout/, "timers 或 Effect.sleep"],
+  [/\.setIssuedAt\(\)|\.setExpirationTime\(["'`]/, "用 Clock 的时间签发"],
+  [/\bMath\.random\b/, "platform.random"],
+  [/(?<![.\w])fetch\(|(?<!network)\.listen\(/, "network"],
+  [/\bnew WebSocket\((?![^;]*\bagent: network\.agent\b)/, "带上 network.agent"],
+  [/node:child_process|ManagedRuntime\.make\(Layer\.empty\)/, "platform 提供的服务"],
+];
+
+test("时间、随机数、网络与子进程只经 @starlink/platform 取得", () => {
+  for (const pkg of [...libraries, ...apps]) {
+    for (const file of sourceFiles(pkg.dir)) {
+      const name = path.relative(ROOT, file);
+      if (OS_BOUNDARY.some((pattern) => pattern.test(name))) continue;
+      const code = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+      for (const [pattern, instead] of DIRECT_ACCESS) {
+        assert.doesNotMatch(code, pattern, `${name} 应改用：${instead}`);
+      }
+    }
+  }
+});
