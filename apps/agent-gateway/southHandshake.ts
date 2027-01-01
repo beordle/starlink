@@ -19,6 +19,7 @@ import {
 } from "@starlink/gateway-contracts";
 
 import type { Timers } from "@starlink/platform";
+import { decodeSouthHelloEnvelope } from "@starlink/platform/wireSchemas";
 import type { AgentRegistry } from "./agentRegistry.ts";
 import { claimedCredentialId, invalidProof, verifyAgentJws } from "./agentSignatures.ts";
 
@@ -101,24 +102,24 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
 
   ws.once("message", (raw) => {
     cancelTimeout();
-    const text = String(raw);
-    if (Buffer.byteLength(text, "utf8") > MAX_HELLO_BYTES) {
-      ws.close(1009, "HELLO_TOO_LARGE");
+    const decoded = decodeSouthHelloEnvelope(String(raw), MAX_HELLO_BYTES);
+    if (!decoded.ok) {
+      if (decoded.code === "FRAME_TOO_LARGE") {
+        ws.close(1009, "HELLO_TOO_LARGE");
+      } else if (decoded.code === "MALFORMED_JSON") {
+        ws.close(1007, "MALFORMED_JSON");
+      } else {
+        reject(invalidProof());
+      }
       return;
     }
-    let hello: Hello;
-    try {
-      hello = JSON.parse(text) as Hello;
-    } catch {
-      ws.close(1007, "MALFORMED_JSON");
-      return;
-    }
+    const hello = decoded.value as unknown as Hello;
     // 通过之前不接受任何其他帧。
     const rejectEarlyFrame = (): void => ws.close(1008, "HANDSHAKE_INCOMPLETE");
     ws.on("message", rejectEarlyFrame);
     void (async () => {
       try {
-        if (hello?.type !== opts.helloType) throw invalidProof();
+        if (hello.type !== opts.helloType) throw invalidProof();
         const identity = await verifySouthProof({ ...opts, proof: hello.proof, nonce });
         if (opts.routedAgentId !== null && opts.routedAgentId !== identity.agentId) {
           throw invalidProof();

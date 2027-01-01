@@ -26,6 +26,7 @@ import {
   type SouthProofClaims,
 } from "@starlink/gateway-contracts";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import { decodeGatewayToMachineFrame } from "@starlink/platform/wireSchemas";
 import { bearerTicket, readCodexVersion, verifyMachineTicket } from "@starlink/machine-link";
 import { makeLocalEndpointServer, type LocalRequestHead } from "@starlink/tunnel-forward/localEndpoint";
 import type { InboundTunnelStream } from "@starlink/tunnel-forward/transport";
@@ -162,14 +163,12 @@ export async function startMachineConnector(opts: {
     void admit(stream, head).catch((err) => refuse(stream, err));
 
   const onMessage = (ws: WebSocket, text: string): void => {
-    let frame: GatewayToMachineFrame;
-    try {
-      frame = JSON.parse(text) as GatewayToMachineFrame;
-    } catch {
-      ws.close(1007, "MALFORMED_JSON");
+    const decoded = decodeGatewayToMachineFrame(text);
+    if (!decoded.ok) {
+      ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
       return;
     }
-    if (frame?.type === "MACHINE_ACCESS") sessions.applyAccess(frame.access);
+    if (decoded.value.type === "MACHINE_ACCESS") sessions.applyAccess(decoded.value.access);
   };
 
   const scheduleReconnect = (): void => {
@@ -215,18 +214,17 @@ export async function startMachineConnector(opts: {
         ws.terminate();
         return;
       }
-      let frame: GatewayToMachineFrame;
-      try {
-        frame = JSON.parse(String(raw)) as GatewayToMachineFrame;
-      } catch {
-        ws.close(1007, "MALFORMED_JSON");
+      const decoded = decodeGatewayToMachineFrame(String(raw));
+      if (!decoded.ok) {
+        ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
         return;
       }
-      if (frame?.type === "SOUTH_CHALLENGE") {
+      const frame = decoded.value;
+      if (frame.type === "SOUTH_CHALLENGE") {
         answer(frame.nonce).catch(() => ws.terminate());
         return;
       }
-      if (frame?.type !== "MACHINE_WELCOME") return;
+      if (frame.type !== "MACHINE_WELCOME") return;
       cancelTimeout();
       ws.off("message", onHandshake);
       ticketKey = frame.ticketKey;

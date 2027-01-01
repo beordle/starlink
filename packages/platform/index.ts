@@ -15,6 +15,32 @@ import * as Duration from "effect/Duration";
 import * as Layer from "effect/Layer";
 import * as Random from "effect/Random";
 
+import {
+  addMonotonicMs,
+  asMonotonicMs,
+  asWallClockMs,
+  elapsedMonotonicMs,
+  type MonotonicMs,
+  type WallClockMs,
+} from "@starlink/gateway-contracts";
+
+export {
+  addMonotonicMs,
+  asMonotonicMs,
+  asWallClockMs,
+  elapsedMonotonicMs,
+  type MonotonicMs,
+  type WallClockMs,
+};
+
+/** 从 Effect `Clock` 取得受品牌约束的系统墙钟。 */
+export const clockWallMs = (clock: Clock.Clock): WallClockMs =>
+  asWallClockMs(clock.currentTimeMillisUnsafe());
+
+/** 从 Effect `Clock` 取得受品牌约束的单调时钟（毫秒）。 */
+export const clockMonotonicMs = (clock: Clock.Clock): MonotonicMs =>
+  asMonotonicMs(Number(clock.monotonicTimeNanosUnsafe()) / 1e6);
+
 /** 只决定字节怎样到达对方；HTTP 与 WebSocket 的实现不在替换之列。 */
 export class Network extends Context.Service<
   Network,
@@ -75,10 +101,10 @@ export class Timers {
   }
 
   /** 系统时间，可能被校正。 */
-  readonly now = (): number => this.clock.currentTimeMillisUnsafe();
+  readonly now = (): WallClockMs => clockWallMs(this.clock);
 
   /** 只用来计算经过的时间。 */
-  readonly monotonic = (): number => Number(this.clock.monotonicTimeNanosUnsafe()) / 1e6;
+  readonly monotonic = (): MonotonicMs => clockMonotonicMs(this.clock);
 
   /** 到时执行一次；返回取消函数。 */
   readonly after = (ms: number, run: () => void): Cancel =>

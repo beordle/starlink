@@ -11,7 +11,7 @@ import type * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import * as fc from "fast-check";
 
-import { ProtocolInvariantError } from "@starlink/gateway-contracts";
+import { ProtocolInvariantError, asMonotonicMs } from "@starlink/gateway-contracts";
 import {
   OnDemandForwardPool,
   TunnelBackoffController,
@@ -149,7 +149,7 @@ test("隧道池属性：请求必在预算内有结果，无论隧道由哪一�
                       const entry = nth(leases, step.pick);
                       if (!entry) return;
                       broken.add(entry[1].tunnel.id);
-                      return interleaving.fork(pool.invalidateBrokenTunnel(entry[1].tunnel, 0));
+                      return interleaving.fork(pool.invalidateBrokenTunnel(entry[1].tunnel, asMonotonicMs(0)));
                     }
                     case "adopt": {
                       // 对端只在旧隧道已不可用时才主动建立，因此现有的那条允许被关掉。

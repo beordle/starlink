@@ -68,6 +68,12 @@ import {
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import {
+  decodeNorthboundRpcRequest,
+  decodeSouthboundControlHostToGatewayFrame,
+  decodeSouthboundDataFrame,
+  safeParseJsonText,
+} from "@starlink/platform/wireSchemas";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import { EnrollmentService } from "./agentEnrollment.ts";
 import { makeAgentHttpApi } from "./agentHttpApi.ts";
@@ -650,10 +656,20 @@ export async function startLiveGatewayServer(opts: {
     req.on("end", () => {
       if (abortedTooLarge) return;
       try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<IssueWsTicketRequest>;
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const parsedRes = safeParseJsonText(rawBody, PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES);
+        if (!parsedRes.ok) {
+          throw new ProtocolInvariantError(
+            "INVALID_WS_TICKET_REQUEST",
+            parsedRes.reason,
+            false,
+          );
+        }
+        const parsed = parsedRes.value as Partial<IssueWsTicketRequest> | null;
         if (
           !parsed ||
           typeof parsed !== "object" ||
+          Array.isArray(parsed) ||
           typeof parsed.deviceId !== "string"
         ) {
           throw new ProtocolInvariantError(
@@ -696,6 +712,7 @@ export async function startLiveGatewayServer(opts: {
       registry: kernel.registry,
       cellRoutingChar: opts.cellRoutingChar,
       now: timers.now,
+      monotonic: timers.monotonic,
     }),
     audience: () => audience,
     sourceAddress,
@@ -932,17 +949,12 @@ export async function startLiveGatewayServer(opts: {
     controlSessions.set(agentId, session);
 
     ws.on("message", (raw) => {
-      let frame: SouthboundControlHostToGatewayFrame;
-      try {
-        frame = JSON.parse(String(raw)) as SouthboundControlHostToGatewayFrame;
-      } catch {
-        ws.close(1007, "MALFORMED_JSON");
+      const decoded = decodeSouthboundControlHostToGatewayFrame(String(raw));
+      if (!decoded.ok) {
+        ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
         return;
       }
-      if (!frame || typeof frame !== "object" || !("type" in frame)) {
-        ws.close(1007, "INVALID_FRAME");
-        return;
-      }
+      const frame = decoded.value;
 
       if (blackholedSouthControlSockets.has(ws)) {
         // Simulated half-open TCP blackhole (`VF10`): packets sent by Host never reach Gateway application layer!
@@ -1110,21 +1122,16 @@ export async function startLiveGatewayServer(opts: {
     const workerConnSeq = hello.workerConnSeq ?? 1;
     const pool = getOrCreateForwardPool(agentId);
     const receiveDataMessage = (text: string): void => {
-      let frame: SouthboundDataFrame;
-      try {
-        frame = JSON.parse(text) as SouthboundDataFrame;
-      } catch {
-        ws.close(1007, "MALFORMED_JSON");
+      const decoded = decodeSouthboundDataFrame(text);
+      if (!decoded.ok) {
+        ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
         return;
       }
-      if (!frame || typeof frame !== "object" || !("type" in frame)) {
-        ws.close(1007, "INVALID_FRAME");
-        return;
-      }
+      const frame = decoded.value;
       if (frame.type !== "DATA_OUTPUT_CHUNK") return;
       // 只有仍持有 Control 连接的 Agent 才能输出（B8、B10）。
       if (!controlSessions.get(agentId)?.handle.active) return;
-      pool.noteTraffic(tunnel, timers.now());
+      pool.noteTraffic(tunnel, timers.monotonic());
       const targets = northboundSocketsByAccount.get(accountId);
       if (!targets) return;
       const outFrame: NorthboundDownlinkFrame = {
@@ -1155,7 +1162,7 @@ export async function startLiveGatewayServer(opts: {
           expectedBootId: gatewayBootId,
           expectedConnId: dataConnId,
         });
-        void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, timers.now())).catch(() => {});
+        void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, timers.monotonic())).catch(() => {});
       },
     });
     const tunnel: ForwardTunnel = {
@@ -1344,22 +1351,14 @@ export async function startLiveGatewayServer(opts: {
           if (blackholedNorthboundSockets.has(ws)) {
             return;
           }
-          let msg: NorthboundRpcRequest;
-          try {
-            msg = JSON.parse(String(raw)) as NorthboundRpcRequest;
-          } catch {
-            ws.close(1007, "MALFORMED_JSON");
+          const decoded = decodeNorthboundRpcRequest(String(raw));
+          if (!decoded.ok) {
+            if (decoded.code === "MALFORMED_JSON" || decoded.code === "FRAME_TOO_LARGE") {
+              ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
+            }
             return;
           }
-          if (
-            !msg ||
-            typeof msg !== "object" ||
-            msg.type !== "RPC_REQ" ||
-            typeof msg.rpcId !== "string" ||
-            msg.rpcId.length === 0
-          ) {
-            return;
-          }
+          const msg = decoded.value;
 
           const handleReq = Effect.gen(function* () {
             if (
@@ -1635,7 +1634,7 @@ export async function startLiveGatewayServer(opts: {
 
     if (
       reqUrl.pathname.startsWith("/southbound/") &&
-      !southUpgrades.tryAcquire(sourceAddress(req), timers.now())
+      !southUpgrades.tryAcquire(sourceAddress(req), timers.monotonic())
     ) {
       socket.write(
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",

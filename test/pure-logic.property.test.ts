@@ -10,6 +10,8 @@ import { AuthorityLease } from "@starlink/agent-host-runtime";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   ProtocolInvariantError,
+  asMonotonicMs,
+  asWallClockMs,
   capUtf8Tail,
   compactWireConversations,
   computeCommandPayloadSha256,
@@ -49,7 +51,10 @@ test("租约属性：只有最近一次被确认的发送仍在期内才算持�
     fc.property(fc.array(leaseStep, { maxLength: 40, size: "max" }), (steps) => {
       const leaseMs = 100;
       const now = { monotonicMs: 1_000, wallMs: 5_000 };
-      const lease = new AuthorityLease({ leaseMs, clock: () => ({ ...now }) });
+      const lease = new AuthorityLease({
+        leaseMs,
+        clock: () => ({ monotonicMs: asMonotonicMs(now.monotonicMs), wallMs: asWallClockMs(now.wallMs) }),
+      });
       const sent: { readonly monotonicMs: number; readonly wallMs: number }[] = [];
       const confirmed: number[] = [];
       let abandoned = false;
@@ -106,14 +111,14 @@ test("限流属性：一个窗口内不超额，来源互不影响，窗口过�
         for (const { key, waitMs } of requests) {
           nowMs += waitMs;
           const recent = granted.filter((g) => g.key === key && g.atMs > nowMs - windowMs);
-          const ok = limiter.tryAcquire(key, nowMs);
+          const ok = limiter.tryAcquire(key, asMonotonicMs(nowMs));
           if (recent.length === 0) assert.ok(ok, "窗口内没有用过名额，却被拒绝");
           if (!ok) continue;
           granted.push({ key, atMs: nowMs });
           // 固定窗口在交界处最多放行两份名额。
           assert.ok(recent.length < 2 * limit);
         }
-        assert.ok(limiter.allows("a", nowMs + windowMs));
+        assert.ok(limiter.allows("a", asMonotonicMs(nowMs + windowMs)));
       },
     ),
     500,

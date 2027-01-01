@@ -19,6 +19,7 @@ import {
   type EndpointRequestHead,
   type EndpointResponseHead,
 } from "@starlink/gateway-contracts";
+import { clockMonotonicMs } from "@starlink/platform";
 import { OnDemandForwardPool, TunnelBackoffController } from "@starlink/tunnel-forward";
 import type { OutboundTunnelStream, TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeTunnelRelay } from "@starlink/agent-gateway/tunnelRelay";
@@ -406,7 +407,7 @@ class TunnelReplayWorld {
       if (st.phase === "open_http" || st.phase === "upgraded") st.phase = "closed";
     }
     const nowMs = await this.runtime.runPromise(
-      Effect.clockWith((clock) => Effect.sync(() => clock.currentTimeMillisUnsafe())),
+      Effect.clockWith((clock) => Effect.sync(() => clockMonotonicMs(clock))),
     );
     await this.runtime.runPromise(this.pool.invalidateBrokenTunnel(handle, nowMs));
     await this.flush(0);

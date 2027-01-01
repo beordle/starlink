@@ -10,6 +10,7 @@ import {
   ENROLLMENT_POLL_INTERVAL_MS,
   ENROLLMENT_TTL_MS,
   ProtocolInvariantError,
+  asMonotonicMs,
   assertRoutingIdentifierBounds,
   keyFingerprint,
   type AgentPublicJwk,
@@ -19,6 +20,7 @@ import {
   type EnrollmentKind,
   type EnrollmentReview,
   type EnrollmentStatus,
+  type MonotonicMs,
 } from "@starlink/gateway-contracts";
 
 import { newRegisteredId, type AgentRegistry } from "./agentRegistry.ts";
@@ -75,6 +77,7 @@ export class EnrollmentService {
   private readonly registry: AgentRegistry;
   private readonly cellRoutingChar: string;
   private readonly now: () => number;
+  private readonly monotonic: () => MonotonicMs;
   private readonly byId = new Map<string, Enrollment>();
   private readonly byCode = new Map<string, Enrollment>();
   private readonly creations = new SourceRateLimiter({
@@ -91,10 +94,12 @@ export class EnrollmentService {
     /** 边缘层据此把批准请求转回受理登记的 Cell。 */
     readonly cellRoutingChar?: string;
     readonly now: () => number;
+    readonly monotonic?: () => MonotonicMs;
   }) {
     this.registry = opts.registry;
     this.cellRoutingChar = opts.cellRoutingChar ?? "B";
     this.now = opts.now;
+    this.monotonic = opts.monotonic ?? (() => asMonotonicMs(opts.now()));
   }
 
   /** 调用方须已验证请求由该公钥对应的私钥签名。 */
@@ -109,7 +114,7 @@ export class EnrollmentService {
   }): EnrollmentCreated {
     const nowMs = this.now();
     this.sweep(nowMs);
-    if (!this.creations.tryAcquire(input.sourceAddress, nowMs)) {
+    if (!this.creations.tryAcquire(input.sourceAddress, this.monotonic())) {
       throw enrollmentError("TOO_MANY_REQUESTS", "Too many enrollments from this address", true);
     }
     if (input.agentId !== undefined) assertRoutingIdentifierBounds("agentId", input.agentId);
@@ -222,8 +227,9 @@ export class EnrollmentService {
   /** 已被别的账号批准的码与不存在的码给出同样的回答，并计入输错次数。 */
   private requireByCode(principal: ClientPrincipal, userCode: string): Enrollment {
     const nowMs = this.now();
+    const monoMs = this.monotonic();
     const { accountId } = principal;
-    if (!this.wrongCodes.allows(accountId, nowMs)) {
+    if (!this.wrongCodes.allows(accountId, monoMs)) {
       throw enrollmentError("TOO_MANY_REQUESTS", "Too many wrong pairing codes", true);
     }
     const e = this.byCode.get(userCode.toUpperCase().replace(/[^A-Z]/g, ""));
@@ -233,7 +239,7 @@ export class EnrollmentService {
       e.activated !== null ||
       (e.approvedBy !== null && e.approvedBy.accountId !== accountId)
     ) {
-      this.wrongCodes.record(accountId, nowMs);
+      this.wrongCodes.record(accountId, monoMs);
       throw notFound();
     }
     return e;

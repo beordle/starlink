@@ -9,6 +9,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
 import { ENDPOINT_STREAM_PROTOCOL, ProtocolInvariantError } from "@starlink/gateway-contracts";
+import { clockMonotonicMs } from "@starlink/platform";
 import type { ByomSecurityGate, OnDemandForwardPool } from "@starlink/tunnel-forward";
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 
@@ -69,7 +70,8 @@ export function makeEndpointProxy(opts: EndpointProxyOptions) {
     const tunnel = yield* pool.acquireStream({ budgetMs: opts.dialBudgetMs });
     if (tunnel.connection.isOpen) return yield* requireStreaming(tunnel);
     // 刚断开、关闭事件还没到。请求尚未发出，可以换一条隧道。
-    yield* pool.invalidateBrokenTunnel(tunnel, yield* Clock.currentTimeMillis);
+    const clock = yield* Clock.Clock;
+    yield* pool.invalidateBrokenTunnel(tunnel, clockMonotonicMs(clock));
     return yield* requireStreaming(yield* pool.acquireStream({ budgetMs: opts.dialBudgetMs }));
   });
 

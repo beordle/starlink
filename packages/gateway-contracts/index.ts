@@ -7,6 +7,7 @@
 export * from "./agentAuth.ts";
 export * from "./brainNode.ts";
 export * from "./clientAuth.ts";
+export * from "./clock.ts";
 export * from "./cloudAgent.ts";
 export * from "./contracts.ts";
 export * from "./endpointStream.ts";

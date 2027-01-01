@@ -22,6 +22,7 @@ import {
   type NorthboundRpcRequest,
   type WireErrorPayload,
 } from "@starlink/gateway-contracts";
+import { decodeNorthboundDownlinkFrame } from "./wireSchemas.ts";
 
 import type { ReportTransport } from "./connectionSupervisor.ts";
 import { ClientHttp, ClientWebSocket, type ClientWebSocketHandle } from "./host.ts";
@@ -144,7 +145,8 @@ export function makeNorthboundDriverLayer(opts: {
 
             const socketId = `nbws_${opts.deviceId}_${socketSeq++}`;
             const clock = yield* Clock.Clock;
-            const lastFrameAtMs = yield* Ref.make(clock.currentTimeMillisUnsafe());
+            const monotonicNow = (): number => Number(clock.monotonicTimeNanosUnsafe()) / 1e6;
+            const lastFrameAtMs = yield* Ref.make(monotonicNow());
             /** 单调递增的下行帧计数：看门狗只看它有没有增加，不受墙钟回拨或同毫秒收发影响。 */
             const frameSeq = yield* Ref.make(0);
             const pendingRpcs = new Map<
@@ -176,20 +178,25 @@ export function makeNorthboundDriverLayer(opts: {
                       Deferred.doneUnsafe(handshake, Effect.void);
                     },
                     onMessage: (raw) => {
-                      Effect.runSync(Ref.set(lastFrameAtMs, clock.currentTimeMillisUnsafe()));
+                      Effect.runSync(Ref.set(lastFrameAtMs, monotonicNow()));
                       Effect.runSync(Ref.update(frameSeq, (n) => n + 1));
-                      let frame: NorthboundDownlinkFrame;
-                      try {
-                        frame = JSON.parse(raw) as NorthboundDownlinkFrame;
-                      } catch {
-                        // B24b Fix: Corrupt downlink JSON MUST NEVER throw uncaught out of socket handler;
-                        // close socket cleanly so `pendingRpcs` fail with retryable `NORTHBOUND_WS_CLOSED`!
-                        handleRef?.close(1007, "MALFORMED_DOWNLINK_JSON");
+                      const decoded = decodeNorthboundDownlinkFrame(raw);
+                      if (!decoded.ok) {
+                        if (decoded.code === "MALFORMED_JSON" || decoded.code === "FRAME_TOO_LARGE") {
+                          // B24b Fix: Corrupt downlink JSON MUST NEVER throw uncaught out of socket handler;
+                          // close socket cleanly so `pendingRpcs` fail with retryable `NORTHBOUND_WS_CLOSED`!
+                          handleRef?.close(
+                            decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007,
+                            decoded.code === "FRAME_TOO_LARGE"
+                              ? "DOWNLINK_FRAME_TOO_LARGE"
+                              : "MALFORMED_DOWNLINK_JSON",
+                          );
+                        } else {
+                          handleRef?.close(1007, "INVALID_DOWNLINK_FRAME");
+                        }
                         return;
                       }
-                      if (!frame || typeof frame !== "object" || !("type" in frame)) {
-                        return;
-                      }
+                      const frame = decoded.value;
                       if (frame.type === "RPC_RES") {
                         const waiter = pendingRpcs.get(frame.rpcId);
                         if (!waiter) return;

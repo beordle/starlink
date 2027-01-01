@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 
 import { startLiveGatewayServer, type LiveGatewayServerHandle } from "@starlink/agent-gateway";
-import { livePlatform } from "@starlink/platform";
+import { asMonotonicMs, asWallClockMs, livePlatform } from "@starlink/platform";
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
 import { makeJwtOrchestratorAuthenticator } from "@starlink/agent-gateway/orchestratorAuth";
@@ -296,7 +296,9 @@ test("租约过期后不再启动任务，续上后继续", async () => {
 
 test("租约从发出应答时起算，时钟跳变按过期处理", () => {
   const clock = { monotonicMs: 0, wallMs: 1_000 };
-  const lease = new AuthorityLease({ clock: () => ({ ...clock }) });
+  const lease = new AuthorityLease({
+    clock: () => ({ monotonicMs: asMonotonicMs(clock.monotonicMs), wallMs: asWallClockMs(clock.wallMs) }),
+  });
   const advance = (ms: number) => {
     clock.monotonicMs += ms;
     clock.wallMs += ms;
