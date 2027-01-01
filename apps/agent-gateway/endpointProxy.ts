@@ -112,6 +112,9 @@ export function makeEndpointProxy(opts: EndpointProxyOptions) {
       return rejectText(res, 403, err instanceof ProtocolInvariantError ? err.code : "FORBIDDEN");
     }
     if (!precheck.ok) return rejectText(res, precheck.status, precheck.body);
+    if (/[\x00-\x1f\x7f]/.test(reqUrl.search)) {
+      return rejectText(res, 403, "ENDPOINT_PATH_TRAVERSAL_DENIED");
+    }
     if (opts.isDraining()) {
       return reportFailure(
         res,

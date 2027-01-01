@@ -3,7 +3,7 @@
  *
  * 命令与文件操作使用 Codex 的 `exec-server` 协议，在这里只是一条不透明的 WebSocket。
  */
-import { gatewayAudience, type AgentPublicJwk } from "./agentAuth.ts";
+import { gatewayAudience, isLoopbackHostname, type AgentPublicJwk } from "./agentAuth.ts";
 import { ProtocolInvariantError } from "./contracts.ts";
 import type { SouthboundChallengeFrame, WireErrorPayload } from "./index.ts";
 
@@ -20,11 +20,87 @@ export const CODEX_VERSION_HEADER = "x-starlink-codex-version";
 export const machineConnectPath = (machineId: string): string =>
   `/m/${encodeURIComponent(machineId)}`;
 
-/** 机器报告的直连地址，规范成 origin。与网关地址一样，除本机回环外必须使用 TLS。 */
-export function machineDirectOrigin(raw: string): string {
+const METADATA_HOSTNAMES = new Set([
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata.azure.com",
+  "instance-data",
+  "instance-data.ec2.internal",
+]);
+
+/** 判断主机名是否落入云元数据、链路本地、未指定地址或 IPv4 映射 IPv6 等 SSRF 高危目标。 */
+function isBlockedDirectHost(rawHostname: string, allowLoopback: boolean): boolean {
+  const host = rawHostname.toLowerCase();
+  const bare = host.endsWith(".") ? host.slice(0, -1) : host;
+
+  if (METADATA_HOSTNAMES.has(bare) || bare.endsWith(".metadata.google.internal")) {
+    return true;
+  }
+
+  // 禁止 `localhost.` 尾点绕过；在非回环环境下禁止一切回环主机。
+  if (bare === "localhost" || host === "127.0.0.1" || host === "[::1]") {
+    return host !== bare || !allowLoopback;
+  }
+
+  // IPv4 地址（`new URL` 已把八进制/十六进制/整数写法归一化为点分四段）。
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    // 0.0.0.0/8（未指定）、169.254.0.0/16（云元数据 / 链路本地）、127.0.0.0/8 非 127.0.0.1 回环变体。
+    if (a === 0 || (a === 169 && b === 254) || a === 127) {
+      return true;
+    }
+    return false;
+  }
+
+  // IPv6 地址（`new URL` 保留方括号并归一化为小写十六进制）。
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const v6 = host.slice(1, -1);
+    // 去掉 zone index（如 fe80::1%25eth0）。
+    if (v6.includes("%")) return true;
+    // 未指定 `::` / `0:0:...`
+    if (/^[0:]+$/.test(v6)) return true;
+    // IPv4 映射 IPv6（`::ffff:...`，例如 `::ffff:127.0.0.1` -> `::ffff:7f00:1`、`::ffff:169.254.169.254` -> `::ffff:a9fe:a9fe`）
+    // 以及 IPv4 兼容地址（`::a.b.c.d` / `::xxxx:yyyy`）与 NAT64（`64:ff9b::`）。
+    if (
+      v6.includes(":ffff:") ||
+      v6.startsWith("::ffff:") ||
+      v6.startsWith("64:ff9b:") ||
+      /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(v6)
+    ) {
+      return true;
+    }
+    // 链路本地 `fe80::/10`（fe80..febf）与 AWS IPv6 IMDS `fd00:ec2::254`。
+    if (/^fe[89ab][0-9a-f]:/.test(v6) || v6 === "fd00:ec2::254") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/** 机器报告的直连地址，规范成 origin。除本机回环外必须使用 TLS，且绝不允许指向元数据或 SSRF 高危地址。 */
+export function machineDirectOrigin(
+  raw: string,
+  opts?: { readonly allowLoopback?: boolean },
+): string {
+  const allowLoopback = opts?.allowLoopback ?? true;
   try {
-    const { pathname, search, username } = new URL(raw);
-    if (pathname === "/" && !search && !username) return gatewayAudience(raw);
+    const url = new URL(raw);
+    if (
+      url.pathname === "/" &&
+      !url.search &&
+      !url.hash &&
+      !url.username &&
+      !url.password &&
+      !isBlockedDirectHost(url.hostname, allowLoopback)
+    ) {
+      if (!allowLoopback && isLoopbackHostname(url.hostname)) {
+        throw new Error("loopback blocked");
+      }
+      return gatewayAudience(raw);
+    }
   } catch {
     // 统一在下面说明。
   }

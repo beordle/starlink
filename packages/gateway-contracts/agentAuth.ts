@@ -161,6 +161,20 @@ export type CredentialRejection = (typeof CREDENTIAL_REJECTIONS)[number];
 export const isCredentialRejection = (code: string): code is CredentialRejection =>
   (CREDENTIAL_REJECTIONS as readonly string[]).includes(code);
 
+const CANONICAL_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+export function isLoopbackHostname(hostname: string): boolean {
+  return CANONICAL_LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 网关对外地址的规范写法，作为签名的 `aud`。HTTP 与 WebSocket 共用同一个值；
  * 除本机调试外必须使用 TLS，否则中间人可以转发握手。
@@ -168,7 +182,7 @@ export const isCredentialRejection = (code: string): code is CredentialRejection
 export function gatewayAudience(gatewayUrl: string): string {
   const url = new URL(gatewayUrl);
   const secure = url.protocol === "https:" || url.protocol === "wss:";
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  const loopback = isLoopbackHostname(url.hostname);
   if (!secure && !(loopback && ["http:", "ws:"].includes(url.protocol))) {
     throw new ProtocolInvariantError("GATEWAY_URL_INSECURE", "Gateway URL must use TLS", false);
   }

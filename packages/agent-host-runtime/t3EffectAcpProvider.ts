@@ -170,42 +170,13 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   }
 
   /**
-   * B25 Fix: Strict Workspace Realpath Sandbox for ACP `fs/read_text_file` & `fs/write_text_file`!
-   * Resolves relative paths against `workspaceDir`, canonicalizes existing ancestors via `fs.realpathSync`
-   * (defeating both `../../` and symlink escapes!), and throws `AcpRequestError.invalidParams` on any escape.
+   * 严格的 ACP 工作区沙箱路径解析：转发到导出的无状态实现，便于单元测试与红队验证。
    */
   private resolveSandboxedWorkspacePath(requestedPath: string): string {
     if (this.remote) {
       throw AcpError.AcpRequestError.invalidParams("Files are on another machine");
     }
-    if (!requestedPath || typeof requestedPath !== "string" || requestedPath.includes("\0")) {
-      throw AcpError.AcpRequestError.invalidParams("Invalid file path");
-    }
-    const workspaceReal = fs.realpathSync(this.workspaceDir);
-    const candidate = path.resolve(workspaceReal, requestedPath);
-
-    // Canonicalize the deepest existing ancestor directory/file to catch symlink traversal:
-    let probe = candidate;
-    const trailingSegments: string[] = [];
-    while (!fs.existsSync(probe)) {
-      const parent = path.dirname(probe);
-      if (parent === probe) break;
-      trailingSegments.unshift(path.basename(probe));
-      probe = parent;
-    }
-    const realBase = fs.existsSync(probe) ? fs.realpathSync(probe) : probe;
-    const canonicalTarget =
-      trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase;
-
-    if (
-      canonicalTarget !== workspaceReal &&
-      !canonicalTarget.startsWith(`${workspaceReal}${path.sep}`)
-    ) {
-      throw AcpError.AcpRequestError.invalidParams(
-        `Path '${requestedPath}' escapes workspace sandbox`,
-      );
-    }
-    return canonicalTarget;
+    return resolveSandboxedWorkspacePath(this.workspaceDir, requestedPath);
   }
 
   private nextReportId(): string {
@@ -462,25 +433,19 @@ export class T3EffectAcpProvider implements ProviderAdapter {
           }),
         );
 
-        // 3. `handleReadTextFile`, `handleWriteTextFile`, `handleElicitation` & `handleUnknownExtRequest` (`B25` Fix):
+        // 3. `handleReadTextFile`, `handleWriteTextFile`, `handleElicitation` & `handleUnknownExtRequest` (`B25` + G.9 软链/TOCTOU 加固):
         yield* client.handleReadTextFile((req) =>
           Effect.try({
             try: () => {
-              const safePath = this.resolveSandboxedWorkspacePath(req.path);
-              const raw = fs.readFileSync(safePath, "utf8");
-              if (
-                (req.line === undefined || req.line === null) &&
-                (req.limit === undefined || req.limit === null)
-              ) {
-                return { content: raw };
+              if (this.remote) {
+                throw AcpError.AcpRequestError.invalidParams("Files are on another machine");
               }
-              const lines = raw.split(/\r?\n/);
-              const startIdx = Math.max(0, (req.line ?? 1) - 1);
-              const slice =
-                req.limit !== undefined && req.limit !== null
-                  ? lines.slice(startIdx, startIdx + Math.max(0, req.limit))
-                  : lines.slice(startIdx);
-              return { content: slice.join("\n") };
+              return {
+                content: readSandboxedWorkspaceTextFile(this.workspaceDir, req.path, {
+                  line: req.line,
+                  limit: req.limit,
+                }),
+              };
             },
             catch: (err) =>
               err instanceof AcpError.AcpRequestError
@@ -493,9 +458,10 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         yield* client.handleWriteTextFile((req) =>
           Effect.try({
             try: () => {
-              const safePath = this.resolveSandboxedWorkspacePath(req.path);
-              fs.mkdirSync(path.dirname(safePath), { recursive: true });
-              fs.writeFileSync(safePath, req.content, "utf8");
+              if (this.remote) {
+                throw AcpError.AcpRequestError.invalidParams("Files are on another machine");
+              }
+              writeSandboxedWorkspaceTextFile(this.workspaceDir, req.path, req.content);
               return {};
             },
             catch: (err) =>
@@ -964,5 +930,215 @@ export class T3EffectAcpProvider implements ProviderAdapter {
       await this.runtime.dispose();
     })();
     return this.shutdownPromise;
+  }
+}
+
+const MAX_SYMLINK_HOPS = 40;
+const MAX_SANDBOX_READ_BYTES = 16 * 1024 * 1024;
+
+function lstatOrNull(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
+function assertWithinWorkspace(
+  workspaceReal: string,
+  candidateReal: string,
+  requestedPath: string,
+): void {
+  if (candidateReal !== workspaceReal && !candidateReal.startsWith(`${workspaceReal}${path.sep}`)) {
+    throw AcpError.AcpRequestError.invalidParams(
+      `Path '${requestedPath}' escapes workspace sandbox`,
+    );
+  }
+}
+
+/**
+ * 严格的 ACP 工作区沙箱路径解析（G.9 软链逃逸 + 悬空软链根治）：
+ * 使用 `lstatSync` 逐层识别并展开符号链接（包括目标尚不存在的悬空软链！），
+ * 防止 `existsSync` 跳过悬空软链导致写入越狱到工作区之外。
+ */
+export function resolveSandboxedWorkspacePath(workspaceDir: string, requestedPath: string): string {
+  if (!requestedPath || typeof requestedPath !== "string" || requestedPath.includes("\0")) {
+    throw AcpError.AcpRequestError.invalidParams("Invalid file path");
+  }
+  const workspaceReal = fs.realpathSync(workspaceDir);
+  let current = path.isAbsolute(requestedPath)
+    ? path.resolve(requestedPath)
+    : path.resolve(workspaceReal, requestedPath);
+
+  for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop += 1) {
+    let probe = current;
+    const trailingSegments: string[] = [];
+    let stat = lstatOrNull(probe);
+    while (stat === null) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      trailingSegments.unshift(path.basename(probe));
+      probe = parent;
+      stat = lstatOrNull(probe);
+    }
+
+    if (stat !== null && stat.isSymbolicLink()) {
+      const linkTarget = fs.readlinkSync(probe);
+      const resolvedLink = path.resolve(path.dirname(probe), linkTarget);
+      current =
+        trailingSegments.length > 0
+          ? path.join(resolvedLink, ...trailingSegments)
+          : resolvedLink;
+      continue;
+    }
+
+    const realBase = stat !== null ? fs.realpathSync(probe) : probe;
+    const canonicalTarget =
+      trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase;
+    assertWithinWorkspace(workspaceReal, canonicalTarget, requestedPath);
+    return canonicalTarget;
+  }
+
+  throw AcpError.AcpRequestError.invalidParams(
+    `Path '${requestedPath}' exceeded symbolic link resolution limit`,
+  );
+}
+
+/**
+ * 在工作区沙箱内读取文本文件：使用 `O_NOFOLLOW` 拒绝末级软链 TOCTOU 替换，
+ * 拒绝 FIFO/设备等非普通文件，并在打开后二次校验父目录仍在工作区根内。
+ */
+export function readSandboxedWorkspaceTextFile(
+  workspaceDir: string,
+  requestedPath: string,
+  opts?: { readonly line?: number | null; readonly limit?: number | null },
+): string {
+  const workspaceReal = fs.realpathSync(workspaceDir);
+  const safePath = resolveSandboxedWorkspacePath(workspaceReal, requestedPath);
+  const openFlags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+  let fd: number;
+  try {
+    fd = fs.openSync(safePath, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      throw AcpError.AcpRequestError.invalidParams(
+        `Refusing to follow symbolic link at '${requestedPath}'`,
+      );
+    }
+    throw err;
+  }
+
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw AcpError.AcpRequestError.invalidParams(
+        `Refusing to read non-regular file '${requestedPath}'`,
+      );
+    }
+    if (st.size > MAX_SANDBOX_READ_BYTES) {
+      throw AcpError.AcpRequestError.invalidParams(
+        `File '${requestedPath}' exceeds sandbox read size limit`,
+      );
+    }
+    const parentReal = fs.realpathSync(path.dirname(safePath));
+    assertWithinWorkspace(workspaceReal, parentReal, requestedPath);
+    const raw = fs.readFileSync(fd, "utf8");
+    const line = opts?.line;
+    const limit = opts?.limit;
+    if ((line === undefined || line === null) && (limit === undefined || limit === null)) {
+      return raw;
+    }
+    const lines = raw.split(/\r?\n/);
+    const startIdx = Math.max(0, (line ?? 1) - 1);
+    const slice =
+      limit !== undefined && limit !== null
+        ? lines.slice(startIdx, startIdx + Math.max(0, limit))
+        : lines.slice(startIdx);
+    return slice.join("\n");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * 在工作区沙箱内写入文本文件：逐级校验/创建父目录（绝不盲目 `mkdirSync(..., { recursive: true })`
+ * 穿越潜在软链），并用 `O_NOFOLLOW` 打开目标文件从内核层阻断末级软链 TOCTOU 替换。
+ */
+export function writeSandboxedWorkspaceTextFile(
+  workspaceDir: string,
+  requestedPath: string,
+  content: string,
+): void {
+  const workspaceReal = fs.realpathSync(workspaceDir);
+  const safePath = resolveSandboxedWorkspacePath(workspaceReal, requestedPath);
+  if (safePath === workspaceReal) {
+    throw AcpError.AcpRequestError.invalidParams("Cannot overwrite workspace root directory");
+  }
+
+  const relativeDir = path.relative(workspaceReal, path.dirname(safePath));
+  if (relativeDir.startsWith("..") || path.isAbsolute(relativeDir)) {
+    throw AcpError.AcpRequestError.invalidParams(
+      `Path '${requestedPath}' escapes workspace sandbox`,
+    );
+  }
+
+  let curDir = workspaceReal;
+  if (relativeDir.length > 0 && relativeDir !== ".") {
+    for (const segment of relativeDir.split(path.sep)) {
+      if (!segment || segment === ".") continue;
+      if (segment === "..") {
+        throw AcpError.AcpRequestError.invalidParams(
+          `Path '${requestedPath}' escapes workspace sandbox`,
+        );
+      }
+      curDir = path.join(curDir, segment);
+      const st = lstatOrNull(curDir);
+      if (st === null) {
+        fs.mkdirSync(curDir);
+      } else if (st.isSymbolicLink()) {
+        throw AcpError.AcpRequestError.invalidParams(
+          `Refusing to traverse symbolic link directory in '${requestedPath}'`,
+        );
+      } else if (!st.isDirectory()) {
+        throw AcpError.AcpRequestError.invalidParams(
+          `Parent path component in '${requestedPath}' is not a directory`,
+        );
+      }
+      const curReal = fs.realpathSync(curDir);
+      assertWithinWorkspace(workspaceReal, curReal, requestedPath);
+    }
+  }
+
+  const parentReal = fs.realpathSync(path.dirname(safePath));
+  assertWithinWorkspace(workspaceReal, parentReal, requestedPath);
+
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_TRUNC |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let fd: number;
+  try {
+    fd = fs.openSync(safePath, openFlags, 0o666);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      throw AcpError.AcpRequestError.invalidParams(
+        `Refusing to write through symbolic link at '${requestedPath}'`,
+      );
+    }
+    throw err;
+  }
+
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
   }
 }

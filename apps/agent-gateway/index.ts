@@ -43,6 +43,7 @@ import {
   assertScope,
   assertSupportedProtocol,
   gatewayAudience,
+  isLoopbackOrigin,
   requiredScopeForRpc,
   type AuthRefreshResult,
   type ClientPrincipal,
@@ -108,6 +109,8 @@ const CREDENTIAL_RECHECK_MS = 20_000;
 /** 判断持有同一凭证的旧进程是否仍在运行时，等待其应答的时间。 */
 const TAKEOVER_PROBE_MS = 2_000;
 const MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE = 600;
+const DEFAULT_MAX_PENDING_SOUTH_HANDSHAKES = 256;
+const MAX_PTS_JUMP_PER_BATCH = 100_000;
 
 const HTTP_SERVER_OPTIONS: http.ServerOptions = {
   // 默认 5 分钟内必须收完请求体，会切断大文件上传；与单条流的最长时间一致。
@@ -204,6 +207,10 @@ export async function startLiveGatewayServer(opts: {
   /** 仅供测试缩短等待；`leaseMs` 须与宿主机的租约时长一致。 */
   readonly leaseTimings?: { readonly propagationMs: number; readonly leaseMs: number };
   readonly southHeartbeatIntervalMs?: number;
+  readonly southHandshakeTimeoutMs?: number;
+  readonly maxPendingSouthHandshakes?: number;
+  readonly maxSouthUpgradesPerSourcePerMinute?: number;
+  readonly maxPendingEnrollments?: number;
   readonly forwardIdleCloseMs?: number;
   readonly endpointDialBudgetMs?: number;
   readonly endpointResponseHeadTimeoutMs?: number;
@@ -229,6 +236,8 @@ export async function startLiveGatewayServer(opts: {
   const gatewayId = opts.gatewayId ?? "gw-1";
   const gatewayBootId = opts.bootId ?? `gboot_${randomUUID()}`;
   const southHeartbeatIntervalMs = opts.southHeartbeatIntervalMs ?? 20_000;
+  const maxPendingSouthHandshakes =
+    opts.maxPendingSouthHandshakes ?? DEFAULT_MAX_PENDING_SOUTH_HANDSHAKES;
   const forwardIdleCloseMs = opts.forwardIdleCloseMs ?? 60_000;
   const endpointDialBudgetMs = opts.endpointDialBudgetMs ?? 5_000;
 
@@ -261,6 +270,8 @@ export async function startLiveGatewayServer(opts: {
     ttlMs: 3_600_000,
   });
 
+  /** 监听成功后确定；在此之前不会有请求到达。 */
+  let audience = "";
   const machines = new MachineHub({
     registry: kernel.registry,
     bindings: kernel.machineBindings,
@@ -269,6 +280,7 @@ export async function startLiveGatewayServer(opts: {
     signer: opts.machineTicketSigner ?? (await makeMachineTicketSigner()),
     memory: podMemoryBudget,
     timers,
+    allowLoopbackDirect: () => isLoopbackOrigin(audience),
   });
 
   const stopping = new AbortController();
@@ -524,9 +536,10 @@ export async function startLiveGatewayServer(opts: {
   );
 
   const southUpgrades = new SourceRateLimiter({
-    limit: MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE,
+    limit: opts.maxSouthUpgradesPerSourcePerMinute ?? MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE,
     windowMs: 60_000,
   });
+  let pendingSouthHandshakes = 0;
   const sourceAddress = (req: http.IncomingMessage): string => {
     const forwarded = opts.trustForwardedFor
       ? String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1)?.trim()
@@ -777,14 +790,13 @@ export async function startLiveGatewayServer(opts: {
     });
   };
 
-  /** 监听成功后确定；在此之前不会有请求到达。 */
-  let audience = "";
   const agentApi = makeAgentHttpApi({
     enrollments: new EnrollmentService({
       registry: kernel.registry,
       cellRoutingChar: opts.cellRoutingChar,
       now: timers.now,
       monotonic: timers.monotonic,
+      maxPendingEnrollments: opts.maxPendingEnrollments,
     }),
     audience: () => audience,
     sourceAddress,
@@ -1111,6 +1123,33 @@ export async function startLiveGatewayServer(opts: {
       }
 
       if (frame.type === "SOUTH_COMMITTED_BATCH") {
+        const batch = frame.batch as unknown as {
+          pts?: unknown;
+          byteSize?: unknown;
+          events?: unknown;
+        };
+        const prevPts = frame.prevPts;
+        const batchPts = batch?.pts;
+        const byteSize = batch?.byteSize;
+        const validPts =
+          typeof prevPts === "number" &&
+          Number.isSafeInteger(prevPts) &&
+          prevPts >= 0 &&
+          typeof batchPts === "number" &&
+          Number.isSafeInteger(batchPts) &&
+          batchPts >= prevPts &&
+          batchPts - prevPts <= MAX_PTS_JUMP_PER_BATCH &&
+          typeof byteSize === "number" &&
+          Number.isSafeInteger(byteSize) &&
+          byteSize >= 0 &&
+          Array.isArray(batch?.events);
+        if (!validPts) {
+          securityGate.recordAudit(
+            `REJECT invalid_committed_batch agent=${agentId} prevPts=${String(prevPts)} pts=${String(batchPts)}`,
+          );
+          ws.close(1008, "INVALID_COMMITTED_BATCH");
+          return;
+        }
         kernel.onCommittedBatch({
           agentId: session.agentId,
           accountId: session.accountId,
@@ -1128,7 +1167,17 @@ export async function startLiveGatewayServer(opts: {
       }
 
       if (frame.type === "SOUTH_PUSH_SIGNALS") {
-        if (!Array.isArray(frame.signals)) {
+        if (
+          !Array.isArray(frame.signals) ||
+          frame.signals.some(
+            (s) =>
+              !s ||
+              typeof s !== "object" ||
+              typeof s.pushId !== "string" ||
+              s.pushId.length === 0 ||
+              s.pushId.length > 256,
+          )
+        ) {
           ws.close(1008, "INVALID_FRAME");
           return;
         }
@@ -1756,16 +1805,35 @@ export async function startLiveGatewayServer(opts: {
       return;
     }
 
-    if (
-      reqUrl.pathname.startsWith("/southbound/") &&
-      !southUpgrades.tryAcquire(sourceAddress(req), timers.monotonic())
-    ) {
-      socket.write(
-        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",
-      );
-      socket.destroy();
-      return;
+    if (reqUrl.pathname.startsWith("/southbound/")) {
+      if (!southUpgrades.tryAcquire(sourceAddress(req), timers.monotonic())) {
+        socket.write(
+          "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",
+        );
+        socket.destroy();
+        return;
+      }
+      if (pendingSouthHandshakes >= maxPendingSouthHandshakes) {
+        securityGate.recordAudit(
+          `REJECT south_handshake_cap pending=${pendingSouthHandshakes} source=${sourceAddress(req)}`,
+        );
+        socket.write(
+          "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n",
+        );
+        socket.destroy();
+        return;
+      }
     }
+
+    const acquireHandshakeSlot = (): (() => void) => {
+      pendingSouthHandshakes += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        pendingSouthHandshakes = Math.max(0, pendingSouthHandshakes - 1);
+      };
+    };
 
     if (reqUrl.pathname === "/southbound/control") {
       if (podDrain.isDraining) {
@@ -1777,6 +1845,8 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
 
+      const releaseSlot = acquireHandshakeSlot();
+      socket.once("close", releaseSlot);
       wssSouthControl.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
         startSouthHandshake<SouthHello>(ws, {
@@ -1785,12 +1855,14 @@ export async function startLiveGatewayServer(opts: {
           helloType: "SOUTH_HELLO",
           audience,
           timers,
+          timeoutMs: opts.southHandshakeTimeoutMs,
           routedAgentId: reqUrl.searchParams.get("agentId"),
           onAccepted: (identity, hello, nonce) => openControlSession(ws, identity, hello, nonce),
           onRejected: (reason) =>
             securityGate.recordAudit(
               `REJECT south_handshake pool=control reason=${reason} source=${sourceAddress(req)}`,
             ),
+          onSettled: releaseSlot,
         });
       });
       return;
@@ -1801,6 +1873,8 @@ export async function startLiveGatewayServer(opts: {
         socket.end("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n");
         return;
       }
+      const releaseSlot = acquireHandshakeSlot();
+      socket.once("close", releaseSlot);
       wssSouthMachine.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
         startSouthHandshake<MachineHello>(ws, {
@@ -1809,12 +1883,14 @@ export async function startLiveGatewayServer(opts: {
           helloType: "MACHINE_HELLO",
           audience,
           timers,
+          timeoutMs: opts.southHandshakeTimeoutMs,
           routedAgentId: reqUrl.searchParams.get("machineId"),
           onAccepted: (identity, hello) => machines.accept(ws, identity, hello),
           onRejected: (reason) =>
             securityGate.recordAudit(
               `REJECT south_handshake pool=machine reason=${reason} source=${sourceAddress(req)}`,
             ),
+          onSettled: releaseSlot,
         });
       });
       return;
@@ -1830,6 +1906,8 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
 
+      const releaseSlot = acquireHandshakeSlot();
+      socket.once("close", releaseSlot);
       wssSouthData.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
         startSouthHandshake<DataHello>(ws, {
@@ -1838,12 +1916,14 @@ export async function startLiveGatewayServer(opts: {
           helloType: "DATA_HELLO",
           audience,
           timers,
+          timeoutMs: opts.southHandshakeTimeoutMs,
           routedAgentId: reqUrl.searchParams.get("agentId"),
           onAccepted: (identity, hello) => openDataTunnel(ws, identity, hello),
           onRejected: (reason) =>
             securityGate.recordAudit(
               `REJECT south_handshake pool=forward reason=${reason} source=${sourceAddress(req)}`,
             ),
+          onSettled: releaseSlot,
         });
       });
       return;

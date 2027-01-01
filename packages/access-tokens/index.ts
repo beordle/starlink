@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import {
   createLocalJWKSet,
   createRemoteJWKSet,
+  customFetch,
   errors as joseErrors,
   jwtVerify,
   type JSONWebKeySet,
@@ -24,6 +25,7 @@ import {
   type ClientPrincipal,
   type ClientScope,
 } from "@starlink/gateway-contracts";
+import { livePlatform } from "@starlink/platform";
 
 export interface ClientAuthenticator {
   readonly authenticate: (
@@ -33,6 +35,9 @@ export interface ClientAuthenticator {
 
 /** 只接受非对称签名：验证方拿到公钥后不应具备签发能力。 */
 const ALLOWED_ALGORITHMS = ["EdDSA", "Ed25519", "ES256", "RS256", "PS256"];
+const MAX_BEARER_TOKEN_BYTES = 16 * 1024;
+const DEFAULT_JWKS_TIMEOUT_MS = 5_000;
+const DEFAULT_JWKS_MAX_BYTES = 256 * 1024;
 
 /** 这些错误说明公钥取不到，而不是令牌有问题，客户端应当重试而不是要求重新登录。 */
 const isKeySourceFailure = (err: unknown): boolean =>
@@ -44,11 +49,62 @@ const isKeySourceFailure = (err: unknown): boolean =>
 const unauthenticated = (message: string): ProtocolInvariantError =>
   new ProtocolInvariantError("UNAUTHENTICATED", message, false);
 
+/** 有界读取远端 JWKS：经 `@starlink/platform` 网络通道拉取，并限制单次响应体积，防止超大响应体拖垮进程内存。 */
+function makeBoundedJwksFetch(baseFetch: typeof fetch, maxBytes: number) {
+  return async (url: string, options?: RequestInit): Promise<Response> => {
+    const res = await baseFetch(url, options);
+    const contentLengthHeader = res.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`JWKS response Content-Length (${declared}) exceeds limit (${maxBytes})`);
+      }
+    }
+    if (!res.body) return res;
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`JWKS response body exceeds limit (${maxBytes} bytes)`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new Response(merged, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+  };
+}
+
 export interface JwtIssuerConfig {
   /** 内联公钥集，或签发方的 JWKS 地址。 */
   readonly jwks: JSONWebKeySet | URL;
   readonly issuer: string;
   readonly audience: string;
+  /** 拉取远端 JWKS 的超时（默认 5 秒）。 */
+  readonly jwksTimeoutMs?: number;
+  /** 远端 JWKS 响应体上限（默认 256 KiB）。 */
+  readonly jwksMaxBytes?: number;
+  /** 自定义网络拉取函数（默认经 `@starlink/platform` 的 `livePlatform.network.fetch`）。 */
+  readonly jwksFetch?: typeof fetch;
 }
 
 /** 验证签发方、受众、签名与有效期，并把失败归为“令牌无效”或“暂时取不到公钥”。 */
@@ -56,34 +112,52 @@ export function makeJwtVerifier<Principal>(
   opts: JwtIssuerConfig,
   toPrincipal: (subject: string, claims: JWTPayload) => Principal,
 ): (accessToken: string) => Effect.Effect<Principal, ProtocolInvariantError> {
+  const timeoutDuration = opts.jwksTimeoutMs ?? DEFAULT_JWKS_TIMEOUT_MS;
+  const maxBytes = opts.jwksMaxBytes ?? DEFAULT_JWKS_MAX_BYTES;
+  const baseFetch = opts.jwksFetch ?? livePlatform.network.fetch;
   const keys: JWTVerifyGetKey =
-    opts.jwks instanceof URL ? createRemoteJWKSet(opts.jwks) : createLocalJWKSet(opts.jwks);
-  return (accessToken) =>
-    Effect.flatMap(Clock.currentTimeMillis, (nowMs) => Effect.tryPromise({
-      try: async () => {
-        const { payload } = await jwtVerify(accessToken, keys, {
-          issuer: opts.issuer,
-          audience: opts.audience,
-          algorithms: ALLOWED_ALGORITHMS,
-          requiredClaims: ["sub", "exp"],
-          currentDate: new Date(nowMs),
-        });
-        if (typeof payload.sub !== "string" || payload.sub.length === 0) {
-          throw unauthenticated("Access token has no subject");
-        }
-        return toPrincipal(payload.sub, payload);
-      },
-      catch: (err) => {
-        if (err instanceof ProtocolInvariantError) return err;
-        return isKeySourceFailure(err)
-          ? new ProtocolInvariantError(
-              "AUTH_KEYS_UNAVAILABLE",
-              "Cannot load the keys that verify access tokens",
-              true,
-            )
-          : unauthenticated("Access token is invalid or expired");
-      },
-    }));
+    opts.jwks instanceof URL
+      ? createRemoteJWKSet(opts.jwks, {
+          timeoutDuration,
+          [customFetch]: makeBoundedJwksFetch(baseFetch, maxBytes),
+        })
+      : createLocalJWKSet(opts.jwks);
+  return (accessToken) => {
+    if (
+      typeof accessToken !== "string" ||
+      accessToken.length === 0 ||
+      Buffer.byteLength(accessToken, "utf8") > MAX_BEARER_TOKEN_BYTES
+    ) {
+      return Effect.fail(unauthenticated("Access token is missing or exceeds maximum length"));
+    }
+    return Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
+      Effect.tryPromise({
+        try: async () => {
+          const { payload } = await jwtVerify(accessToken, keys, {
+            issuer: opts.issuer,
+            audience: opts.audience,
+            algorithms: ALLOWED_ALGORITHMS,
+            requiredClaims: ["sub", "exp"],
+            currentDate: new Date(nowMs),
+          });
+          if (typeof payload.sub !== "string" || payload.sub.length === 0) {
+            throw unauthenticated("Access token has no subject");
+          }
+          return toPrincipal(payload.sub, payload);
+        },
+        catch: (err) => {
+          if (err instanceof ProtocolInvariantError) return err;
+          return isKeySourceFailure(err)
+            ? new ProtocolInvariantError(
+                "AUTH_KEYS_UNAVAILABLE",
+                "Cannot load the keys that verify access tokens",
+                true,
+              )
+            : unauthenticated("Access token is invalid or expired");
+        },
+      }),
+    );
+  };
 }
 
 export function makeJwtClientAuthenticator(opts: JwtIssuerConfig): ClientAuthenticator {
@@ -116,7 +190,12 @@ export function loadJwks(source: string): JSONWebKeySet | URL {
 }
 
 export function bearerToken(authorizationHeader: string | undefined): string | null {
-  return /^Bearer +([A-Za-z0-9._~+/=-]+)$/i.exec(authorizationHeader ?? "")?.[1] ?? null;
+  if (!authorizationHeader || authorizationHeader.length > MAX_BEARER_TOKEN_BYTES + 16) {
+    return null;
+  }
+  const token = /^Bearer +([A-Za-z0-9._~+/=-]+)$/i.exec(authorizationHeader)?.[1] ?? null;
+  if (token === null || token.length > MAX_BEARER_TOKEN_BYTES) return null;
+  return token;
 }
 
 export const authenticateBearer = <Principal>(

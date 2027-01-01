@@ -104,7 +104,12 @@ export {
 } from "@starlink/device-identity";
 export { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 export { AcpLifecycleNormalizer } from "./acpNormalizer.ts";
-export { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
+export {
+  T3EffectAcpProvider,
+  readSandboxedWorkspaceTextFile,
+  resolveSandboxedWorkspacePath,
+  writeSandboxedWorkspaceTextFile,
+} from "./t3EffectAcpProvider.ts";
 
 function toWireError(err: unknown): WireErrorPayload {
   if (err instanceof ProtocolInvariantError) {

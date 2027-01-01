@@ -1,26 +1,36 @@
 import { asMonotonicMs, type MonotonicMs } from "@starlink/gateway-contracts";
 
-/** 对尚未鉴权的请求按来源地址限流：固定窗口计数，窗口结束即遗忘。 */
+/** 对尚未鉴权的请求按来源地址限流：固定窗口计数，窗口结束即遗忘；同时限制总键数防止伪造来源撑爆内存。 */
 export class SourceRateLimiter {
   private readonly limit: number;
   private readonly windowMs: number;
+  private readonly maxKeys: number;
   private windowStartMs: MonotonicMs = asMonotonicMs(0);
   private readonly counts = new Map<string, number>();
 
-  constructor(opts: { readonly limit: number; readonly windowMs: number }) {
+  constructor(opts: {
+    readonly limit: number;
+    readonly windowMs: number;
+    readonly maxKeys?: number;
+  }) {
     this.limit = opts.limit;
     this.windowMs = opts.windowMs;
+    this.maxKeys = opts.maxKeys ?? 10_000;
   }
 
   /** 是否还有余量；不计数。 */
   allows(key: string, nowMs: MonotonicMs): boolean {
     this.roll(nowMs);
-    return (this.counts.get(key) ?? 0) < this.limit;
+    const current = this.counts.get(key);
+    if (current === undefined && this.counts.size >= this.maxKeys) return false;
+    return (current ?? 0) < this.limit;
   }
 
   record(key: string, nowMs: MonotonicMs): void {
     this.roll(nowMs);
-    this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
+    const current = this.counts.get(key);
+    if (current === undefined && this.counts.size >= this.maxKeys) return;
+    this.counts.set(key, (current ?? 0) + 1);
   }
 
   tryAcquire(key: string, nowMs: MonotonicMs): boolean {
