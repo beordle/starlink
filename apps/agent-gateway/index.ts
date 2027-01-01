@@ -24,7 +24,9 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FiberHandle from "effect/FiberHandle";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 
 import {
@@ -133,7 +135,7 @@ interface RemoteAgentControlSession {
   readonly ws: WebSocket;
   readonly handle: AgentConnectionHandle;
   readonly heartbeat: BidirectionalHeartbeatMonitor;
-  readonly stopHeartbeat: () => void;
+  readonly scope: Scope.Closeable;
   readonly pendingRpcs: Map<
     string,
     Deferred.Deferred<{ readonly hostEventLogId: string; readonly result: unknown }, ProtocolInvariantError>
@@ -323,11 +325,16 @@ export async function startLiveGatewayServer(opts: {
     session.pendingRpcs.clear();
   };
 
+  const serverScope = await runtime.runPromise(Scope.make());
+  const drainCutoffFiber = await runtime.runPromise(
+    FiberHandle.make<void, never>().pipe(Scope.provide(serverScope)),
+  );
+
   const retireControlSession = (
     session: RemoteAgentControlSession,
     err: ProtocolInvariantError,
   ): void => {
-    session.stopHeartbeat();
+    void runtime.runFork(Scope.close(session.scope, Exit.void));
     session.handle.active = false;
     failPendingRpcs(session, err);
   };
@@ -369,7 +376,6 @@ export async function startLiveGatewayServer(opts: {
     }
   });
 
-  let cancelDrainCutoff = (): void => {};
   const enforceDrainCutoff = (cutoffNowMs: number): void => {
     const step = podDrain.advanceDrainClock(cutoffNowMs);
     if (step.phase !== "cutoff_75_90s") return;
@@ -433,9 +439,15 @@ export async function startLiveGatewayServer(opts: {
         }
       }
       // 满 hardDrainCutoffOffsetMs（默认 75 秒）自动推进摘流时钟并强制切断所有残余连接与在途流。
-      cancelDrainCutoff = timers.after(hardDrainCutoffOffsetMs, () => {
-        enforceDrainCutoff(nowMs + hardDrainCutoffOffsetMs);
-      });
+      runtime.runFork(
+        FiberHandle.run(
+          drainCutoffFiber,
+          Effect.andThen(
+            Effect.sleep(`${hardDrainCutoffOffsetMs} millis`),
+            Effect.sync(() => enforceDrainCutoff(nowMs + hardDrainCutoffOffsetMs)),
+          ),
+        ),
+      );
     }
     return res;
   };
@@ -501,9 +513,14 @@ export async function startLiveGatewayServer(opts: {
     // 别的副本收下的指令、连在别的副本上的机器，都没有通知，在这里补上。
     for (const agentId of controlSessions.keys()) dispatchReady(agentId);
   };
-  const stopRechecking = timers.every(
-    opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS,
-    recheckConnections,
+  const recheckIntervalMs = opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS;
+  await runtime.runPromise(
+    Effect.forkIn(
+      Effect.forever(
+        Effect.andThen(Effect.sleep(`${recheckIntervalMs} millis`), Effect.sync(recheckConnections)),
+      ),
+      serverScope,
+    ),
   );
 
   const southUpgrades = new SourceRateLimiter({
@@ -571,7 +588,6 @@ export async function startLiveGatewayServer(opts: {
       return callRemoteHostRpc(agentId, accountId, method, params);
     });
 
-  const dispatcherScope = await runtime.runPromise(Scope.make());
   const dispatcher = await runtime.runPromise(
     makeMailboxDispatcher({
       ledger: kernel,
@@ -598,7 +614,7 @@ export async function startLiveGatewayServer(opts: {
             { ...request },
           ).pipe(Effect.map(({ result }) => result.status)),
       },
-    }).pipe(Scope.provide(dispatcherScope)),
+    }).pipe(Scope.provide(serverScope)),
   );
   const dispatchReady = (agentId: string): void => {
     void runtime.runPromise(dispatcher.dispatchReady(agentId)).catch(() => {});
@@ -846,19 +862,33 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
       const nonce = `probe_${randomUUID()}`;
-      const alive = await new Promise<boolean>((resolve) => {
-        const cancel = timers.after(TAKEOVER_PROBE_MS, () => resolve(false));
-        current.livenessProbes.set(nonce, () => {
-          cancel();
-          resolve(true);
-        });
-        sendJson(current.ws, {
-          type: "SOUTH_PING",
-          nonce,
-          serverNowMs: timers.now(),
-        } satisfies SouthboundControlGatewayToHostFrame);
-      });
-      current.livenessProbes.delete(nonce);
+      const alive = await runtime.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const replied = yield* Deferred.make<void>();
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                current.livenessProbes.set(nonce, () => {
+                  Deferred.doneUnsafe(replied, Effect.void);
+                });
+                sendJson(current.ws, {
+                  type: "SOUTH_PING",
+                  nonce,
+                  serverNowMs: timers.now(),
+                } satisfies SouthboundControlGatewayToHostFrame);
+              }),
+              () =>
+                Effect.sync(() => {
+                  current.livenessProbes.delete(nonce);
+                }),
+            );
+            const outcome = yield* Deferred.await(replied).pipe(
+              Effect.timeoutOption(`${TAKEOVER_PROBE_MS} millis`),
+            );
+            return Option.isSome(outcome);
+          }),
+        ),
+      );
       if (alive) {
         throw new ProtocolInvariantError(
           "AGENT_ALREADY_RUNNING",
@@ -955,35 +985,7 @@ export async function startLiveGatewayServer(opts: {
       periodBaseMs: southHeartbeatIntervalMs,
       rng: random,
     });
-    const stopHeartbeat =
-      southHeartbeatIntervalMs > 0
-        ? timers.every(southHeartbeatIntervalMs, () => {
-            if (ws.readyState !== ws.OPEN) return;
-            if (blackholedSouthControlSockets.has(ws)) {
-              // Simulated half-open TCP blackhole (`VF10`): probe fires into blackhole & counts missed Pong!
-              const step = heartbeat.stepProbeTick();
-              if (step.status === "dead_half_open") {
-                ws.terminate();
-              }
-              return;
-            }
-            const step = heartbeat.stepProbeTick();
-            if (step.status === "dead_half_open") {
-              ws.terminate();
-              return;
-            }
-            sendJson(ws, {
-              type: "SOUTH_PING",
-              nonce: step.nonce,
-              ackedPongNonce:
-                timers.monotonic() - session.credentialCheckedAtMs < propagationMs
-                  ? session.lastPongNonce
-                  : undefined,
-              serverNowMs: timers.now(),
-            } satisfies SouthboundControlGatewayToHostFrame);
-          })
-        : () => {};
-
+    const sessionScope = Scope.forkUnsafe(serverScope);
     const session: RemoteAgentControlSession = {
       agentId,
       accountId,
@@ -999,10 +1001,48 @@ export async function startLiveGatewayServer(opts: {
       ws,
       handle,
       heartbeat,
-      stopHeartbeat,
+      scope: sessionScope,
       pendingRpcs: new Map(),
     };
     controlSessions.set(agentId, session);
+
+    if (southHeartbeatIntervalMs > 0) {
+      runtime.runFork(
+        Effect.forkIn(
+          Effect.forever(
+            Effect.andThen(
+              Effect.sleep(`${southHeartbeatIntervalMs} millis`),
+              Effect.sync(() => {
+                if (ws.readyState !== ws.OPEN) return;
+                if (blackholedSouthControlSockets.has(ws)) {
+                  // Simulated half-open TCP blackhole (`VF10`): probe fires into blackhole & counts missed Pong!
+                  const step = heartbeat.stepProbeTick();
+                  if (step.status === "dead_half_open") {
+                    ws.terminate();
+                  }
+                  return;
+                }
+                const step = heartbeat.stepProbeTick();
+                if (step.status === "dead_half_open") {
+                  ws.terminate();
+                  return;
+                }
+                sendJson(ws, {
+                  type: "SOUTH_PING",
+                  nonce: step.nonce,
+                  ackedPongNonce:
+                    timers.monotonic() - session.credentialCheckedAtMs < propagationMs
+                      ? session.lastPongNonce
+                      : undefined,
+                  serverNowMs: timers.now(),
+                } satisfies SouthboundControlGatewayToHostFrame);
+              }),
+            ),
+          ),
+          sessionScope,
+        ),
+      );
+    }
 
     ws.on("message", (raw) => {
       const decoded = decodeSouthboundControlHostToGatewayFrame(String(raw));
@@ -1395,23 +1435,36 @@ export async function startLiveGatewayServer(opts: {
         northboundOutputRelays.set(ws, clientOutputRelay);
 
         /** 授权到期即断开；续期后重新计时。 */
-        let cancelExpiry = (): void => {};
+        const expiryFiber = Effect.runSync(
+          FiberHandle.make<void, never>().pipe(Scope.provide(serverScope)),
+        );
         const armExpiryTimer = (): void => {
-          cancelExpiry();
-          if (ws.readyState !== ws.OPEN) return;
+          if (ws.readyState !== ws.OPEN) {
+            runtime.runFork(FiberHandle.clear(expiryFiber));
+            return;
+          }
           const leftMs = session.authorization.expiresAtMs - timers.now();
           if (leftMs <= 0) {
+            runtime.runFork(FiberHandle.clear(expiryFiber));
             ws.close(WS_CLOSE_AUTH_EXPIRED, "AUTH_EXPIRED");
             return;
           }
-          cancelExpiry = timers.after(Math.min(leftMs, MAX_TIMER_MS), armExpiryTimer);
+          runtime.runFork(
+            FiberHandle.run(
+              expiryFiber,
+              Effect.andThen(
+                Effect.sleep(`${Math.min(leftMs, MAX_TIMER_MS)} millis`),
+                Effect.sync(armExpiryTimer),
+              ),
+            ),
+          );
         };
         armExpiryTimer();
 
         ws.on("close", () => {
           accSet?.delete(ws);
           clientOutputRelay.close();
-          cancelExpiry();
+          runtime.runFork(FiberHandle.clear(expiryFiber));
           // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
           kernel.disconnectDevice(session);
         });
@@ -1864,9 +1917,7 @@ export async function startLiveGatewayServer(opts: {
     debugSouthDataClients: () => wssSouthData.clients,
     close: async () => {
       stopping.abort();
-      cancelDrainCutoff();
-      stopRechecking();
-      for (const ctrl of controlSessions.values()) ctrl.stopHeartbeat();
+      await runtime.runPromise(Scope.close(serverScope, Exit.void));
       for (const pool of forwardPoolsByAgent.values()) {
         await runtime.runPromise(pool.shutdown()).catch(() => {});
       }
@@ -1878,7 +1929,6 @@ export async function startLiveGatewayServer(opts: {
       for (const ws of wssSouthData.clients) ws.terminate();
       for (const ws of wssSouthMachine.clients) ws.terminate();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-      await runtime.runPromise(Scope.close(dispatcherScope, Exit.void));
       await runtime.dispose();
       try {
         db.close();

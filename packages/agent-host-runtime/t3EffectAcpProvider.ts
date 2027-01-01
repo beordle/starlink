@@ -945,18 +945,24 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     return { status: "unknown" };
   }
 
+  private shutdownPromise: Promise<void> | null = null;
+
   async shutdown(): Promise<void> {
-    await this.runtime.runPromise(Scope.close(this.lifecycleScope, Exit.void));
-    await this.runtime.runPromise(
-      this.connectionLock.withPermits(1)(
-        Effect.gen({ self: this }, function* () {
-          const deadScope = this.resetDeadConnectionStateSync();
-          if (deadScope) {
-            yield* Scope.close(deadScope, Exit.void).pipe(Effect.ignore);
-          }
-        }),
-      ),
-    );
-    await this.runtime.dispose();
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownPromise = (async () => {
+      await this.runtime.runPromise(Scope.close(this.lifecycleScope, Exit.void));
+      await this.runtime.runPromise(
+        this.connectionLock.withPermits(1)(
+          Effect.gen({ self: this }, function* () {
+            const deadScope = this.resetDeadConnectionStateSync();
+            if (deadScope) {
+              yield* Scope.close(deadScope, Exit.void).pipe(Effect.ignore);
+            }
+          }),
+        ),
+      );
+      await this.runtime.dispose();
+    })();
+    return this.shutdownPromise;
   }
 }

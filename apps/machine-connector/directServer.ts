@@ -2,11 +2,19 @@
  * 直连入口（规范 §6.7 第 3 点）：大脑不经网关，直接连到这台机器。
  *
  * 每条连接包装成与中转相同的流，交给同一段准入代码，因此两条路径的票据、围栏与执行进程完全一致。
+ * 证书轮换定时器与每条连接的超时截止线均由 `Effect` `Scope` + `FiberHandle` 托管，
+ * 关闭服务或连接断开时自动中断，无手工 `cancelDeadline` 与孤儿定时器。
  */
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
 import type { Socket } from "node:net";
+
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FiberHandle from "effect/FiberHandle";
+import * as Scope from "effect/Scope";
 
 import {
   ENDPOINT_STREAM_LIMITS,
@@ -57,28 +65,74 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
   server.maxConnections = MAX_CONNECTIONS;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
 
+  const serverScope = Scope.makeUnsafe();
+  const withClock = <A, E, R>(eff: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.provideService(eff, Clock.Clock, timers.clock);
+
   // 证书会定期更换；为此重启会结束正在执行的命令，所以原地重新读取。
-  const stopReloading =
-    tls &&
-    timers.every(CERT_RELOAD_MS, () => {
-      try {
-        secure!.setSecureContext(loadCertificate(tls));
-      } catch (err) {
-        opts.onNotice?.({ code: "TLS_CERTIFICATE_RELOAD_FAILED", message: String(err) });
-      }
-    });
+  if (tls && secure) {
+    const reloadLoop = Effect.forever(
+      Effect.andThen(
+        Effect.sleep(`${CERT_RELOAD_MS} millis`),
+        Effect.sync(() => {
+          try {
+            secure.setSecureContext(loadCertificate(tls));
+          } catch (err) {
+            opts.onNotice?.({ code: "TLS_CERTIFICATE_RELOAD_FAILED", message: String(err) });
+          }
+        }),
+      ),
+    );
+    Effect.runSync(withClock(Effect.forkIn(reloadLoop, serverScope)));
+  }
 
   const sockets = new Set<Socket>();
-  server.on("upgrade", (req: http.IncomingMessage, raw, first: Buffer) => {
+  const onUpgrade = (req: http.IncomingMessage, raw: unknown, first: Buffer): void => {
     const socket = raw as Socket;
-    sockets.add(socket);
-    socket.on("error", () => {});
-    socket.setKeepAlive(true, KEEP_ALIVE_MS);
-    let cancelDeadline = timers.after(ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS, () => socket.destroy());
-    socket.once("close", () => {
-      sockets.delete(socket);
-      cancelDeadline();
-    });
+    const connScope = Scope.forkUnsafe(serverScope);
+    const deadlineHandle = Effect.runSync(Scope.provide(connScope)(FiberHandle.make<void, never>()));
+
+    const armDeadline = (ms: number): void => {
+      Effect.runFork(
+        withClock(
+          FiberHandle.run(
+            deadlineHandle,
+            Effect.andThen(
+              Effect.sleep(`${ms} millis`),
+              Effect.sync(() => {
+                if (!socket.destroyed) socket.destroy();
+              }),
+            ),
+          ),
+        ),
+      );
+    };
+
+    const closeConnScope = (): void => {
+      void Effect.runPromise(Scope.close(connScope, Exit.void));
+    };
+
+    Effect.runSync(
+      Scope.provide(connScope)(
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            sockets.add(socket);
+            socket.on("error", () => {});
+            socket.setKeepAlive(true, KEEP_ALIVE_MS);
+            socket.once("close", closeConnScope);
+          }),
+          () =>
+            Effect.sync(() => {
+              sockets.delete(socket);
+              socket.off("close", closeConnScope);
+              if (!socket.destroyed) socket.destroy();
+            }),
+        ),
+      ),
+    );
+
+    armDeadline(ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS);
+
     if (req.url !== machineConnectPath(opts.machineId)) {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", () => socket.destroy());
       return;
@@ -94,8 +148,7 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
       const { status, headers } = answer as EndpointResponseHead;
       const accepted = status === 101;
       if (!accepted) {
-        cancelDeadline();
-        cancelDeadline = timers.after(REFUSAL_LINGER_MS, () => socket.destroy());
+        armDeadline(REFUSAL_LINGER_MS);
       }
       const lines = Object.entries(headers).flatMap(([name, value]) =>
         (typeof value === "string" ? [value] : value).map((item) => `${name}: ${item}\r\n`),
@@ -107,17 +160,36 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
       );
     };
     opts.onStream(Object.assign(socket, { head, respond }), head);
-  });
-
-  const boundPort = await network.listen(server, { host, port });
-  return {
-    port: boundPort,
-    close: async () => {
-      stopReloading?.();
-      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-      server.closeAllConnections();
-      for (const socket of sockets) socket.destroy();
-      await closed;
-    },
   };
+
+  Effect.runSync(
+    Scope.provide(serverScope)(
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          server.on("upgrade", onUpgrade);
+        }),
+        () =>
+          Effect.sync(() => {
+            server.off("upgrade", onUpgrade);
+          }),
+      ),
+    ),
+  );
+
+  try {
+    const boundPort = await network.listen(server, { host, port });
+    return {
+      port: boundPort,
+      close: async () => {
+        await Effect.runPromise(Scope.close(serverScope, Exit.void));
+        const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+        server.closeAllConnections();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      },
+    };
+  } catch (err) {
+    await Effect.runPromise(Scope.close(serverScope, Exit.void));
+    throw err;
+  }
 }

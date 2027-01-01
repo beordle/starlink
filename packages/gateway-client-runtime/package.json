@@ -11,7 +11,8 @@
     "./node": "./node.ts",
     "./connectionSupervisor": "./connectionSupervisor.ts",
     "./outbox": "./outbox.ts",
-    "./outboxStore": "./outboxStore.ts"
+    "./outboxStore": "./outboxStore.ts",
+    "./wireSchemas": "./wireSchemas.ts"
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",
