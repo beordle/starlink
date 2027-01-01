@@ -6,7 +6,9 @@ import { createHash } from "node:crypto";
 import type * as http from "node:http";
 
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import {
@@ -20,6 +22,7 @@ import {
 } from "@starlink/gateway-contracts";
 
 import type { Timers } from "@starlink/platform";
+import { safeParseJsonText } from "@starlink/platform/wireSchemas";
 import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
 import type { AgentRegistry } from "./agentRegistry.ts";
 import type { CloudAgents } from "./cloudAgents.ts";
@@ -59,7 +62,33 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
 const invalidRequest = (): ProtocolInvariantError =>
   new ProtocolInvariantError("INVALID_REQUEST", "Request body is invalid", false);
 
-async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+const BoundedRequiredText = Schema.String.check(Schema.isMinLength(1)).check(
+  Schema.isMaxLength(256),
+);
+
+const SignedBodySchema = Schema.Struct({
+  request: Schema.String,
+});
+
+const CreateCloudAgentBodySchema = Schema.Struct({
+  requestId: BoundedRequiredText,
+  accountId: BoundedRequiredText,
+  displayName: Schema.optional(Schema.Unknown),
+});
+
+const LaunchRequestSchema = Schema.Struct({
+  launchId: BoundedRequiredText,
+  previousInstance: Schema.Literals(["terminated", "unknown"]),
+  dataOrigin: Schema.Literals(["same_volume", "restored_backup"]),
+});
+
+const BindMachineRequestSchema = Schema.Struct({
+  machineId: BoundedRequiredText,
+  workspaceDir: Schema.String,
+  shareWorkspace: Schema.optional(Schema.Boolean),
+});
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req as AsyncIterable<Buffer>) {
@@ -69,47 +98,39 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
     }
     chunks.push(chunk);
   }
-  try {
-    const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (body && typeof body === "object") return body as Record<string, unknown>;
-  } catch {
-    // 统一报告为请求无效。
+  const parsed = safeParseJsonText(Buffer.concat(chunks).toString("utf8"), MAX_BODY_BYTES);
+  if (!parsed.ok) {
+    if (parsed.code === "FRAME_TOO_LARGE") {
+      throw new ProtocolInvariantError("REQUEST_BODY_TOO_LARGE", "Request body too large", false);
+    }
+    throw invalidRequest();
   }
-  throw invalidRequest();
+  return parsed.value;
+}
+
+function decodeBodyOrThrow<T>(
+  raw: unknown,
+  schema: Schema.Top,
+  onFailure: () => ProtocolInvariantError = invalidRequest,
+): T {
+  const decoded = Schema.decodeUnknownOption(schema as Schema.Decoder<T, never>)(raw);
+  if (Option.isNone(decoded)) throw onFailure();
+  return decoded.value;
 }
 
 async function readSignedBody(req: http.IncomingMessage): Promise<string> {
-  const { request } = await readJsonBody(req);
-  if (typeof request !== "string") throw invalidProof();
-  return request;
+  const parsed = await readJsonBody(req);
+  return decodeBodyOrThrow<{ readonly request: string }>(parsed, SignedBodySchema, invalidProof)
+    .request;
 }
-
-const requireText = (value: unknown): string => {
-  if (typeof value !== "string" || value.length === 0 || value.length > 256) throw invalidRequest();
-  return value;
-};
 
 /** 声明有误时必须拒绝，不能取缺省值：两项都关系到是否会双跑或丢数据。 */
-function parseLaunchRequest(body: Record<string, unknown>): LaunchRequest {
-  const { previousInstance, dataOrigin } = body;
-  if (
-    (previousInstance !== "terminated" && previousInstance !== "unknown") ||
-    (dataOrigin !== "same_volume" && dataOrigin !== "restored_backup")
-  ) {
-    throw invalidRequest();
-  }
-  return { launchId: requireText(body["launchId"]), previousInstance, dataOrigin };
+function parseLaunchRequest(body: unknown): LaunchRequest {
+  return decodeBodyOrThrow<LaunchRequest>(body, LaunchRequestSchema);
 }
 
-function parseBindRequest(body: Record<string, unknown>): BindMachineRequest {
-  const { workspaceDir, shareWorkspace } = body;
-  if (
-    typeof workspaceDir !== "string" ||
-    (shareWorkspace !== undefined && typeof shareWorkspace !== "boolean")
-  ) {
-    throw invalidRequest();
-  }
-  return { machineId: requireText(body["machineId"]), workspaceDir, shareWorkspace };
+function parseBindRequest(body: unknown): BindMachineRequest {
+  return decodeBodyOrThrow<BindMachineRequest>(body, BindMachineRequestSchema);
 }
 
 /** 同一编排方以相同 `requestId` 重试时得到同一个编号，无须另存幂等记录。 */
@@ -231,13 +252,17 @@ export function makeAgentHttpApi(deps: {
     req: http.IncomingMessage,
     principal: OrchestratorPrincipal,
   ) => {
-    const body = await readJsonBody(req);
-    const agentId = cloudAgentId(principal, requireText(body["requestId"]));
+    const body = decodeBodyOrThrow<{
+      readonly requestId: string;
+      readonly accountId: string;
+      readonly displayName?: unknown;
+    }>(await readJsonBody(req), CreateCloudAgentBodySchema);
+    const agentId = cloudAgentId(principal, body.requestId);
     cloudAgents.create(
       {
         agentId,
-        accountId: requireText(body["accountId"]),
-        displayName: displayText(body["displayName"], "云端 Agent"),
+        accountId: body.accountId,
+        displayName: displayText(body.displayName, "云端 Agent"),
         orchestratorId: principal.orchestratorId,
       },
       timers.now(),

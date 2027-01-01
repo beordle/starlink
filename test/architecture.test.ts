@@ -146,12 +146,16 @@ test("契约包与客户端核心零 Node.js 依赖（面向 QuickJS / 原生宿
   }
 });
 
-/** 所有 WebSocket / 隧道网络边界必须经 effect/Schema 严格解码，禁止裸 `JSON.parse(...) as Frame`。 */
+/** 所有 WebSocket / 隧道 / HTTP 网络边界必须经 effect/Schema 严格解码，禁止裸 `JSON.parse(...) as Frame`。 */
 const NETWORK_BOUNDARY_FILES = [
   "apps/agent-gateway/index.ts",
+  "apps/agent-gateway/agentHttpApi.ts",
   "apps/agent-gateway/southHandshake.ts",
+  "apps/agent-orchestrator/index.ts",
+  "apps/cloudfs-metadata/index.ts",
   "apps/machine-connector/index.ts",
   "packages/agent-host-runtime/index.ts",
+  "packages/agent-host-runtime/cloudHost.ts",
   "packages/gateway-client-runtime/driver.ts",
   "packages/machine-link/engineEndpoint.ts",
   "packages/tunnel-forward/webSocketTunnel.ts",
@@ -202,6 +206,14 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
     ],
   },
   {
+    file: "packages/agent-host-runtime/cloudHost.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /ManagedRuntime\.make/, /Deferred\.makeUnsafe/],
+    mustNotContain: [
+      [/\blet\s+closing\s*=/, "用 Deferred shutdownSignal + Scope.close 替代可变 closing 标志位"],
+      [/\blet\s+wake\s*=/, "用 Effect.raceFirst + Deferred 替代手工 wake 回调"],
+    ],
+  },
+  {
     file: "packages/agent-host-runtime/t3EffectAcpProvider.ts",
     mustContain: [/FiberHandle\.make/, /FiberSet\.make/, /connectionLock/],
     mustNotContain: [
@@ -243,6 +255,13 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
     mustNotContain: [
       [/\bcancelTimeout\b/, "用 FiberHandle 替代手工 cancelTimeout"],
       [/\bnew\s+AbortController\b/, "用 Effect 结构化并发中断替代手工 AbortController"],
+    ],
+  },
+  {
+    file: "apps/cloudfs-metadata/index.ts",
+    mustContain: [/Effect\.acquireRelease/, /ManagedRuntime\.make/, /FiberSet\.makeRuntime/, /Scope\.close/],
+    mustNotContain: [
+      [/\bJSON\.parse\s*\(/, "用 safeParseJsonText + effect/Schema 替代裸 JSON.parse"],
     ],
   },
   {
