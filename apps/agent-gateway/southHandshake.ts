@@ -124,6 +124,8 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
           throw invalidProof();
         }
         if (ws.readyState !== ws.OPEN) return;
+        // 握手校验已通过，进入 onAccepted 之前即解除拦截，避免对端收到 WELCOME 后立刻发来的业务帧被误判。
+        ws.off("message", rejectEarlyFrame);
         await opts.onAccepted(identity, hello, nonce);
       } catch (err) {
         reject(err);

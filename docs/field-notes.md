@@ -33,6 +33,8 @@
 - 测反压要看线上的帧，或把额度设小。Node.js 的流自带 16 KiB 缓冲，数据量小时永远不会触发。
 - **新测试要故意弄坏代码，确认它会失败。** 验证回归测试时用 git 里真实的旧代码，不要手写近似的旧行为。
 - 客户端属性测试不要总是整体替换 `NorthboundTransportDriver`，否则会绕过 `driver.ts` 里的看门狗、续期与 `ws.send` 清理；应切在最薄的 `ClientWebSocket` / `ClientHttp` Service 上。看门狗判活必须用单调递增的帧计数，不能比较墙钟时间戳（NTP 回拨或同毫秒收帧会误杀健康连接）。
+- 子进程被杀或崩溃时，stdout 管道 EOF（`AcpTransportError` / `AcpInputStreamEndedError`）可能早于内核收割 `handle.exitCode` 到达；`T3EffectAcpProvider` 若只在 `exitCode` 回调里清理连接，下一轮 Turn 就会复用死连接并超时/失败（探针 B5 偶发超时的根因）。
+- 编排方计算网关时差与空闲倒计时必须用单调时钟（`timers.monotonic()`）而不是墙钟（`timers.now()`），否则 NTP 墙钟前跳会把健康大脑误判为超期停机；同理，WebSocket 握手完成后到异步初始化结束之间的 `close` / `error` / 首帧业务消息窗口必须提前挂好或卸载监听。
 
 ## 全 mock 世界
 

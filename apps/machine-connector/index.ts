@@ -161,9 +161,15 @@ export async function startMachineConnector(opts: {
   const serve = (stream: InboundTunnelStream, head: LocalRequestHead): void =>
     void admit(stream, head).catch((err) => refuse(stream, err));
 
-  const onMessage = (text: string): void => {
-    const frame = JSON.parse(text) as GatewayToMachineFrame;
-    if (frame.type === "MACHINE_ACCESS") sessions.applyAccess(frame.access);
+  const onMessage = (ws: WebSocket, text: string): void => {
+    let frame: GatewayToMachineFrame;
+    try {
+      frame = JSON.parse(text) as GatewayToMachineFrame;
+    } catch {
+      ws.close(1007, "MALFORMED_JSON");
+      return;
+    }
+    if (frame?.type === "MACHINE_ACCESS") sessions.applyAccess(frame.access);
   };
 
   const scheduleReconnect = (): void => {
@@ -173,6 +179,7 @@ export async function startMachineConnector(opts: {
   };
 
   const connect = (): void => {
+    if (closing) return;
     const ws = new WebSocket(
       `${audience.replace(/^http/, "ws")}/southbound/machine?machineId=${encodeURIComponent(machineId)}`,
       { agent: network.agent, maxPayload: MAX_FRAME_BYTES },
@@ -191,7 +198,7 @@ export async function startMachineConnector(opts: {
         agentId: machineId,
         workerBootId,
       } satisfies SouthProofClaims);
-      if (ws.readyState !== ws.OPEN) return;
+      if (closing || ws.readyState !== ws.OPEN) return;
       ws.send(
         JSON.stringify({
           type: "MACHINE_HELLO",
@@ -204,12 +211,22 @@ export async function startMachineConnector(opts: {
     };
 
     const onHandshake = (raw: unknown): void => {
-      const frame = JSON.parse(String(raw)) as GatewayToMachineFrame;
-      if (frame.type === "SOUTH_CHALLENGE") {
+      if (closing) {
+        ws.terminate();
+        return;
+      }
+      let frame: GatewayToMachineFrame;
+      try {
+        frame = JSON.parse(String(raw)) as GatewayToMachineFrame;
+      } catch {
+        ws.close(1007, "MALFORMED_JSON");
+        return;
+      }
+      if (frame?.type === "SOUTH_CHALLENGE") {
         answer(frame.nonce).catch(() => ws.terminate());
         return;
       }
-      if (frame.type !== "MACHINE_WELCOME") return;
+      if (frame?.type !== "MACHINE_WELCOME") return;
       cancelTimeout();
       ws.off("message", onHandshake);
       ticketKey = frame.ticketKey;
@@ -221,7 +238,7 @@ export async function startMachineConnector(opts: {
         socket: ws,
         timers,
         maxStreams: MAX_BRAIN_STREAMS,
-        onMessage,
+        onMessage: (text) => onMessage(ws, text),
         onStream: (stream) => serve(stream, stream.head as LocalRequestHead),
         onClosed: () => {},
       });

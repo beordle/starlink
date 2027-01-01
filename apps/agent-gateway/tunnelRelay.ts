@@ -168,15 +168,10 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
       ),
     );
 
-  const exchange = Effect.fnUntraced(function* ({
-    connect,
-    path,
-    requestId,
-    forwardsHeader,
-    req,
-    res,
-    upgrade,
-  }: RelayRequest) {
+  const exchange = Effect.fnUntraced(function* (
+    { connect, path, requestId, forwardsHeader, req, res, upgrade }: RelayRequest,
+    onUpgraded: () => void,
+  ) {
     const { connection, workerConnSeq } = yield* connect;
     const hasUnsizedBody = req.headers["transfer-encoding"] !== undefined;
     const stream = yield* openStream(connection, {
@@ -195,6 +190,7 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
     const { status, headers } = yield* awaitResponseHead(stream, upgrade !== undefined);
     if (upgrade && status === 101) {
       const { socket, first } = upgrade;
+      onUpgraded();
       res.detachSocket(socket as Parameters<typeof res.detachSocket>[0]);
       const lines = Object.entries(headers).flatMap(([name, value]) =>
         (Array.isArray(value) ? value : [value]).map((item) => `${name}: ${item}`),
@@ -232,8 +228,11 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
     const { req, res, upgrade } = request;
     const caller = upgrade?.socket ?? res;
     if (caller.destroyed) return;
+    let upgraded = false;
     const fiber = opts.fork(
-      exchange(request).pipe(
+      exchange(request, () => {
+        upgraded = true;
+      }).pipe(
         Effect.timeoutOrElse({
           duration: `${maxLifetimeMs} millis`,
           orElse: () =>
@@ -243,7 +242,12 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
         }),
         Effect.catchCause((cause) =>
           Effect.sync(() => {
-            if (!Cause.hasInterruptsOnly(cause)) reportFailure(res, toProtocolError(Cause.squash(cause)));
+            if (Cause.hasInterruptsOnly(cause)) return;
+            if (upgraded) {
+              upgrade?.socket.destroy();
+              return;
+            }
+            reportFailure(res, toProtocolError(Cause.squash(cause)));
           }),
         ),
         Effect.ensuring(
