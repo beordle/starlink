@@ -38,12 +38,16 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # Quint 首次使用时下载的模拟器、模型检查器与 Lean
+      # Quint 首次使用时下载的模拟器、模型检查器与 Lean。只随 Quint 的版本变化：
+      # 匿名下载会受 GitHub 限流，不能每次改动别的依赖都重新下载。
+      - id: quint
+        run: echo "version=$(node -p "require('@informalsystems/quint/package.json').version")" >> "$GITHUB_OUTPUT"
       - if: contains(matrix.script, 'model') || contains(matrix.script, 'proofs')
         uses: actions/cache@v4
         with:
           path: ~/.quint
-          key: quint-${{ startsWith(matrix.script, 'verify') && matrix.script || 'run' }}-${{ hashFiles('package-lock.json') }}
+          key: quint-${{ startsWith(matrix.script, 'verify') && matrix.script || 'run' }}-${{ steps.quint.outputs.version }}
+          restore-keys: quint-${{ startsWith(matrix.script, 'verify') && matrix.script || 'run' }}-
       - if: matrix.script != 'test:linux'
         run: npm run ${{ matrix.script }}
       # 节点程序要用到 cgroup、系统用户和防火墙
