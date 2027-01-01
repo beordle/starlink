@@ -167,8 +167,9 @@ sudo node apps/vmia-node/bin.ts --config node.json
 
 ```bash
 npm ci
+npm run mock          # 全 mock 演示：不需要账号、服务器或模型，几秒走完唤醒、执行、节点断电、换节点、删数据
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (4/4) + 数据删除 (4/4) + 镜像打包 (1/1) -> 163/163 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界与平台接口 (3/3) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (4/4) + 数据删除 (4/4) + 镜像打包 (1/1) + 全 mock 整链路 (4/4，另有随机故障 1 项) -> 169/169 PASS
 sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、系统用户与防火墙，vmia 用替身 (4/4)
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
@@ -177,6 +178,14 @@ npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的证明，约 2 分�
 ```
 
 `test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，目前有数据删除与编排两个模型。改了这两个模型的规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
+
+### 全 mock 世界
+
+`apps/simulation` 让整套生产代码在一个进程里运行，外界全部换成替身：虚拟时间、内存网络、假的 Codex、vmia 与对象存储（规范 §11.6）。
+
+- `npm run mock -- --seed 7`：换一组网络延迟，走一遍演示。
+- `test/simulation.test.ts` 是固定场景；`test/simulation.property.test.ts` 随机安排任务与故障（崩溃、断电、断网），检查命令不重复执行、数据不误删、任务都有结局。
+- 新增会访问外界的代码时，时间、随机数、网络与子进程一律从 `@starlink/platform` 取得，否则架构测试会失败。
 
 ### 属性测试
 

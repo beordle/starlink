@@ -1,23 +1,29 @@
 /** 宿主机调用网关 HTTP 接口：区分“网关明确拒绝”与“暂时连不上”。 */
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
+import type { Platform } from "@starlink/platform";
+
+const REQUEST_TIMEOUT_MS = 15_000;
 
 export async function gatewayRequest<T>(
+  { network, timers }: Platform,
   url: string,
   body?: { readonly request: string },
 ): Promise<T> {
   let res: Response;
   let json: unknown;
   try {
-    res = await fetch(url, {
-      ...(body && {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+    [res, json] = await timers.within(REQUEST_TIMEOUT_MS, async (signal) => {
+      const answered = await network.fetch(url, {
+        ...(body && {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        redirect: "error",
+        signal,
+      });
+      return [answered, await answered.json()] as const;
     });
-    json = await res.json();
   } catch (err) {
     throw new ProtocolInvariantError(
       "GATEWAY_UNREACHABLE",

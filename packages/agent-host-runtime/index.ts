@@ -12,7 +12,6 @@ import { WebSocket } from "ws";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
@@ -69,6 +68,7 @@ import {
   prepareHostDatabase,
   readHostIdentity,
 } from "./hostIdentity.ts";
+import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import { HostStateReporter } from "./hostState.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
 import { startMachineExecution } from "./machineExecution.ts";
@@ -188,9 +188,13 @@ export async function startAgentHostDaemon(opts: {
   readonly executeOnMachine?: { readonly codexPath: string };
   /** `/a/{agentId}/*` 转发到的本机 HTTP 服务，例如 `http://127.0.0.1:3000`；缺省不提供。 */
   readonly endpointOrigin?: string;
+  readonly platform?: PlatformLayer;
 }): Promise<AgentHostDaemonHandle> {
+  const platform = opts.platform ?? platformLive;
+  const services = await Effect.runPromise(Effect.provide(openPlatform, platform));
+  const { timers, network, random } = services;
   const serveEndpoint = opts.endpointOrigin
-    ? makeLocalEndpointServer(parseEndpointOrigin(opts.endpointOrigin))
+    ? makeLocalEndpointServer(parseEndpointOrigin(opts.endpointOrigin), network)
     : endpointNotConfigured;
 
   const unlockData = lockHostData(opts.dbPath);
@@ -225,11 +229,14 @@ export async function startAgentHostDaemon(opts: {
   }
   const { agentId, accountId } = enrollment.identity;
   const isCloud = enrollment.identity.hostMode === "cloud_managed";
-  const lease = new AuthorityLease({ leaseMs: opts.authorityLeaseMs });
+  const lease = new AuthorityLease({
+    leaseMs: opts.authorityLeaseMs,
+    clock: () => ({ monotonicMs: timers.monotonic(), wallMs: timers.now() }),
+  });
   /** 当前 Control 连接使用的密钥；Data 连接与之相同。 */
   let sessionKey: HostKey | null = enrollment.key;
 
-  const runtime = ManagedRuntime.make(Layer.empty);
+  const runtime = ManagedRuntime.make(platform);
   const hostLock = Semaphore.makeUnsafe(1);
   const workerWakeQueue = await runtime.runPromise(Queue.unbounded<boolean>());
   let stopping = false;
@@ -247,8 +254,9 @@ export async function startAgentHostDaemon(opts: {
   const controlBackoff = new TunnelBackoffController({
     baseMs: opts.reconnectDelayMs ?? 300,
     capMs: Math.max(1_000, (opts.reconnectDelayMs ?? 300) * 10),
+    rng: random,
   });
-  const controlHeartbeat = new BidirectionalHeartbeatMonitor({ periodBaseMs: 20_000 });
+  const controlHeartbeat = new BidirectionalHeartbeatMonitor({ periodBaseMs: 20_000, rng: random });
 
   let controlWs: WebSocket | null = null;
   let dataTunnel: TunnelConnection | null = null;
@@ -262,7 +270,7 @@ export async function startAgentHostDaemon(opts: {
   const dialSouth = (path: "control" | "data"): WebSocket => {
     const ws = new WebSocket(
       `${gatewayWsBaseUrl}/southbound/${path}?agentId=${encodeURIComponent(agentId)}`,
-      { handshakeTimeout: HANDSHAKE_TIMEOUT_MS, maxPayload: MAX_SOUTH_FRAME_BYTES },
+      { agent: network.agent, maxPayload: MAX_SOUTH_FRAME_BYTES },
     );
     openSockets.add(ws);
     ws.once("close", () => openSockets.delete(ws));
@@ -275,9 +283,9 @@ export async function startAgentHostDaemon(opts: {
       [...openSockets].map(
         (ws) =>
           new Promise<void>((resolve) => {
-            const timer = setTimeout(() => ws.terminate(), CLOSE_TIMEOUT_MS);
+            const cancel = timers.after(CLOSE_TIMEOUT_MS, () => ws.terminate());
             ws.once("close", () => {
-              clearTimeout(timer);
+              cancel();
               resolve();
             });
             ws.on("error", () => {});
@@ -340,6 +348,7 @@ export async function startAgentHostDaemon(opts: {
     };
     const connection = makeWebSocketTunnel({
       socket: ws,
+      timers,
       maxStreams: MAX_ENDPOINT_STREAMS,
       onStream: (stream) => {
         stream.once("close", closeIfDrained);
@@ -377,8 +386,7 @@ export async function startAgentHostDaemon(opts: {
     dataDialCount += 1;
     inFlightDataDial = new Promise<void>((resolve, reject) => {
       const ws = dialSouth("data");
-      const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
-      handshakeTimer.unref?.();
+      const cancelTimeout = timers.after(HANDSHAKE_TIMEOUT_MS, () => ws.terminate());
 
       const answerChallenge = async (nonce: string): Promise<void> => {
         if (!sessionKey) throw new Error("Credential has been cleared");
@@ -402,7 +410,7 @@ export async function startAgentHostDaemon(opts: {
         if (frame.type === "SOUTH_CHALLENGE") {
           void answerChallenge(frame.nonce).catch(() => ws.terminate());
         } else if (frame.type === "DATA_WELCOME") {
-          clearTimeout(handshakeTimer);
+          cancelTimeout();
           ws.off("message", onHandshake);
           openDataTunnel(ws, frame.connId);
           resolve();
@@ -412,7 +420,7 @@ export async function startAgentHostDaemon(opts: {
       ws.on("error", reject);
       // 凭证是否失效只由 Control 连接判断：轮换期间 Data 连接可能恰好用了刚被取代的密钥。
       ws.on("close", (code, reason) => {
-        clearTimeout(handshakeTimer);
+        cancelTimeout();
         reject(new SouthConnectionClosed("forward", code, String(reason)));
       });
     }).finally(() => {
@@ -442,26 +450,27 @@ export async function startAgentHostDaemon(opts: {
     const answer = Promise.withResolvers<MachineTicketGrant>();
     pendingTickets.set(requestId, answer);
     const giveUp = (): void => answer.reject(gatewayUnreachable());
-    const timer = setTimeout(giveUp, TICKET_TIMEOUT_MS);
+    const cancel = timers.after(TICKET_TIMEOUT_MS, giveUp);
     ws.once("close", giveUp);
     sendControlFrame({ type: "SOUTH_MACHINE_TICKET_REQ", requestId });
     try {
       return await answer.promise;
     } finally {
-      clearTimeout(timer);
+      cancel();
       ws.off("close", giveUp);
       pendingTickets.delete(requestId);
     }
   };
-  let machineExecution: Awaited<ReturnType<typeof startMachineExecution>> | null = null;
+  let machineExecution: Effect.Success<ReturnType<typeof startMachineExecution>> | null = null;
   try {
     machineExecution = opts.executeOnMachine
-      ? await startMachineExecution({
+      ? await runtime.runPromise(startMachineExecution({
           ...opts.executeOnMachine,
+          platform: services,
           gatewayUrl: opts.gatewayUrl,
           requestTicket: requestMachineTicket,
           onNotice: opts.onNotice,
-        })
+        }))
       : null;
   } catch (err) {
     await runtime.dispose();
@@ -476,6 +485,7 @@ export async function startAgentHostDaemon(opts: {
     opts.customProvider !== undefined
       ? null
       : new T3EffectAcpProvider({
+          platform,
           providerInstanceId: "inst_acp_local",
           workspaceDir: opts.workspaceDir,
           command: opts.acpCommand ?? (machineExecution ? "codex-acp" : "opencode"),
@@ -502,7 +512,7 @@ export async function startAgentHostDaemon(opts: {
                       runId: ev.runId,
                       runAttemptId: ev.runAttemptId,
                       providerInstanceId: ev.providerInstanceId,
-                      nowMs: Date.now(),
+                      nowMs: timers.now(),
                       mutation: ev.mutation,
                     });
                     Queue.offerUnsafe(workerWakeQueue, true);
@@ -544,10 +554,10 @@ export async function startAgentHostDaemon(opts: {
 
   // 1. Run crash recovery (`recoverAfterProcessLoss`) BEFORE connecting Southbound sockets!
   if (enrollment.identity.needsDisasterRecovery) {
-    kernel.bootstrapFromAsyncDisasterBackup(`elog_${agentId}_${randomUUID()}`, Date.now());
+    kernel.bootstrapFromAsyncDisasterBackup(`elog_${agentId}_${randomUUID()}`, timers.now());
     clearDisasterRecoveryFlag(db);
   }
-  kernel.recoverAfterProcessLoss(Date.now());
+  kernel.recoverAfterProcessLoss(timers.now());
 
   // 2. Define real-time `EventSink` committed batch & push listeners (`B32` + `SOUTH_PUB_ACK` Fix):
   const liveListeners = {
@@ -593,7 +603,7 @@ export async function startAgentHostDaemon(opts: {
       while (progressed && !stopping) {
         progressed = yield* hostLock.withPermits(1)(
           Effect.sync(() => {
-            const nowMs = Date.now();
+            const nowMs = timers.now();
             const settled = kernel.settleDeadlines(nowMs, opts.earlyStopGraceMs);
             const eff = canClaimEffects()
               ? kernel.stepEffectWorker(undefined, nowMs, { startTurns: !draining })
@@ -618,7 +628,7 @@ export async function startAgentHostDaemon(opts: {
       );
       if (nextDeadlineMs !== null) {
         const maybeWake = yield* Queue.take(workerWakeQueue).pipe(
-          Effect.timeoutOption(Math.max(1, nextDeadlineMs - Date.now())),
+          Effect.timeoutOption(Math.max(1, nextDeadlineMs - timers.now())),
         );
         if (maybeWake._tag === "Some" && !maybeWake.value) break;
       } else {
@@ -705,7 +715,7 @@ export async function startAgentHostDaemon(opts: {
               conversationId: String(p.conversationId),
               expectedRecovery: p.expectedRecovery as ExpectedRecoveryScope,
               requireExpectedRecovery: true,
-              nowMs: Number(p.nowMs ?? Date.now()),
+              nowMs: Number(p.nowMs ?? timers.now()),
             });
             Queue.offerUnsafe(workerWakeQueue, true);
             break;
@@ -719,7 +729,7 @@ export async function startAgentHostDaemon(opts: {
               targetEventLogId: (p.targetEventLogId as string | null) ?? null,
               commandCreatedAtMs: p.commandCreatedAtMs as number | undefined,
               ttlExpiredAtGateway: Boolean(p.ttlExpiredAtGateway),
-              claimNowMs: Number(p.claimNowMs ?? Date.now()),
+              claimNowMs: Number(p.claimNowMs ?? timers.now()),
               remainingBudgetMs: p.remainingBudgetMs as number | undefined,
               monotonicElapsedSinceClaimMs: Number(p.monotonicElapsedSinceClaimMs ?? 0),
               claimDispatchedAtMonotonicMs: kernel.nowMonotonicMs(),
@@ -734,9 +744,9 @@ export async function startAgentHostDaemon(opts: {
               commandId: String(p.commandId),
               submittedEventLogId: (p.submittedEventLogId as string | null) ?? null,
               dispatchedEventLogId: (p.dispatchedEventLogId as string | null) ?? null,
-              commandCreatedAtMs: Number(p.commandCreatedAtMs ?? Date.now()),
+              commandCreatedAtMs: Number(p.commandCreatedAtMs ?? timers.now()),
               payloadSha256: String(p.payloadSha256 ?? ""),
-              nowMs: Number(p.nowMs ?? Date.now()),
+              nowMs: Number(p.nowMs ?? timers.now()),
             });
             break;
 
@@ -784,7 +794,7 @@ export async function startAgentHostDaemon(opts: {
    * 一条连接上至多尝试一次。
    */
   const rotateKey = async (ws: WebSocket, nonce: string): Promise<void> => {
-    const next = await generateHostKey(Date.now());
+    const next = await generateHostKey(timers.now());
     keyStore.update({ pendingRotation: next });
     const proof = await signWithHostKey(next, AGENT_JWS_TYPE.rotation, "jwk", {
       aud: audience,
@@ -825,8 +835,7 @@ export async function startAgentHostDaemon(opts: {
       let handshakeNonce = "";
       let rotationStarted = false;
       let helloSentAt = lease.now();
-      const handshakeTimer = setTimeout(() => ws.terminate(), HANDSHAKE_TIMEOUT_MS);
-      handshakeTimer.unref?.();
+      const cancelTimeout = timers.after(HANDSHAKE_TIMEOUT_MS, () => ws.terminate());
 
       const answerChallenge = async (nonce: string): Promise<void> => {
         handshakeNonce = nonce;
@@ -870,18 +879,18 @@ export async function startAgentHostDaemon(opts: {
               return;
             }
             welcomed = true;
-            clearTimeout(handshakeTimer);
+            cancelTimeout();
             // 网关在收到 HELLO 之后才核对凭证，因此可以从发出 HELLO 时起算。
             lease.renewFrom(helloSentAt);
             Queue.offerUnsafe(workerWakeQueue, true);
-            controlBackoff.markReady(Date.now());
+            controlBackoff.markReady(timers.now());
             void runtime
               .runPromise(
                 hostLock.withPermits(1)(
                   Effect.sync(() => {
                     if (controlWs === ws && ws.readyState === ws.OPEN) {
                       kernel.setListeners(liveListeners);
-                      kernel.flushPendingPublications(Date.now());
+                      kernel.flushPendingPublications(timers.now());
                       hostState?.reset();
                       reportHostState();
                     }
@@ -895,7 +904,7 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "SOUTH_PING") {
-          controlBackoff.recordValidPong(Date.now());
+          controlBackoff.recordValidPong(timers.now());
           if (frame.ackedPongNonce !== undefined) {
             lease.renewFromPong(frame.ackedPongNonce);
             Queue.offerUnsafe(workerWakeQueue, true);
@@ -906,7 +915,7 @@ export async function startAgentHostDaemon(opts: {
             nonce: frame.nonce,
             headPts: kernel.syncMeta.lastPts,
           });
-          const keyAgeMs = sessionKey ? Date.now() - sessionKey.createdAtMs : 0;
+          const keyAgeMs = sessionKey ? timers.now() - sessionKey.createdAtMs : 0;
           if (!isCloud && !rotationStarted && keyAgeMs >= (opts.keyMaxAgeMs ?? DEFAULT_KEY_MAX_AGE_MS)) {
             rotationStarted = true;
             void rotateKey(ws, handshakeNonce).catch((err: unknown) =>
@@ -954,7 +963,7 @@ export async function startAgentHostDaemon(opts: {
         }
 
         if (frame.type === "SOUTH_DRAIN") {
-          const nowMs = Date.now();
+          const nowMs = timers.now();
           controlBackoff.onRetryableFailure(nowMs, {
             retryAfterMs: Math.max(0, frame.earliestRedialAtMs - nowMs),
             spreadMs: frame.spreadMs,
@@ -968,7 +977,7 @@ export async function startAgentHostDaemon(opts: {
       });
 
       ws.once("close", (code, reason) => {
-        clearTimeout(handshakeTimer);
+        cancelTimeout();
         if (controlWs === ws) {
           kernel.setListeners({});
           kernel.resetInFlightPublicationsOnDisconnect();
@@ -990,7 +999,7 @@ export async function startAgentHostDaemon(opts: {
         }
       }
       if (!stopping && myGen === connectGeneration) {
-        controlBackoff.onRetryableFailure(Date.now());
+        controlBackoff.onRetryableFailure(timers.now());
         Queue.offerUnsafe(reconnectWakeQueue, true);
       }
     });
@@ -1046,7 +1055,7 @@ export async function startAgentHostDaemon(opts: {
         if (ctrlAlive) break;
         const waitMs = Math.max(
           reconnectDelayMs,
-          Math.min(2_000, controlBackoff.remainingCooldownMs(Date.now())),
+          Math.min(2_000, controlBackoff.remainingCooldownMs(timers.now())),
         );
         yield* Effect.sleep(`${waitMs} millis`);
         if (stopping || isIdentityEnded()) break;
@@ -1059,7 +1068,7 @@ export async function startAgentHostDaemon(opts: {
         if (reconnExit._tag === "Success") {
           break;
         }
-        controlBackoff.onRetryableFailure(Date.now());
+        controlBackoff.onRetryableFailure(timers.now());
       }
     }
   });

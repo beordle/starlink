@@ -1,0 +1,27 @@
+{
+  "name": "@starlink/simulation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@effect/platform-node": "^4.2.3",
+    "@starlink/access-tokens": "*",
+    "@starlink/agent-gateway": "*",
+    "@starlink/agent-host-runtime": "*",
+    "@starlink/agent-orchestrator": "*",
+    "@starlink/cloudfs-metadata": "*",
+    "@starlink/gateway-client-runtime": "*",
+    "@starlink/gateway-contracts": "*",
+    "@starlink/gateway-testkit": "*",
+    "@starlink/machine-connector": "*",
+    "@starlink/machine-link": "*",
+    "@starlink/platform": "*",
+    "@starlink/vmia-node": "*",
+    "effect": "^4.2.3",
+    "effect-acp": "*",
+    "ws": "^8.23.4"
+  }
+}

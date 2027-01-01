@@ -12,6 +12,7 @@
     "@starlink/access-tokens": "*",
     "@starlink/cloudfs-metadata": "*",
     "@starlink/gateway-contracts": "*",
+    "@starlink/platform": "*",
     "aws4fetch": "^1.0.20",
     "effect": "^4.2.3",
     "jose": "^6.3.1"

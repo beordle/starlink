@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 
 import { startLiveGatewayServer, type LiveGatewayServerHandle } from "@starlink/agent-gateway";
+import { livePlatform } from "@starlink/platform";
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
 import { makeJwtOrchestratorAuthenticator } from "@starlink/agent-gateway/orchestratorAuth";
@@ -321,7 +322,7 @@ test("租约从发出应答时起算，时钟跳变按过期处理", () => {
 });
 
 test("授权的等待、重试与灾备标记", async () => {
-  const { registry, cloudAgents } = new StatelessAgentGateway();
+  const { registry, cloudAgents } = new StatelessAgentGateway(new DatabaseSync(":memory:"), { now: Date.now });
   cloudAgents.create({ agentId: "ag", accountId: ACCOUNT, displayName: "x", orchestratorId: "o" }, 0);
   const request: LaunchRequest = {
     launchId: "l1",
@@ -392,6 +393,7 @@ test("从备份恢复时轮换 eventLogId，且只引导一次；兑换后崩溃
       dbPath: old.dbPath,
       keyStore: crashing,
       launchGrant,
+      platform: livePlatform,
     }),
     /simulated crash/,
   );
@@ -449,7 +451,7 @@ test("创建云端 Agent 可以重试；同一 requestId 不能换账号", async
 
 test("旧版数据库升级后保留凭证与身份", async () => {
   const gatewayDb = new DatabaseSync(":memory:");
-  const old = new StatelessAgentGateway(gatewayDb);
+  const old = new StatelessAgentGateway(gatewayDb, { now: Date.now });
   const key = registerTestAgent(old, { agentId: "ag", accountId: ACCOUNT });
   const { sql } = gatewayDb
     .prepare("SELECT sql FROM sqlite_master WHERE name = 'agent_credentials'")
@@ -463,7 +465,7 @@ test("旧版数据库升级后保留凭证与身份", async () => {
     DROP TABLE agent_launches;
     PRAGMA user_version = 411;
   `);
-  const { registry, cloudAgents } = new StatelessAgentGateway(gatewayDb);
+  const { registry, cloudAgents } = new StatelessAgentGateway(gatewayDb, { now: Date.now });
   assert.equal(registry.requireActiveCredential(key.credentialId).agent.agentId, "ag");
   cloudAgents.create({ agentId: "ag-c", accountId: ACCOUNT, displayName: "c", orchestratorId: "o" }, 0);
   const { launchGrant } = registry.createLaunch(

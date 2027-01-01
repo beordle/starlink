@@ -28,7 +28,7 @@ const ALL_SCOPES = "agent.read agent.write agent.approve agent.endpoint agent.ma
 
 /** 也可用来扮演云端编排方，此时须给出与账号系统不同的签发方和受众。 */
 export async function createTestIdentityProvider(
-  opts: { readonly issuer?: string; readonly audience?: string } = {},
+  opts: { readonly issuer?: string; readonly audience?: string; readonly now?: () => number } = {},
 ): Promise<TestIdentityProvider> {
   const { publicKey, privateKey } = await generateKeyPair("EdDSA", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
@@ -40,14 +40,16 @@ export async function createTestIdentityProvider(
     audience,
     jwks: { keys: [{ ...publicJwk, kid, alg: "EdDSA", use: "sig" }] },
     privateKeyPem: await exportPKCS8(privateKey),
-    issue: (accountId, token) =>
-      new SignJWT({ scope: token?.scope ?? ALL_SCOPES })
+    issue: (accountId, token) => {
+      const nowSeconds = Math.floor((opts.now ?? Date.now)() / 1_000);
+      return new SignJWT({ scope: token?.scope ?? ALL_SCOPES })
         .setProtectedHeader({ alg: "EdDSA", kid })
         .setIssuer(issuer)
         .setAudience(token?.audience ?? audience)
         .setSubject(accountId)
-        .setIssuedAt()
-        .setExpirationTime(Math.floor(Date.now() / 1_000) + (token?.ttlSeconds ?? 3_600))
-        .sign(privateKey),
+        .setIssuedAt(nowSeconds)
+        .setExpirationTime(nowSeconds + (token?.ttlSeconds ?? 3_600))
+        .sign(privateKey);
+    },
   };
 }

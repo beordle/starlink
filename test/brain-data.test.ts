@@ -6,17 +6,26 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
-import { startOrchestrator, type GatewayClient } from "@starlink/agent-orchestrator";
-import { deleteBrainData } from "@starlink/agent-orchestrator/brainData";
+import { GatewayClient, startOrchestrator } from "@starlink/agent-orchestrator";
+import { BrainData, brainDataLayer } from "@starlink/agent-orchestrator/brainData";
 import { ProtocolInvariantError, type CloudAgentState, type CloudAgentStates } from "@starlink/gateway-contracts";
+import { platformLive } from "@starlink/platform";
 import { createTestIdentityProvider, waitForCondition } from "@starlink/gateway-testkit";
 
 import { openBrainStorage } from "./support/brainStorage.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
-const never = new AbortController().signal;
+
+const eraseBrainData = (storage: Parameters<typeof brainDataLayer>[0], session: string): Promise<void> =>
+  BrainData.use((it) => it.erase(session)).pipe(
+    Effect.provide(brainDataLayer(storage).pipe(Layer.provide(platformLive))),
+    Effect.runPromise,
+  );
 
 test("只删这一台的对象；此后旧大脑不能提交，会话不能再打开；大脑自己的令牌删不了", async (t) => {
   const s = await openBrainStorage(t);
@@ -26,7 +35,7 @@ test("只删这一台的对象；此后旧大脑不能提交，会话不能再�
   s.objects.add("other/ag-1/0000000000000001");
 
   assert.equal((await s.call("ag-1", "DELETE", "")).status, 401);
-  await deleteBrainData(s.options, "ag-1", never);
+  await eraseBrainData(s.options, "ag-1");
   assert.deepEqual(
     [...s.objects].sort(),
     ["brains/ag-1", "brains/ag-10/0000000000000001", "brains/ag-2/0000000000000001", "other/ag-1/0000000000000001"],
@@ -34,13 +43,13 @@ test("只删这一台的对象；此后旧大脑不能提交，会话不能再�
   assert.deepEqual((await s.commit("ag-1", term, 5, 6)).body, { error: "stale_term" });
   assert.equal(await s.open("ag-1"), 409);
   assert.equal(await s.open("ag-10"), 200);
-  await deleteBrainData(s.options, "ag-1", never);
+  await eraseBrainData(s.options, "ag-1");
 });
 
 test("会话没有结束就不碰对象；中途失败、列举异常或列出别处的对象时报错，重做后删完", async (t) => {
   const s = await openBrainStorage(t);
   await s.write("ag", 5);
-  const remove = (options = s.options) => deleteBrainData(options, "ag", never);
+  const remove = (options = s.options) => eraseBrainData(options, "ag");
 
   await assert.rejects(remove({ ...s.options, metadataSecret: "x".repeat(32) }), /answered 401/);
   assert.deepEqual(s.requests, []);
@@ -64,10 +73,10 @@ test("会话没有结束就不碰对象；中途失败、列举异常或列出�
 
   s.objects.add("brains/x/1");
   for (const session of ["", ".", "..", "x/", "a b"]) {
-    await assert.rejects(deleteBrainData(s.options, session, never), /Refusing/);
+    await assert.rejects(eraseBrainData(s.options, session), /Refusing/);
   }
   for (const prefix of ["", "/", "brains/"]) {
-    await assert.rejects(deleteBrainData({ ...s.options, prefix }, "x", never), /Refusing/);
+    await assert.rejects(eraseBrainData({ ...s.options, prefix }, "x"), /Refusing/);
   }
   assert.equal(s.objects.size, 1);
 });
@@ -78,18 +87,16 @@ const openOrchestrator = async (t: TestContext) => {
   const users = await createTestIdentityProvider();
   let current: CloudAgentStates = { version: "0", serverNowMs: 0, agents: [] };
   let asked: string | null = null;
-  const gateway: GatewayClient = {
-    states: async (since, signal) => {
-      asked = since;
-      while (current.version === since) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        signal.throwIfAborted();
-      }
-      return current;
-    },
-    createAgent: async () => ({ agentId: "mine" }),
+  const gateway = Layer.succeed(GatewayClient, {
+    states: (since) =>
+      Effect.gen(function* () {
+        asked = since;
+        while (current.version === since) yield* Effect.sleep(5);
+        return current;
+      }),
+    createAgent: () => Effect.succeed({ agentId: "mine" }),
     createLaunch: () => assert.fail("不应启动"),
-  };
+  });
   const notices: string[] = [];
   const orchestrator = await startOrchestrator({
     dbPath: ":memory:",

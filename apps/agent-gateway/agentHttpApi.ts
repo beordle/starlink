@@ -4,7 +4,6 @@
  */
 import { createHash } from "node:crypto";
 import type * as http from "node:http";
-import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   AGENT_JWS_TYPE,
@@ -16,6 +15,7 @@ import {
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
 
+import type { Timers } from "@starlink/platform";
 import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
 import type { AgentRegistry } from "./agentRegistry.ts";
 import type { CloudAgents } from "./cloudAgents.ts";
@@ -140,6 +140,7 @@ export function makeAgentHttpApi(deps: {
   readonly cloudAgents: CloudAgents;
   /** 网关停止服务时触发，让等待中的请求立即返回。 */
   readonly stopping: AbortSignal;
+  readonly timers: Timers;
   readonly machineBindings: MachineBindings;
   readonly unbindAgent: (accountId: string, agentId: string) => void;
   readonly onEnrolled: (event: {
@@ -150,7 +151,7 @@ export function makeAgentHttpApi(deps: {
   }) => void;
   readonly audit: (line: string) => void;
 }): (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean {
-  const { enrollments, registry, cloudAgents, machineBindings, audit } = deps;
+  const { enrollments, registry, cloudAgents, machineBindings, audit, timers } = deps;
 
   const run = (res: http.ServerResponse, operation: string, work: () => unknown): void => {
     void (async () => work())().then(
@@ -226,7 +227,7 @@ export function makeAgentHttpApi(deps: {
         displayName: displayText(body["displayName"], "云端 Agent"),
         orchestratorId: principal.orchestratorId,
       },
-      Date.now(),
+      timers.now(),
     );
     audit(`ACCEPT cloud_agent_create agent=${agentId} by=${principal.orchestratorId}`);
     return { agentId };
@@ -238,7 +239,7 @@ export function makeAgentHttpApi(deps: {
     agentId: string,
   ) => {
     const request = parseLaunchRequest(await readJsonBody(req));
-    const created = registry.createLaunch(agentId, request, Date.now());
+    const created = registry.createLaunch(agentId, request, timers.now());
     audit(
       `ACCEPT launch agent=${agentId} previous=${request.previousInstance} data=${request.dataOrigin} by=${principal.orchestratorId}`,
     );
@@ -254,15 +255,12 @@ export function makeAgentHttpApi(deps: {
     const since = new URL(req.url ?? "/", "http://gateway").searchParams.get("since");
     const abandoned = new AbortController();
     res.once("close", () => abandoned.abort());
-    const signal = AbortSignal.any([
-      abandoned.signal,
-      deps.stopping,
-      AbortSignal.timeout(CLOUD_STATE_MAX_WAIT_MS),
-    ]);
+    const signal = AbortSignal.any([abandoned.signal, deps.stopping]);
+    const giveUpAtMs = timers.monotonic() + CLOUD_STATE_MAX_WAIT_MS;
     for (;;) {
-      const states = cloudAgents.list(orchestratorId, Date.now());
-      if (states.version !== since || signal.aborted) return states;
-      await sleep(CLOUD_STATE_POLL_MS, undefined, { signal }).catch(() => {});
+      const states = cloudAgents.list(orchestratorId, timers.now());
+      if (states.version !== since || signal.aborted || timers.monotonic() >= giveUpAtMs) return states;
+      await timers.sleep(CLOUD_STATE_POLL_MS, signal).catch(() => {});
     }
   };
 
@@ -277,7 +275,7 @@ export function makeAgentHttpApi(deps: {
       launchGrant,
       credentialId: signed.credentialId,
       publicKeyJwk: signed.publicKeyJwk,
-      nowMs: Date.now(),
+      nowMs: timers.now(),
     });
     audit(`ACCEPT launch_redeem agent=${redeemed.agentId} credential=${redeemed.credentialId}`);
     return redeemed;
@@ -300,7 +298,7 @@ export function makeAgentHttpApi(deps: {
       return { binding: null };
     }
     const request = parseBindRequest(await readJsonBody(req));
-    const binding = machineBindings.bind(accountId, agentId, request, Date.now());
+    const binding = machineBindings.bind(accountId, agentId, request, timers.now());
     audit(`ACCEPT machine_bind agent=${agentId} machine=${binding.machineId} account=${accountId}`);
     return { binding: toView(binding) };
   };

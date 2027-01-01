@@ -51,13 +51,7 @@ interface Permission {
 }
 
 /** 到时执行一次，返回取消函数。 */
-export type Schedule = (run: () => void, delayMs: number) => () => void;
-
-const systemSchedule: Schedule = (run, delayMs) => {
-  const timer = setTimeout(run, delayMs);
-  timer.unref();
-  return () => clearTimeout(timer);
-};
+export type Schedule = (delayMs: number, run: () => void) => () => void;
 
 const denied = (message: string): ProtocolInvariantError =>
   new ProtocolInvariantError("MACHINE_ACCESS_DENIED", message, true);
@@ -74,11 +68,11 @@ export class BrainSessions {
   constructor(opts: {
     readonly start: (brain: Brain) => Promise<ExecProcess>;
     readonly abandonedAfterMs?: number;
-    readonly schedule?: Schedule;
+    readonly schedule: Schedule;
   }) {
     this.start = opts.start;
     this.abandonedAfterMs = opts.abandonedAfterMs ?? MACHINE_ABANDONED_AFTER_MS;
-    this.schedule = opts.schedule ?? systemSchedule;
+    this.schedule = opts.schedule;
   }
 
   /** 网关给出的完整状态：不在其中的绑定一律作废。 */
@@ -114,9 +108,8 @@ export class BrainSessions {
     session.cancelAbandon = null;
     const release = (): void => {
       if (session.connections.delete(onEnded) && session.connections.size === 0) {
-        session.cancelAbandon = this.schedule(
-          () => this.end(session, denied("The agent did not come back")),
-          this.abandonedAfterMs,
+        session.cancelAbandon = this.schedule(this.abandonedAfterMs, () =>
+          this.end(session, denied("The agent did not come back")),
         );
       }
     };

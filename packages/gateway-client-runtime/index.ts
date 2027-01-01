@@ -47,6 +47,7 @@ import {
   type RunPromptDetailView,
   type TimelineItemView,
 } from "@starlink/gateway-contracts";
+import { Network, platformLive, type PlatformLayer } from "@starlink/platform";
 import {
   makeConnectionSupervisor,
   type ConnectionState,
@@ -100,9 +101,10 @@ const requestWsTicket = async (
     readonly deviceId: string;
     readonly platform: IssueWsTicketRequest["platform"];
   },
+  network: Network["Service"],
   signal: AbortSignal,
 ): Promise<IssueWsTicketResponse> => {
-  const res = await fetch(`${opts.gatewayHttpBaseUrl}/v1/ws-tickets`, {
+  const res = await network.fetch(`${opts.gatewayHttpBaseUrl}/v1/ws-tickets`, {
     method: "POST",
     signal,
     headers: {
@@ -147,20 +149,20 @@ export function makeLiveWebSocketDriverLayer(opts: {
   readonly platform: "ios" | "android" | "web" | "desktop";
   /** 有请求在等待而整条连接持续无下行帧，达到此时长即判定连接已死。此前会先报告 `unanswered`。 */
   readonly silentRpcTimeoutMs?: number;
-}): Layer.Layer<NorthboundTransportDriver> {
+}): Layer.Layer<NorthboundTransportDriver, never, Network> {
   const silentRpcTimeoutMs = opts.silentRpcTimeoutMs ?? 5_000;
   const silenceCheckMs = Math.min(PROTOCOL_LIMITS.UNANSWERED_REQUEST_PROBE_MS, silentRpcTimeoutMs);
   let socketSeq = 1;
   let rpcSeq = 1;
 
-  return Layer.succeed(
+  return Layer.effect(
     NorthboundTransportDriver,
-    NorthboundTransportDriver.of({
+    Effect.map(Network, (network) => NorthboundTransportDriver.of({
       connect: (onPushFrame, report) =>
         Effect.gen(function* () {
           // 1. Issue short-lived one-time `wsTicket` over HTTP POST:
           const ticketResp = yield* Effect.tryPromise({
-            try: (signal) => requestWsTicket(opts, signal),
+            try: (signal) => requestWsTicket(opts, network, signal),
             catch: (err) =>
               err instanceof ProtocolInvariantError
                 ? err
@@ -168,8 +170,8 @@ export function makeLiveWebSocketDriverLayer(opts: {
           });
 
           const socketId = `nbws_${opts.deviceId}_${socketSeq++}`;
-          const nowMs = yield* Clock.currentTimeMillis;
-          const lastFrameAtMs = yield* Ref.make(nowMs);
+          const clock = yield* Clock.Clock;
+          const lastFrameAtMs = yield* Ref.make(clock.currentTimeMillisUnsafe());
           const pendingRpcs = new Map<
             string,
             Deferred.Deferred<
@@ -183,10 +185,10 @@ export function makeLiveWebSocketDriverLayer(opts: {
             Effect.try({
               try: () => {
                 const url = `${opts.gatewayWsBaseUrl}/northbound?ticket=${encodeURIComponent(ticketResp.ticket)}&platform=${opts.platform}`;
-                const client = new WebSocket(url);
+                const client = new WebSocket(url, { agent: network.agent });
 
                 client.on("message", (raw) => {
-                  Effect.runSync(Ref.set(lastFrameAtMs, Date.now()));
+                  Effect.runSync(Ref.set(lastFrameAtMs, clock.currentTimeMillisUnsafe()));
                   let frame: NorthboundDownlinkFrame;
                   try {
                     frame = JSON.parse(String(raw)) as NorthboundDownlinkFrame;
@@ -375,7 +377,7 @@ export function makeLiveWebSocketDriverLayer(opts: {
             rpc: callRpc,
           };
         }),
-    }),
+    })),
   );
 }
 
@@ -548,7 +550,7 @@ export class AmgClientService extends Context.Service<
             emitSnapshot();
             if (connection.state().phase === "connected") outbox.onConnected();
           },
-          onReplaced: () => resyncLiveAgents(),
+          onInstalled: () => resyncAgents(),
         });
 
         // 晚于连接创建，因此先于连接关闭：停止发送之后才断开。
@@ -615,13 +617,18 @@ export class AmgClientService extends Context.Service<
           runBackground(Effect.ignore(syncAgent(agentId)));
         };
 
-        // B7：换到新连接后重新同步在线 Agent，使网关重新登记 `syncWait` 并补齐断线期间的增量。
-        const resyncLiveAgents = (): void => {
+        /** 本次运行中同步过或发过指令的 Agent；其中有的还从未收到过内容，本地没有游标。 */
+        const engagedAgents = new Set<string>();
+        // B7：每次连上都重新同步，使网关重新登记 `syncWait` 并补齐断线期间的增量。不看本地记的在线状态：
+        // 它可能已经上线、做完事又休眠；没有新内容时网关不会为此唤醒大脑。
+        const resyncAgents = (): void => {
           if (disposed) return;
-          const liveAgents = kernel.db
-            .prepare("SELECT agent_id FROM local_agent_cursors WHERE agent_online = 1")
-            .all() as Array<{ agent_id: string }>;
-          for (const row of liveAgents) syncInBackground(row.agent_id);
+          const known = kernel.db.prepare("SELECT agent_id FROM local_agent_cursors").all() as {
+            agent_id: string;
+          }[];
+          for (const agentId of new Set([...known.map((row) => row.agent_id), ...engagedAgents])) {
+            syncInBackground(agentId);
+          }
         };
 
         // B30 Fix: Bounded LRU pruning of settled runs (`maxRetainedSettledStreamRuns`), keeping
@@ -787,6 +794,7 @@ export class AmgClientService extends Context.Service<
         const syncAgent = (agentId: string): Effect.Effect<void, ProtocolInvariantError> =>
           getAgentSyncLock(agentId).withPermits(1)(
             Effect.gen(function* () {
+              engagedAgents.add(agentId);
               while (true) {
                 const cur = kernel.getCursor(agentId);
                 const { result: diff, serverNowMs } = yield* callReadRpc<GetDifferenceResponse>({
@@ -953,6 +961,7 @@ export class AmgClientService extends Context.Service<
           Effect.suspend(() => {
             const { agentId, clientCommandId, command } = input;
             const originEventLogId = kernel.getCursor(agentId).eventLogId;
+            engagedAgents.add(agentId);
             if (COMMAND_POLICIES[command.kind].offlineAllowed) {
               return outbox.submit({ agentId, clientCommandId, command, originEventLogId });
             }
@@ -1026,7 +1035,7 @@ export class AmgClientService extends Context.Service<
                 }
               | undefined;
 
-            const nowMs = Date.now();
+            const nowMs = yield* Clock.currentTimeMillis;
             let approvalCmd: MailboxCommand;
             let submittedEventLogId: string;
             let frozenPayloadSha256: string;
@@ -1428,7 +1437,7 @@ export class AmgClientService extends Context.Service<
                   : new ProtocolInvariantError("INVALID_RECOVERY_SCOPE", String(err), false),
             });
             const transport = yield* connection.acquire;
-            const nowMs = Date.now();
+            const nowMs = yield* Clock.currentTimeMillis;
             const { result } = yield* transport.rpc<ConversationSummaryView>({
               method: "recovery.resumeQueue",
               params: {
@@ -1507,6 +1516,8 @@ export function createAmgMobileWebSdk(opts: {
   readonly silentRpcTimeoutMs?: number;
   readonly maxLiveStreamBytesPerRun?: number;
   readonly maxRetainedSettledStreamRuns?: number;
+  /** 与外界的接触点；`platform` 一名已用来表示设备类型。 */
+  readonly services?: PlatformLayer;
 }): AmgMobileWebSdk {
   const driverLayer = makeLiveWebSocketDriverLayer({
     gatewayHttpBaseUrl: opts.gatewayHttpBaseUrl,
@@ -1523,7 +1534,7 @@ export function createAmgMobileWebSdk(opts: {
     dbDir: opts.dbDir,
     maxLiveStreamBytesPerRun: opts.maxLiveStreamBytesPerRun,
     maxRetainedSettledStreamRuns: opts.maxRetainedSettledStreamRuns,
-  }).pipe(Layer.provide(driverLayer));
+  }).pipe(Layer.provide(driverLayer), Layer.provideMerge(opts.services ?? platformLive));
 
   return createAmgMobileWebSdkFromLayer(fullLayer);
 }

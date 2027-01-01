@@ -90,11 +90,11 @@ export class EnrollmentService {
     readonly registry: AgentRegistry;
     /** 边缘层据此把批准请求转回受理登记的 Cell。 */
     readonly cellRoutingChar?: string;
-    readonly now?: () => number;
+    readonly now: () => number;
   }) {
     this.registry = opts.registry;
     this.cellRoutingChar = opts.cellRoutingChar ?? "B";
-    this.now = opts.now ?? Date.now;
+    this.now = opts.now;
   }
 
   /** 调用方须已验证请求由该公钥对应的私钥签名。 */

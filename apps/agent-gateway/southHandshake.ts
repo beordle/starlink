@@ -18,6 +18,7 @@ import {
   type SouthProofClaims,
 } from "@starlink/gateway-contracts";
 
+import type { Timers } from "@starlink/platform";
 import type { AgentRegistry } from "./agentRegistry.ts";
 import { claimedCredentialId, invalidProof, verifyAgentJws } from "./agentSignatures.ts";
 
@@ -83,6 +84,7 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
     readonly pool: SouthProofClaims["pool"];
     readonly helloType: Hello["type"];
     readonly audience: string;
+    readonly timers: Timers;
     /** 边缘层选路用的提示；不作为身份依据，但必须与签名一致。 */
     readonly routedAgentId: string | null;
     readonly onAccepted: (identity: SouthIdentity, hello: Hello, nonce: string) => Promise<void> | void;
@@ -91,15 +93,14 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
 ): void {
   const nonce = randomBytes(32).toString("base64url");
   const reject = (err: unknown): void => opts.onRejected(closeSouthSocket(ws, err));
-  const timer = setTimeout(() => {
+  const cancelTimeout = opts.timers.after(HANDSHAKE_TIMEOUT_MS, () => {
     ws.close(1008, "HANDSHAKE_TIMEOUT");
     opts.onRejected("HANDSHAKE_TIMEOUT");
-  }, HANDSHAKE_TIMEOUT_MS);
-  timer.unref?.();
-  ws.once("close", () => clearTimeout(timer));
+  });
+  ws.once("close", cancelTimeout);
 
   ws.once("message", (raw) => {
-    clearTimeout(timer);
+    cancelTimeout();
     const text = String(raw);
     if (Buffer.byteLength(text, "utf8") > MAX_HELLO_BYTES) {
       ws.close(1009, "HELLO_TOO_LARGE");

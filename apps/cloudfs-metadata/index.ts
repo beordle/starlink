@@ -8,7 +8,10 @@
  * 只提供明文 HTTP；对外的 TLS 由前面的反向代理负责。
  */
 import * as http from "node:http";
-import type { AddressInfo } from "node:net";
+
+import * as Effect from "effect/Effect";
+
+import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 
 import { SessionConflict, SessionStore, type Pack, type SessionCommit } from "./sessionStore.ts";
 import { endSessionToken, isToken, sessionToken } from "./sessionToken.ts";
@@ -84,8 +87,10 @@ export async function startCloudfsMetadata(opts: {
   readonly secret: string;
   readonly host?: string;
   readonly port?: number;
+  readonly platform?: PlatformLayer;
 }): Promise<CloudfsMetadataHandle> {
   sessionToken(opts.secret, ""); // 密钥太短时在启动时就报错。
+  const { timers, network } = await Effect.runPromise(Effect.provide(openPlatform, opts.platform ?? platformLive));
   const store = new SessionStore(opts.dbPath);
 
   const answer = async (req: http.IncomingMessage): Promise<unknown> => {
@@ -98,7 +103,7 @@ export async function startCloudfsMetadata(opts: {
     const ending = req.method === "DELETE" && action.length === 0;
     const expected = (ending ? endSessionToken : sessionToken)(opts.secret, session);
     if (!token || !isToken(expected, token)) throw new RequestRefused(401, "unauthorized");
-    if (ending) return store.end(session, Date.now());
+    if (ending) return store.end(session, timers.now());
     const route = `${req.method} ${action[0]}`;
     if (route === "POST open" && action.length === 1) return store.open(session);
     if (route === "POST commits" && action.length === 1) {
@@ -134,11 +139,7 @@ export async function startCloudfsMetadata(opts: {
     );
   });
   const host = opts.host ?? "127.0.0.1";
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(opts.port ?? 0, host, resolve);
-  });
-  const { port } = server.address() as AddressInfo;
+  const port = await network.listen(server, { host, port: opts.port ?? 0 });
   return {
     url: `http://${host}:${port}`,
     close: async () => {

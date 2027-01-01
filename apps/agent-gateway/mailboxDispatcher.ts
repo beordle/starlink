@@ -7,6 +7,7 @@
  * Host 通过 `HostCommandPort` 接入，因此本模块不知道连接是 WebSocket 还是测试替身。
  */
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Scope from "effect/Scope";
@@ -135,7 +136,7 @@ export const makeMailboxDispatcher = Effect.fnUntraced(function* (opts: {
   readonly now?: () => number;
 }): Effect.fn.Return<MailboxDispatcher, never, Scope.Scope> {
   const { ledger, hosts, leaseMs } = opts;
-  const now = opts.now ?? Date.now;
+  const now = opts.now ?? (yield* Clock.Clock).currentTimeMillisUnsafe;
   // 有调用方在等待时，对账必须很快给出结论，不能再等一个完整租约。
   const callerReconcileTimeoutMs = Math.max(500, Math.min(2_000, leaseMs * 4));
 

@@ -280,7 +280,7 @@ export class AgentHostRuntime {
     this.verifyLeaseFn = verifyLease;
   }
 
-  assertAuthorityLeaseValid(nowMs = Date.now()): void {
+  assertAuthorityLeaseValid(nowMs: number): void {
     if (!this.verifyLeaseFn) return;
     if (!this.heldLease || !this.verifyLeaseFn(this.heldLease, nowMs)) {
       throw new ProtocolInvariantError(
@@ -1449,7 +1449,7 @@ export class AgentHostRuntime {
     }
   }
 
-  flushPendingPublications(nowMs = Date.now()): void {
+  flushPendingPublications(nowMs: number): void {
     const meta = this.syncMeta;
     const startPts = this.deferPublicationAck
       ? Math.max(meta.publishedPts, this.inFlightSentPts)
@@ -5268,8 +5268,8 @@ export class AgentHostRuntime {
 
   /** `startTurns` 为假时不启动新任务，停止与审批照常派发。 */
   stepEffectWorker(
-    laneFilter?: EffectLane,
-    nowMs = Date.now(),
+    laneFilter: EffectLane | undefined,
+    nowMs: number,
     opts: { readonly startTurns: boolean } = { startTurns: true },
   ): OutboxEffectRecord | null {
     this.assertAuthorityLeaseValid(nowMs);
@@ -5428,7 +5428,7 @@ export class AgentHostRuntime {
     };
   }
 
-  simulateProviderStartThenCrashBeforeCommit(nowMs = Date.now()): void {
+  simulateProviderStartThenCrashBeforeCommit(nowMs: number): void {
     this.assertAuthorityLeaseValid(nowMs);
     const row = this.db
       .prepare(

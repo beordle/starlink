@@ -14,6 +14,7 @@
     "@starlink/access-tokens": "*",
     "@starlink/gateway-contracts": "*",
     "@starlink/machine-link": "*",
+    "@starlink/platform": "*",
     "@starlink/tunnel-forward": "*",
     "effect": "^4.2.3",
     "jose": "^6.3.1",

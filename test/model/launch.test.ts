@@ -114,8 +114,8 @@ class World {
   private launchId = 0;
 
   constructor(instanceIds: readonly string[]) {
-    this.near = new StatelessAgentGateway(this.db).registry;
-    this.far = new StatelessAgentGateway(this.db);
+    this.near = new StatelessAgentGateway(this.db, { now: Date.now }).registry;
+    this.far = new StatelessAgentGateway(this.db, { now: Date.now });
     this.near.setOnCredentialEnded(({ credentialId }) => this.dropSession(credentialId));
     this.far.cloudAgents.create(
       { agentId: AGENT, accountId: ACCOUNT, displayName: AGENT, orchestratorId: "o" },

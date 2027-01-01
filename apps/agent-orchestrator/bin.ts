@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 
 import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
 
-import { makeGatewayClient, nodeToken, orchestratorJwks, startOrchestrator, type OrchestratorOptions } from "./index.ts";
+import { gatewayClientLayer, nodeToken, orchestratorJwks, startOrchestrator, type OrchestratorOptions } from "./index.ts";
 
 interface OrchestratorConfig
   extends Omit<OrchestratorOptions, "gateway" | "clientAuthenticator" | "onNotice"> {
@@ -46,7 +46,7 @@ if (process.argv[2] === "jwks") {
 } else {
   const orchestrator = await startOrchestrator({
     ...options,
-    gateway: await makeGatewayClient({ ...gateway, gatewayUrl: gateway.url, privateKeyPem }),
+    gateway: gatewayClientLayer({ ...gateway, gatewayUrl: gateway.url, privateKeyPem }),
     clientAuthenticator: makeJwtClientAuthenticator({ ...clientAuth, jwks: loadJwks(clientAuth.jwks) }),
     onNotice: ({ code, message }) =>
       void process.stderr.write(`ORCHESTRATOR_NOTICE ${code}: ${message}\n`),

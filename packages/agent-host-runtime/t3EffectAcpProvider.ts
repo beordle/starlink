@@ -13,7 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -34,6 +34,7 @@ import {
   normalizeAcpPermissionKind,
   type InteractionOption,
 } from "@starlink/gateway-contracts";
+import { platformLive, type PlatformLayer, type PlatformServices } from "@starlink/platform";
 import type { RemoteExecution } from "./machineExecution.ts";
 import type {
   AbortStartingTurnResult,
@@ -80,7 +81,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private readonly onReport: (ev: ProviderReportCallbackInput) => void;
   private readonly onStreamOutput: (ev: StreamOutputCallbackInput) => void;
 
-  private readonly runtime = ManagedRuntime.make(NodeServices.layer);
+  private readonly runtime: ManagedRuntime.ManagedRuntime<PlatformServices, never>;
   private readonly sessionSetupLock = Semaphore.makeUnsafe(1);
   private readonly promptLocksBySessionId = new Map<string, Semaphore.Semaphore>();
   private connectionScope: Scope.Closeable | null = null;
@@ -102,6 +103,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private permSeq = 1;
 
   constructor(opts: {
+    readonly platform?: PlatformLayer;
     readonly providerInstanceId: string;
     readonly workspaceDir: string;
     readonly command: string;
@@ -114,6 +116,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     readonly onReport: (ev: ProviderReportCallbackInput) => void;
     readonly onStreamOutput: (ev: StreamOutputCallbackInput) => void;
   }) {
+    this.runtime = ManagedRuntime.make(opts.platform ?? platformLive);
     this.providerInstanceId = opts.providerInstanceId;
     this.workspaceDir = opts.workspaceDir;
     this.command = opts.command;
@@ -280,12 +283,12 @@ export class T3EffectAcpProvider implements ProviderAdapter {
           logIncoming: Boolean(this.goldenTranscriptPath),
           logOutgoing: Boolean(this.goldenTranscriptPath),
           logger: (logEvent) =>
-            Effect.sync(() => {
+            Effect.map(Clock.currentTimeMillis, (tsMs) => {
               if (!this.goldenTranscriptPath) return;
               fs.mkdirSync(path.dirname(this.goldenTranscriptPath), { recursive: true });
               fs.appendFileSync(
                 this.goldenTranscriptPath,
-                `${JSON.stringify({ tsMs: Date.now(), ...logEvent })}\n`,
+                `${JSON.stringify({ tsMs, ...logEvent })}\n`,
               );
             }),
         });

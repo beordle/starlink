@@ -18,18 +18,9 @@ import * as Layer from "effect/Layer";
 
 import * as AcpAgent from "effect-acp/agent";
 
+import { serveFakeEngine, type ExecRequest, type ExecResult } from "./fakeEngine.ts";
+
 const flag = (name: string): string => process.argv[process.argv.indexOf(name) + 1] ?? "";
-
-export interface ExecRequest {
-  readonly id: string;
-  readonly command: string;
-  readonly cwd: string;
-}
-
-export interface ExecResult {
-  readonly id: string;
-  readonly output: string;
-}
 
 function serveExecutor(): void {
   const server = new WebSocketServer({
@@ -93,53 +84,6 @@ const execute = async (command: string, cwd: string): Promise<string> => {
   }
 };
 
-const serveAcp = Effect.gen(function* () {
-  const agent = yield* AcpAgent.AcpAgent;
-  const workspaces = new Map<string, string>();
-  yield* agent.handleInitialize(() =>
-    Effect.succeed({
-      protocolVersion: 2,
-      capabilities: { session: {} },
-      info: { name: process.env["FAKE_ENGINE_NAME"] ?? "codex-acp", version: "0" },
-    }),
-  );
-  yield* agent.handleCreateSession(({ cwd }) =>
-    Effect.sync(() => {
-      const sessionId = `s${workspaces.size + 1}`;
-      workspaces.set(sessionId, cwd);
-      return { sessionId };
-    }),
-  );
-  yield* agent.handleResumeSession(({ sessionId, cwd }) =>
-    Effect.sync(() => {
-      // 与 codex-acp 一样：会话仍在进程里时忽略新目录，关闭后再载入才生效。
-      if (!workspaces.has(sessionId)) workspaces.set(sessionId, cwd);
-      return {};
-    }),
-  );
-  yield* agent.handleCloseSession(({ sessionId }) =>
-    Effect.sync(() => {
-      workspaces.delete(sessionId);
-      return {};
-    }),
-  );
-  yield* agent.handlePrompt(({ sessionId, prompt }) =>
-    Effect.gen(function* () {
-      const command = prompt.map((block) => (block.type === "text" ? block.text : "")).join("");
-      const output = yield* Effect.promise(() => execute(command, workspaces.get(sessionId)!));
-      yield* agent.client.sessionUpdate({
-        sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: output } },
-      });
-      yield* agent.client.sessionUpdate({
-        sessionId,
-        update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
-      });
-    }).pipe(Effect.forkDetach, Effect.as({})),
-  );
-  return yield* Effect.never;
-});
-
 switch (process.argv[2]) {
   case "--version":
     process.stdout.write(`${process.env["FAKE_CODEX_VERSION"] ?? "codex-cli 0.0.0-fake"}\n`);
@@ -148,7 +92,7 @@ switch (process.argv[2]) {
     serveExecutor();
     break;
   case "acp":
-    serveAcp.pipe(
+    serveFakeEngine({ name: process.env["FAKE_ENGINE_NAME"] ?? "codex-acp", execute }).pipe(
       Effect.provide(Layer.provide(AcpAgent.layerStdio(), NodeServices.layer)),
       NodeRuntime.runMain,
     );

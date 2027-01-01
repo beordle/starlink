@@ -24,7 +24,6 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Scope from "effect/Scope";
 
@@ -68,6 +67,7 @@ import {
 } from "@starlink/tunnel-forward";
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
+import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import { EnrollmentService } from "./agentEnrollment.ts";
 import { makeAgentHttpApi } from "./agentHttpApi.ts";
@@ -87,7 +87,7 @@ import { SourceRateLimiter } from "./sourceRateLimiter.ts";
 import { closeSouthSocket, startSouthHandshake, type SouthIdentity } from "./southHandshake.ts";
 import { makeTunnelRelay, reportFailure, toProtocolError } from "./tunnelRelay.ts";
 
-/** `setTimeout` 的上限，超过会立即触发。 */
+/** 定时器的上限，超过会立即触发。 */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** 凭证失效事件可能丢失（例如发生在别的 Pod）；定期复核保证在 `CREDENTIAL_PROPAGATION_MS` 内断开。 */
@@ -122,7 +122,7 @@ interface RemoteAgentControlSession {
   readonly ws: WebSocket;
   readonly handle: AgentConnectionHandle;
   readonly heartbeat: BidirectionalHeartbeatMonitor;
-  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  readonly stopHeartbeat: () => void;
   readonly pendingRpcs: Map<
     string,
     Deferred.Deferred<{ readonly hostEventLogId: string; readonly result: unknown }, ProtocolInvariantError>
@@ -194,7 +194,11 @@ export async function startLiveGatewayServer(opts: {
   readonly endpointDialBudgetMs?: number;
   readonly endpointResponseHeadTimeoutMs?: number;
   readonly endpointMaxLifetimeMs?: number;
+  readonly platform?: PlatformLayer;
 }): Promise<LiveGatewayServerHandle> {
+  const platform = opts.platform ?? platformLive;
+  const runtime = ManagedRuntime.make(platform);
+  const { timers, network, random } = await runtime.runPromise(openPlatform);
   const onlineLeaseMs = opts.onlineLeaseMs ?? 30_000;
   const clusterId = opts.clusterId ?? "cell-local-1";
   const gatewayId = opts.gatewayId ?? "gw-1";
@@ -211,7 +215,7 @@ export async function startLiveGatewayServer(opts: {
     propagationMs: CREDENTIAL_PROPAGATION_MS,
     leaseMs: AUTHORITY_LEASE_MS,
   };
-  const kernel = new StatelessAgentGateway(db, { previousLeaseMs: propagationMs + leaseMs });
+  const kernel = new StatelessAgentGateway(db, { previousLeaseMs: propagationMs + leaseMs, now: timers.now });
   const directory = new MultiClusterDirectory();
   const securityGate = new ByomSecurityGate();
   const podDrain = new PodDrainStateMachine();
@@ -223,7 +227,7 @@ export async function startLiveGatewayServer(opts: {
     bootId: gatewayBootId,
     internalEndpoint: "127.0.0.1",
     draining: false,
-    nowMs: Date.now(),
+    nowMs: timers.now(),
     ttlMs: 3_600_000,
   });
 
@@ -234,9 +238,9 @@ export async function startLiveGatewayServer(opts: {
     onAgentUnblocked: (agentId) => dispatchReady(agentId),
     signer: opts.machineTicketSigner ?? (await makeMachineTicketSigner()),
     memory: podMemoryBudget,
+    timers,
   });
 
-  const runtime = ManagedRuntime.make(Layer.empty);
   const stopping = new AbortController();
 
   const controlSessions = new Map<string, RemoteAgentControlSession>();
@@ -255,8 +259,9 @@ export async function startLiveGatewayServer(opts: {
     let pool = forwardPoolsByAgent.get(agentId);
     if (!pool) {
       pool = new OnDemandForwardPool<ForwardTunnel>({
-        backoff: new TunnelBackoffController({ baseMs: 150, capMs: 3_000, minDialBudgetMs: 100 }),
+        backoff: new TunnelBackoffController({ baseMs: 150, capMs: 3_000, minDialBudgetMs: 100, rng: random }),
         idleBaseMs: forwardIdleCloseMs,
+        rng: random,
         // 只能请宿主机拨过来；连接到达后由 `openDataTunnel` 交给池，拨号随之完成。
         dial: (attemptEpoch) =>
           Effect.suspend(() => {
@@ -271,7 +276,7 @@ export async function startLiveGatewayServer(opts: {
               pool: "forward",
               requestId: `fwd_dial_${agentId}_${attemptEpoch}`,
               targetClusterId: clusterId,
-              deadlineMs: Date.now() + endpointDialBudgetMs,
+              deadlineMs: timers.now() + endpointDialBudgetMs,
             } satisfies SouthboundControlGatewayToHostFrame);
             return Effect.never;
           }),
@@ -281,13 +286,10 @@ export async function startLiveGatewayServer(opts: {
     return pool;
   };
 
-  const failPendingRpcs = (
-    session: RemoteAgentControlSession,
-    err: ProtocolInvariantError,
-  ): void => {
-    for (const d of session.pendingRpcs.values()) {
-      Effect.runSync(Deferred.fail(d, err));
-    }
+  /** 不论连接因何结束，在途请求的结果都是未知，不能把结束的原因当作 Host 的答复。 */
+  const failPendingRpcs = (session: RemoteAgentControlSession, { message }: ProtocolInvariantError): void => {
+    const err = new ProtocolInvariantError("AGENT_TRANSPORT_INTERRUPTED", message, true);
+    for (const d of session.pendingRpcs.values()) Effect.runSync(Deferred.fail(d, err));
     session.pendingRpcs.clear();
   };
 
@@ -295,10 +297,7 @@ export async function startLiveGatewayServer(opts: {
     session: RemoteAgentControlSession,
     err: ProtocolInvariantError,
   ): void => {
-    if (session.heartbeatTimer) {
-      clearInterval(session.heartbeatTimer);
-      session.heartbeatTimer = null;
-    }
+    session.stopHeartbeat();
     session.handle.active = false;
     failPendingRpcs(session, err);
   };
@@ -340,7 +339,7 @@ export async function startLiveGatewayServer(opts: {
     }
   });
 
-  const initiatePodDrain: LiveGatewayServerHandle["initiatePodDrain"] = (nowMs = Date.now()) => {
+  const initiatePodDrain: LiveGatewayServerHandle["initiatePodDrain"] = (nowMs = timers.now()) => {
     const res = podDrain.initiateDrain(nowMs);
     if (res.newlyEntered) {
       stopping.abort();
@@ -406,7 +405,7 @@ export async function startLiveGatewayServer(opts: {
     }
     for (const [credentialId, agentId] of inUse) {
       try {
-        const checkedAtMs = performance.now();
+        const checkedAtMs = timers.monotonic();
         kernel.registry.requireActiveCredential(credentialId);
         const ctrl = controlSessions.get(agentId);
         if (ctrl?.credentialId !== credentialId) continue;
@@ -440,8 +439,10 @@ export async function startLiveGatewayServer(opts: {
     // 别的副本收下的指令、连在别的副本上的机器，都没有通知，在这里补上。
     for (const agentId of controlSessions.keys()) dispatchReady(agentId);
   };
-  const recheckTimer = setInterval(recheckConnections, opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS);
-  recheckTimer.unref?.();
+  const stopRechecking = timers.every(
+    opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS,
+    recheckConnections,
+  );
 
   const southUpgrades = new SourceRateLimiter({
     limit: MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE,
@@ -504,7 +505,7 @@ export async function startLiveGatewayServer(opts: {
   /** 用户主动读取大脑里的内容。云端大脑若在休眠，这次仍返回离线，但会被唤醒；在运行则不急着休眠。 */
   const readFromHost: typeof callRemoteHostRpc = (agentId, accountId, method, params) =>
     Effect.suspend(() => {
-      if (accountId !== null) kernel.cloudAgents.requestWake(accountId, agentId, Date.now());
+      if (accountId !== null) kernel.cloudAgents.requestWake(accountId, agentId, timers.now());
       return callRemoteHostRpc(agentId, accountId, method, params);
     });
 
@@ -571,7 +572,7 @@ export async function startLiveGatewayServer(opts: {
       authenticateBearer(opts.clientAuthenticator, req.headers.authorization).pipe(
         Effect.tap((principal) =>
           Effect.try({
-            try: () => assertScope(principal, required, Date.now()),
+            try: () => assertScope(principal, required, timers.now()),
             catch: (err) => err as ProtocolInvariantError,
           }),
         ),
@@ -673,7 +674,7 @@ export async function startLiveGatewayServer(opts: {
           );
         }
         assertSupportedProtocol(parsed.protocolVersion);
-        const nowMs = Date.now();
+        const nowMs = timers.now();
         const issued: IssueWsTicketResponse = {
           ...kernel.issueWsTicket({ principal, deviceId: parsed.deviceId, nowMs }),
           accountId: principal.accountId,
@@ -694,6 +695,7 @@ export async function startLiveGatewayServer(opts: {
     enrollments: new EnrollmentService({
       registry: kernel.registry,
       cellRoutingChar: opts.cellRoutingChar,
+      now: timers.now,
     }),
     audience: () => audience,
     sourceAddress,
@@ -709,6 +711,7 @@ export async function startLiveGatewayServer(opts: {
     registry: kernel.registry,
     cloudAgents: kernel.cloudAgents,
     stopping: stopping.signal,
+    timers,
     machineBindings: kernel.machineBindings,
     unbindAgent: (accountId, agentId) => void kernel.revokeAgentCredential(accountId, agentId),
     onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
@@ -732,11 +735,11 @@ export async function startLiveGatewayServer(opts: {
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
       if (podDrain.isDraining) {
         res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "5" });
-        res.end(JSON.stringify({ ok: false, draining: true, nowMs: Date.now() }));
+        res.end(JSON.stringify({ ok: false, draining: true, nowMs: timers.now() }));
         return;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, draining: false, nowMs: Date.now() }));
+      res.end(JSON.stringify({ ok: true, draining: false, nowMs: timers.now() }));
       return;
     }
 
@@ -771,15 +774,15 @@ export async function startLiveGatewayServer(opts: {
       }
       const nonce = `probe_${randomUUID()}`;
       const alive = await new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), TAKEOVER_PROBE_MS);
+        const cancel = timers.after(TAKEOVER_PROBE_MS, () => resolve(false));
         current.livenessProbes.set(nonce, () => {
-          clearTimeout(timer);
+          cancel();
           resolve(true);
         });
         sendJson(current.ws, {
           type: "SOUTH_PING",
           nonce,
-          serverNowMs: Date.now(),
+          serverNowMs: timers.now(),
         } satisfies SouthboundControlGatewayToHostFrame);
       });
       current.livenessProbes.delete(nonce);
@@ -815,7 +818,7 @@ export async function startLiveGatewayServer(opts: {
       currentCredentialId: session.credentialId,
       nextCredentialId: next.credentialId,
       nextPublicKeyJwk: next.publicKeyJwk,
-      nowMs: Date.now(),
+      nowMs: timers.now(),
     });
     securityGate.recordAudit(`ACCEPT rotate agent=${session.agentId} credential=${next.credentialId}`);
     sendJson(session.ws, {
@@ -834,7 +837,7 @@ export async function startLiveGatewayServer(opts: {
     await assertNoOtherProcessRunning(identity);
     if (ws.readyState !== ws.OPEN) return;
     const { agentId, accountId, workerBootId } = identity;
-    const credentialCheckedAtMs = performance.now();
+    const credentialCheckedAtMs = timers.monotonic();
     const { authorityEpoch, connectionGeneration } = kernel.registry.openConnection(identity);
     const handle: AgentConnectionHandle = kernel.connectAgent({
       agentId,
@@ -871,16 +874,17 @@ export async function startLiveGatewayServer(opts: {
       connId,
       workerBootId,
       workerConnSeq,
-      registeredAtMs: Date.now(),
+      registeredAtMs: timers.now(),
     });
     podDrain.registerConnection(connId, agentId);
 
     const heartbeat = new BidirectionalHeartbeatMonitor({
       periodBaseMs: southHeartbeatIntervalMs,
+      rng: random,
     });
-    const hbTimer =
+    const stopHeartbeat =
       southHeartbeatIntervalMs > 0
-        ? setInterval(() => {
+        ? timers.every(southHeartbeatIntervalMs, () => {
             if (ws.readyState !== ws.OPEN) return;
             if (blackholedSouthControlSockets.has(ws)) {
               // Simulated half-open TCP blackhole (`VF10`): probe fires into blackhole & counts missed Pong!
@@ -899,14 +903,13 @@ export async function startLiveGatewayServer(opts: {
               type: "SOUTH_PING",
               nonce: step.nonce,
               ackedPongNonce:
-                performance.now() - session.credentialCheckedAtMs < propagationMs
+                timers.monotonic() - session.credentialCheckedAtMs < propagationMs
                   ? session.lastPongNonce
                   : undefined,
-              serverNowMs: Date.now(),
+              serverNowMs: timers.now(),
             } satisfies SouthboundControlGatewayToHostFrame);
-          }, southHeartbeatIntervalMs)
-        : null;
-    hbTimer?.unref?.();
+          })
+        : () => {};
 
     const session: RemoteAgentControlSession = {
       agentId,
@@ -923,7 +926,7 @@ export async function startLiveGatewayServer(opts: {
       ws,
       handle,
       heartbeat,
-      heartbeatTimer: hbTimer,
+      stopHeartbeat,
       pendingRpcs: new Map(),
     };
     controlSessions.set(agentId, session);
@@ -985,7 +988,7 @@ export async function startLiveGatewayServer(opts: {
 
       if (frame.type === "SOUTH_HOST_STATE") {
         try {
-          kernel.cloudAgents.recordHostState(session.handle, frame, Date.now());
+          kernel.cloudAgents.recordHostState(session.handle, frame, timers.now());
         } catch (err) {
           // 没有记下就不能处理之后的应答，否则网关会以为大脑空闲。断开后宿主机重连时会再报告。
           if (controlSessions.get(agentId) !== session) return;
@@ -1089,7 +1092,7 @@ export async function startLiveGatewayServer(opts: {
       type: "SOUTH_WELCOME",
       connectionGeneration: handle.connectionGeneration,
       authorityEpoch,
-      serverNowMs: Date.now(),
+      serverNowMs: timers.now(),
       gatewayId,
       bootId: gatewayBootId,
       connId,
@@ -1121,7 +1124,7 @@ export async function startLiveGatewayServer(opts: {
       if (frame.type !== "DATA_OUTPUT_CHUNK") return;
       // 只有仍持有 Control 连接的 Agent 才能输出（B8、B10）。
       if (!controlSessions.get(agentId)?.handle.active) return;
-      pool.noteTraffic(tunnel, Date.now());
+      pool.noteTraffic(tunnel, timers.now());
       const targets = northboundSocketsByAccount.get(accountId);
       if (!targets) return;
       const outFrame: NorthboundDownlinkFrame = {
@@ -1140,6 +1143,7 @@ export async function startLiveGatewayServer(opts: {
     };
     const connection = makeWebSocketTunnel({
       socket: ws,
+      timers,
       memory: podMemoryBudget,
       onMessage: receiveDataMessage,
       onClosed: () => {
@@ -1151,7 +1155,7 @@ export async function startLiveGatewayServer(opts: {
           expectedBootId: gatewayBootId,
           expectedConnId: dataConnId,
         });
-        void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, Date.now())).catch(() => {});
+        void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, timers.now())).catch(() => {});
       },
     });
     const tunnel: ForwardTunnel = {
@@ -1170,7 +1174,7 @@ export async function startLiveGatewayServer(opts: {
       connId: dataConnId,
       workerBootId,
       workerConnSeq,
-      registeredAtMs: Date.now(),
+      registeredAtMs: timers.now(),
     });
     podDrain.registerConnection(dataConnId, agentId);
 
@@ -1183,7 +1187,7 @@ export async function startLiveGatewayServer(opts: {
       connId: dataConnId,
       gatewayId,
       bootId: gatewayBootId,
-      serverNowMs: Date.now(),
+      serverNowMs: timers.now(),
       streamProtocol: ENDPOINT_STREAM_PROTOCOL,
     } satisfies SouthboundDataFrame);
 
@@ -1283,10 +1287,10 @@ export async function startLiveGatewayServer(opts: {
         session = kernel.upgradeClientWebSocketWithTicket({
           ticket,
           platform,
-          nowMs: Date.now(),
+          nowMs: timers.now(),
           onFrame: (frame) => {
             if (!clientWsRef) return;
-            const nowMs = Date.now();
+            const nowMs = timers.now();
             if (frame.type === "NOTIFY_DATA") {
               const wire: NorthboundDownlinkFrame = { ...frame, serverNowMs: nowMs };
               sendJson(clientWsRef, wire);
@@ -1316,22 +1320,22 @@ export async function startLiveGatewayServer(opts: {
         accSet.add(ws);
 
         /** 授权到期即断开；续期后重新计时。 */
-        let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+        let cancelExpiry = (): void => {};
         const armExpiryTimer = (): void => {
-          clearTimeout(expiryTimer);
+          cancelExpiry();
           if (ws.readyState !== ws.OPEN) return;
-          const leftMs = session.authorization.expiresAtMs - Date.now();
+          const leftMs = session.authorization.expiresAtMs - timers.now();
           if (leftMs <= 0) {
             ws.close(WS_CLOSE_AUTH_EXPIRED, "AUTH_EXPIRED");
             return;
           }
-          expiryTimer = setTimeout(armExpiryTimer, Math.min(leftMs, MAX_TIMER_MS));
+          cancelExpiry = timers.after(Math.min(leftMs, MAX_TIMER_MS), armExpiryTimer);
         };
         armExpiryTimer();
 
         ws.on("close", () => {
           accSet?.delete(ws);
-          clearTimeout(expiryTimer);
+          cancelExpiry();
           // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
           kernel.disconnectDevice(session);
         });
@@ -1376,7 +1380,7 @@ export async function startLiveGatewayServer(opts: {
                 const required = requiredScopeForRpc(msg);
                 // 过期的连接仍可续期，其余请求一律拒绝。
                 if (msg.method !== "auth.refresh") {
-                  assertScope(session.authorization, required, Date.now());
+                  assertScope(session.authorization, required, timers.now());
                 }
               },
               catch: (err) => err as ProtocolInvariantError,
@@ -1402,7 +1406,7 @@ export async function startLiveGatewayServer(opts: {
                 session.authorization = principal;
                 armExpiryTimer();
                 return {
-                  authorizationTtlMs: Math.max(0, principal.expiresAtMs - Date.now()),
+                  authorizationTtlMs: Math.max(0, principal.expiresAtMs - timers.now()),
                 } satisfies AuthRefreshResult;
               }
 
@@ -1430,7 +1434,7 @@ export async function startLiveGatewayServer(opts: {
                         kernel.cloudAgents.requestWake(
                           session.accountId,
                           msg.params.agentId,
-                          Date.now(),
+                          timers.now(),
                         );
                       }
                     }),
@@ -1608,7 +1612,7 @@ export async function startLiveGatewayServer(opts: {
                   type: "RPC_RES",
                   rpcId: msg.rpcId,
                   ok: true,
-                  serverNowMs: Date.now(),
+                  serverNowMs: timers.now(),
                   result: exit.value,
                 };
                 sendJson(ws, resFrame);
@@ -1617,7 +1621,7 @@ export async function startLiveGatewayServer(opts: {
                   type: "RPC_RES",
                   rpcId: msg.rpcId,
                   ok: false,
-                  serverNowMs: Date.now(),
+                  serverNowMs: timers.now(),
                   error: toWireError(Cause.squash(exit.cause)),
                 };
                 sendJson(ws, resFrame);
@@ -1631,7 +1635,7 @@ export async function startLiveGatewayServer(opts: {
 
     if (
       reqUrl.pathname.startsWith("/southbound/") &&
-      !southUpgrades.tryAcquire(sourceAddress(req), Date.now())
+      !southUpgrades.tryAcquire(sourceAddress(req), timers.now())
     ) {
       socket.write(
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",
@@ -1657,6 +1661,7 @@ export async function startLiveGatewayServer(opts: {
           pool: "control",
           helloType: "SOUTH_HELLO",
           audience,
+          timers,
           routedAgentId: reqUrl.searchParams.get("agentId"),
           onAccepted: (identity, hello, nonce) => openControlSession(ws, identity, hello, nonce),
           onRejected: (reason) =>
@@ -1680,6 +1685,7 @@ export async function startLiveGatewayServer(opts: {
           pool: "machine",
           helloType: "MACHINE_HELLO",
           audience,
+          timers,
           routedAgentId: reqUrl.searchParams.get("machineId"),
           onAccepted: (identity, hello) => machines.accept(ws, identity, hello),
           onRejected: (reason) =>
@@ -1708,6 +1714,7 @@ export async function startLiveGatewayServer(opts: {
           pool: "forward",
           helloType: "DATA_HELLO",
           audience,
+          timers,
           routedAgentId: reqUrl.searchParams.get("agentId"),
           onAccepted: (identity, hello) => openDataTunnel(ws, identity, hello),
           onRejected: (reason) =>
@@ -1722,13 +1729,7 @@ export async function startLiveGatewayServer(opts: {
     socket.destroy();
   });
 
-  const port = await new Promise<number>((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(opts.port ?? 0, "127.0.0.1", () => {
-      const addr = httpServer.address() as { port: number };
-      resolve(addr.port);
-    });
-  });
+  const port = await network.listen(httpServer, { host: "127.0.0.1", port: opts.port ?? 0 });
 
   audience = gatewayAudience(opts.publicUrl ?? `http://127.0.0.1:${port}`);
 
@@ -1785,13 +1786,8 @@ export async function startLiveGatewayServer(opts: {
     debugSouthDataClients: () => wssSouthData.clients,
     close: async () => {
       stopping.abort();
-      clearInterval(recheckTimer);
-      for (const ctrl of controlSessions.values()) {
-        if (ctrl.heartbeatTimer) {
-          clearInterval(ctrl.heartbeatTimer);
-          ctrl.heartbeatTimer = null;
-        }
-      }
+      stopRechecking();
+      for (const ctrl of controlSessions.values()) ctrl.stopHeartbeat();
       for (const pool of forwardPoolsByAgent.values()) {
         await runtime.runPromise(pool.shutdown()).catch(() => {});
       }

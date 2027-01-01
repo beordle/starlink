@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
-import { makeGatewayClient, nodeToken, startOrchestrator } from "@starlink/agent-orchestrator";
+import { gatewayClientLayer, nodeToken, startOrchestrator } from "@starlink/agent-orchestrator";
 import { LaunchStore, type BrainDemand } from "@starlink/agent-orchestrator/launchStore";
 import { runCloudHost, type CloudHostHandle } from "@starlink/agent-host-runtime";
 import { NODE_LOST_AFTER_MS, type BrainSecrets } from "@starlink/gateway-contracts";
@@ -33,7 +33,7 @@ const setUpCloud = async (t: TestContext, dataRetentionMs?: number) => {
     track(
       await startOrchestrator({
         dbPath: path.join(dir, "orchestrator.sqlite"),
-        gateway: await makeGatewayClient({
+        gateway: gatewayClientLayer({
           gatewayUrl: gateway.httpBaseUrl,
           orchestratorId: "cloud",
           ...orchestrators,

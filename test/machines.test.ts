@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 
 import { generateHostKey, signWithHostKey } from "@starlink/agent-host-runtime";
+import { livePlatform } from "@starlink/platform";
 import {
   MACHINE_TICKET_TTL_MS,
   WAKE_REQUEST_MS,
@@ -157,6 +158,7 @@ test("T188/T191：过期、给别的机器、绑定已删除、签名不对的�
   const knock = async (ticket: string, codexVersion = VERSION): Promise<string | null> => {
     let refusal: string | null = null;
     const endpoint = await startEngineEndpoint({
+      platform: livePlatform,
       gatewayUrl: gateway.httpBaseUrl,
       codexVersion,
       requestTicket: async () => ({ ticket, machineId, workspaceDir }),

@@ -13,6 +13,8 @@ import {
   type ForwardStreamResetCode,
 } from "@starlink/gateway-contracts";
 
+import type { Timers } from "@starlink/platform";
+
 import { FourTierStreamMux, PodMemoryBudget } from "./index.ts";
 import type {
   InboundTunnelStream,
@@ -35,25 +37,13 @@ export interface TunnelSocket {
   once(event: "close", listener: () => void): unknown;
 }
 
-export interface TunnelClock {
-  now(): number;
-  every(ms: number, run: () => void): () => void;
-}
-
-const systemClock: TunnelClock = {
-  now: () => performance.now(),
-  every: (ms, run) => {
-    const timer = setInterval(run, ms);
-    timer.unref();
-    return () => clearInterval(timer);
-  },
-};
+export type TunnelTimers = Pick<Timers, "monotonic" | "every">;
 
 export interface WebSocketTunnelOptions extends TunnelConnectionHandlers {
   readonly socket: TunnelSocket;
   /** 本进程所有隧道共用的内存配额。 */
   readonly memory?: PodMemoryBudget;
-  readonly clock?: TunnelClock;
+  readonly timers: TunnelTimers;
   readonly maxStreams?: number;
   /** 两端必须相同。 */
   readonly windowBytes?: number;
@@ -108,7 +98,7 @@ class WebSocketTunnel implements TunnelConnection {
   readonly windowBytes: number;
   private readonly socket: TunnelSocket;
   private readonly handlers: TunnelConnectionHandlers;
-  private readonly clock: TunnelClock;
+  private readonly timers: TunnelTimers;
   private readonly mux: FourTierStreamMux;
   private readonly socketBufferBytes: number;
   private readonly streams = new Map<number, MuxStream>();
@@ -123,7 +113,7 @@ class WebSocketTunnel implements TunnelConnection {
   constructor(opts: WebSocketTunnelOptions) {
     this.socket = opts.socket;
     this.handlers = opts;
-    this.clock = opts.clock ?? systemClock;
+    this.timers = opts.timers;
     this.windowBytes = opts.windowBytes ?? ENDPOINT_STREAM_LIMITS.WINDOW_BYTES;
     this.socketBufferBytes = opts.socketBufferBytes ?? SOCKET_BUFFER_BYTES;
     const maxStreams = opts.maxStreams ?? MAX_STREAMS;
@@ -138,11 +128,11 @@ class WebSocketTunnel implements TunnelConnection {
       slowConsumerTimeoutMs: opts.stallTimeoutMs,
       receiveWindowBytes: this.windowBytes,
     });
-    this.lastHeardAtMs = this.lastPingAtMs = this.clock.now();
-    this.stopTicking = this.clock.every(TICK_MS, () => this.tick());
+    this.lastHeardAtMs = this.lastPingAtMs = this.timers.monotonic();
+    this.stopTicking = this.timers.every(TICK_MS, () => this.tick());
 
     this.socket.on("message", (data, isBinary) => {
-      this.lastHeardAtMs = this.clock.now();
+      this.lastHeardAtMs = this.timers.monotonic();
       if (!this.open) return;
       if (!isBinary) {
         this.handlers.onMessage(String(data));
@@ -156,7 +146,7 @@ class WebSocketTunnel implements TunnelConnection {
         this.shutdown(new ProtocolInvariantError("STREAM_INTERRUPTED", err.message, false));
       }
     });
-    const heard = (): void => void (this.lastHeardAtMs = this.clock.now());
+    const heard = (): void => void (this.lastHeardAtMs = this.timers.monotonic());
     this.socket.on("ping", heard);
     this.socket.on("pong", heard);
     this.socket.once("close", () => this.shutdown(null));
@@ -199,7 +189,7 @@ class WebSocketTunnel implements TunnelConnection {
   /** 尽量放入发送队列，返回接收了多少字节。 */
   enqueue(id: number, bytes: Uint8Array): number {
     const accepted = Math.min(bytes.byteLength, this.mux.writableBytesOf(id));
-    if (accepted > 0) this.mux.pushChunkSync(id, bytes.subarray(0, accepted), this.clock.now());
+    if (accepted > 0) this.mux.pushChunkSync(id, bytes.subarray(0, accepted), this.timers.monotonic());
     return accepted;
   }
 
@@ -208,7 +198,7 @@ class WebSocketTunnel implements TunnelConnection {
   }
 
   sendAccept(id: number, head: object): void {
-    this.mux.confirmOpenOkSync(id, this.clock.now());
+    this.mux.confirmOpenOkSync(id, this.timers.monotonic());
     this.sendFrame(FRAME.ACCEPT, id, jsonBytes(head));
   }
 
@@ -237,7 +227,7 @@ class WebSocketTunnel implements TunnelConnection {
       for (;;) {
         for (const stream of [...this.streams.values()]) stream.advanceWrite();
         if (this.socket.bufferedAmount >= this.socketBufferBytes) return;
-        const slices = this.mux.drainScheduledSlicesSync(this.clock.now(), 4);
+        const slices = this.mux.drainScheduledSlicesSync(this.timers.monotonic(), 4);
         if (slices.length === 0) return;
         for (const { streamId, payload } of slices) this.sendFrame(FRAME.DATA, streamId, payload);
       }
@@ -261,7 +251,7 @@ class WebSocketTunnel implements TunnelConnection {
       streamId: id,
       requestId: String(id),
       mode,
-      nowMs: this.clock.now(),
+      nowMs: this.timers.monotonic(),
       initialCreditBytes: this.windowBytes,
     }).ok;
   }
@@ -284,13 +274,13 @@ class WebSocketTunnel implements TunnelConnection {
     switch (type) {
       case FRAME.ACCEPT:
         if (!(stream instanceof OutboundMuxStream)) throw new PeerViolation("Unexpected ACCEPT");
-        this.mux.confirmOpenOkSync(id, this.clock.now());
+        this.mux.confirmOpenOkSync(id, this.timers.monotonic());
         return stream.receiveHead(parseJson(payload));
       case FRAME.DATA:
         return stream.receiveData(payload);
       case FRAME.CREDIT:
         if (payload.byteLength !== 4) throw new PeerViolation("Malformed CREDIT");
-        this.mux.grantDownstreamCreditSync(id, payload.readUInt32BE(), this.clock.now());
+        this.mux.grantDownstreamCreditSync(id, payload.readUInt32BE(), this.timers.monotonic());
         return this.pump();
       case FRAME.FIN:
         return stream.receiveFin();
@@ -319,7 +309,7 @@ class WebSocketTunnel implements TunnelConnection {
   }
 
   private tick(): void {
-    const nowMs = this.clock.now();
+    const nowMs = this.timers.monotonic();
     if (nowMs - this.lastHeardAtMs >= SILENCE_LIMIT_MS) {
       this.socket.terminate();
       this.shutdown(null);
