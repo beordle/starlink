@@ -8,7 +8,8 @@
     "./kernel": "./kernel.ts",
     "./orchestratorAuth": "./orchestratorAuth.ts",
     "./mailboxDispatcher": "./mailboxDispatcher.ts",
-    "./sourceRateLimiter": "./sourceRateLimiter.ts"
+    "./sourceRateLimiter": "./sourceRateLimiter.ts",
+    "./tunnelRelay": "./tunnelRelay.ts"
   },
   "dependencies": {
     "@starlink/access-tokens": "*",
