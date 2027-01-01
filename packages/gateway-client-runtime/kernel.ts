@@ -1,5 +1,3 @@
-import { createHash, randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import {
   CLIENT_REPLICA_SCHEMA_SQL,
   CLIENT_REPLICA_SCHEMA_VERSION,
@@ -18,6 +16,8 @@ import {
   type RunPromptDetailView,
   type TimelineItemView,
 } from "@starlink/gateway-contracts/contracts";
+import { sha256Hex, utf8ByteLength } from "@starlink/gateway-contracts";
+import type { OpenClientSqlite, SqliteDatabase } from "./host.ts";
 
 /** 从这一版起，缓存行自带可信来源；更早的库升级时须把旧行作废。 */
 const ROW_PROVENANCE_SCHEMA_VERSION = 410;
@@ -42,25 +42,21 @@ const KNOWN_EVENT_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export class ClientDatabaseRegistry {
-  private readonly dbs = new Map<string, DatabaseSync>();
+  private readonly dbs = new Map<string, SqliteDatabase>();
+  private readonly openDatabase: OpenClientSqlite;
   private readonly dbDir?: string;
 
-  constructor(dbDir?: string) {
+  constructor(openDatabase: OpenClientSqlite, dbDir?: string) {
+    this.openDatabase = openDatabase;
     this.dbDir = dbDir;
   }
 
-  openForScope(env: string, accountId: string): DatabaseSync {
+  openForScope(env: string, accountId: string): SqliteDatabase {
     const scopeKey = `${env}::${accountId}`;
     let db = this.dbs.get(scopeKey);
     if (!db) {
-      if (this.dbDir) {
-        const safeName = `${env}__${accountId}`.replace(/[^a-zA-Z0-9._-]/g, "_");
-        db = new DatabaseSync(`${this.dbDir}/${safeName}.sqlite`);
-        // 发件箱的“已尝试”必须先于网络发送真正落盘，否则断电重启后会把发出过的指令当成可以撤回。
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
-      } else {
-        db = new DatabaseSync(":memory:");
-      }
+      const scopeName = `${env}__${accountId}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+      db = this.openDatabase({ dbDir: this.dbDir, scopeName });
       this.dbs.set(scopeKey, db);
     }
     return db;
@@ -90,7 +86,7 @@ export class GatewayClientRuntime {
   readonly accountId: string;
   readonly deviceId: string;
   readonly bootId: string;
-  readonly db: DatabaseSync;
+  readonly db: SqliteDatabase;
   private readonly streamOverlay = new Map<string, string>();
   private shellLiveAgents = new Set<string>();
   private readonly monotonicClock?: () => number;
@@ -104,6 +100,7 @@ export class GatewayClientRuntime {
     deviceId: string;
     registry: ClientDatabaseRegistry;
     bootId?: string;
+    nextRandomId?: () => string;
     monotonicClock?: () => number;
     wallClock?: () => number;
   }) {
@@ -112,7 +109,17 @@ export class GatewayClientRuntime {
     this.deviceId = opts.deviceId;
     // v4.8 Probes D & D2 Fix: Never fabricate a deterministic deviceId-based `bootId` across distinct runtime instances!
     // Without an explicit shared `bootId`, a newly constructed runtime cannot prove OS monotonic clock continuity.
-    this.bootId = opts.bootId ?? `boot_${opts.deviceId}_ephemeral_${randomUUID()}`;
+    if (opts.bootId !== undefined) {
+      this.bootId = opts.bootId;
+    } else if (opts.nextRandomId !== undefined) {
+      this.bootId = `boot_${opts.deviceId}_ephemeral_${opts.nextRandomId()}`;
+    } else {
+      throw new ProtocolInvariantError(
+        "CLIENT_BOOT_ID_REQUIRED",
+        "GatewayClientRuntime requires either an explicit bootId or a nextRandomId generator",
+        false,
+      );
+    }
     this.monotonicClock = opts.monotonicClock;
     this.wallClock = opts.wallClock;
     this.db = opts.registry.openForScope(opts.env, opts.accountId);
@@ -1518,8 +1525,8 @@ export class GatewayClientRuntime {
         false,
       );
     }
-    const actualBytes = Buffer.byteLength(detail.promptText, "utf8");
-    const actualSha256 = createHash("sha256").update(detail.promptText, "utf8").digest("hex");
+    const actualBytes = utf8ByteLength(detail.promptText);
+    const actualSha256 = sha256Hex(detail.promptText);
     if (actualBytes !== detail.promptByteLength || actualSha256 !== detail.promptSha256) {
       throw new ProtocolInvariantError(
         "PROMPT_BLOB_DIGEST_MISMATCH",

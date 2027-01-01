@@ -33,6 +33,7 @@ import {
   AmgClientService,
   NorthboundTransportDriver,
   createAmgMobileWebSdk,
+  nodeClientLocalLayer,
 } from "@starlink/gateway-client-runtime";
 import {
   createTestIdentityProvider,
@@ -589,7 +590,7 @@ test("S0-4: Effect TestClock 150ms foreground race replacement + t3code `acp_eli
   const clientLayer = AmgClientService.makeLayer({
     accountId: "acc-testclock",
     deviceId: "iphone-testclock",
-  }).pipe(Layer.provide(testDriverLayer));
+  }).pipe(Layer.provide(testDriverLayer), Layer.provide(nodeClientLocalLayer));
 
   await Effect.runPromise(
     Effect.scoped(

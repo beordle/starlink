@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 信箱、会话排队、停止、审批、崩溃恢复 | 已实现 | 模型穷举，核心性质有 Lean 证明，模型序列在真实代码上重放，另有端到端测试 |
 | 宿主机配对、密钥握手、吊销 | 已实现 | 同上；App 里的配对界面没有做 |
-| 客户端 SDK：离线发件箱、断线重连、同步 | 已实现，**只能在 Node.js 里运行** | 属性测试；没有在手机或浏览器里跑过，见下面第 1 项 |
+| 客户端 SDK：离线发件箱、断线重连、同步、审批 | 已实现，核心已零 Node 依赖（仅含 Node 适配，不接 Expo，面向 QuickJS） | 驱动与审批交错属性测试、`specs/client.qnt` TLC 穷举与真实代码重放；尚未嵌入真实原生 App / QuickJS 宿主 |
 | 大脑操作另一台机器，经网关中转 | 已实现 | 真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
 | 同上，直连 | 已实现 | 只用 Codex 替身测过 |
 | 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | 真实 vmia 与 Codex、假模型、模拟对象存储手工跑通，2027-01-01 在最新代码上重跑通过，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
@@ -39,11 +39,11 @@
 
 ## 接下来做什么
 
-按建议的先后排列。前四项不需要等任何人。
+按建议的先后排列。前三项不需要等任何人。
 
 ### 可以直接开工
 
-1. **让客户端 SDK 能在手机和浏览器里运行。** `packages/gateway-client-runtime` 直接使用 `node:sqlite`、`node:crypto` 和 `ws`，并默认使用依赖 Node.js 的 `platformLive`，React Native 与浏览器都没有这些。规范 §7 一直写的是 `expo-sqlite` / IndexedDB。做法应与 `@starlink/platform` 一致：把数据库、哈希与随机编号、WebSocket 抽成由外部提供的服务，核心不再导入 `node:`，再写 Node.js 与 Expo 两个实现，并用架构测试守住。**这是接 App 的前提，宜最先做。**
+1. ~~**让客户端 SDK 能在非 Node 宿主里运行。**~~ **核心解耦已完成**（不接 Expo，面向原生 App + QuickJS）：`@starlink/gateway-contracts` 与 `@starlink/gateway-client-runtime/core` 已零 `node:*` / `ws` / `Buffer` / `TextEncoder` 依赖，所有宿主能力（`ClientSqlite`、`ClientHttp`、`ClientWebSocket`、`ClientRandomId`）经 Effect `Context.Service` 注入，并由 `test/architecture.test.ts` 锁死；Node.js 适配集中在 `node.ts`。原生 App 侧按 `host.ts` 接上 QuickJS 宿主桥接即可。
 2. **信箱正文静态加密（规范 §6.5）。** 规范要求 `command_json` 加密后写库，现在是明文。排队只用路由列，已有测试（`T144`）证明加密不影响排队。要先定密钥从哪里来：单机部署可用配置文件里的主密钥，接口按 KMS 信封加密设计。
 3. **部署用的文件。** 仓库里除了大脑镜像，没有别的服务的镜像、systemd 单元、反向代理示例和数据库备份脚本。需要：网关、编排方、元数据服务、节点程序各一份，以及三个 SQLite 库的备份与恢复步骤。元数据库丢失后大脑数据无法还原，备份它最要紧。
 4. **监控。** 现在各程序只往标准输出和标准错误写状态行，没有指标和告警。至少要能看到：节点失联、大脑连续启动失败、信箱积压、对象存储拒绝访问（大脑会停在启动途中不断重试，既不退出也不报告）。

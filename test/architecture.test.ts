@@ -108,3 +108,40 @@ test("时间、随机数、网络与子进程只经 @starlink/platform 取得", 
     }
   }
 });
+
+/** 面向未来 QuickJS 等非 Node 宿主：契约包与客户端核心不得直接接触 Node.js 专属 API。 */
+const CLIENT_NODE_ADAPTERS = new Set([
+  "packages/gateway-client-runtime/node.ts",
+  "packages/gateway-client-runtime/index.ts",
+]);
+const NON_PORTABLE_GLOBALS: readonly (readonly [RegExp, string])[] = [
+  [/\bBuffer\b/, "纯 JS UTF-8 / Uint8Array（见 @starlink/gateway-contracts）"],
+  [/\bprocess\b/, "宿主注入的配置或 Service"],
+  [/\bText(Encoder|Decoder)\b/, "纯 JS UTF-8（QuickJS 默认不提供 TextEncoder）"],
+];
+
+test("契约包与客户端核心零 Node.js 依赖（面向 QuickJS / 原生宿主）", () => {
+  const checked = libraries.filter(
+    (lib) =>
+      lib.name === "@starlink/gateway-contracts" || lib.name === "@starlink/gateway-client-runtime",
+  );
+  assert.equal(checked.length, 2);
+  for (const pkg of checked) {
+    for (const file of sourceFiles(pkg.dir)) {
+      const name = path.relative(ROOT, file);
+      if (CLIENT_NODE_ADAPTERS.has(name)) continue;
+      for (const spec of importsOf(file)) {
+        assert.ok(!spec.startsWith("node:"), `${name} 不得导入 Node 内置模块 '${spec}'`);
+        assert.notEqual(spec, "ws", `${name} 不得直接导入 'ws'，应经 ClientWebSocket Service`);
+        assert.ok(
+          spec !== "@starlink/platform" && !spec.startsWith("@effect/platform-node"),
+          `${name} 不得直接导入 '${spec}'，应经客户端宿主 Effect Service`,
+        );
+      }
+      const code = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+      for (const [pattern, instead] of NON_PORTABLE_GLOBALS) {
+        assert.doesNotMatch(code, pattern, `${name} 应改用：${instead}`);
+      }
+    }
+  }
+});

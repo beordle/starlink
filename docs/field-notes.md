@@ -32,6 +32,7 @@
 - 模拟半开连接要冻结具体的那条连接（`blackholeSouthControlSocketForAgentForTest`），不要按时间解除。
 - 测反压要看线上的帧，或把额度设小。Node.js 的流自带 16 KiB 缓冲，数据量小时永远不会触发。
 - **新测试要故意弄坏代码，确认它会失败。** 验证回归测试时用 git 里真实的旧代码，不要手写近似的旧行为。
+- 客户端属性测试不要总是整体替换 `NorthboundTransportDriver`，否则会绕过 `driver.ts` 里的看门狗、续期与 `ws.send` 清理；应切在最薄的 `ClientWebSocket` / `ClientHttp` Service 上。看门狗判活必须用单调递增的帧计数，不能比较墙钟时间戳（NTP 回拨或同毫秒收帧会误杀健康连接）。
 
 ## 全 mock 世界
 

@@ -1,5 +1,6 @@
 /** 纯逻辑的属性测试：定序、租约、限流、流控与线格式。期望值按规范直接写出，不复用被测实现。 */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 import * as fc from "fast-check";
@@ -9,9 +10,13 @@ import { AuthorityLease } from "@starlink/agent-host-runtime";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   ProtocolInvariantError,
+  capUtf8Tail,
   compactWireConversations,
   computeCommandPayloadSha256,
   expandWireConversations,
+  sha256Hex,
+  utf8ByteLength,
+  utf8Encode,
   type ConversationSummaryView,
 } from "@starlink/gateway-contracts";
 import { FourTierStreamMux, PodMemoryBudget } from "@starlink/tunnel-forward";
@@ -257,6 +262,19 @@ test("指令摘要属性：与字段顺序和发送时间无关，经 JSON 往�
     500,
   );
 });
+
+test("纯 JS UTF-8 与 SHA-256 属性：对任意字符串（含多字节与代理对）与 Node 原生实现逐字节一致", () =>
+  checkProperty(
+    fc.property(fc.string({ unit: "binary-ascii", maxLength: 300 }), fc.nat(320), (text, maxBytes) => {
+      assert.equal(utf8ByteLength(text), Buffer.byteLength(text, "utf8"));
+      assert.deepEqual(Buffer.from(utf8Encode(text)), Buffer.from(text, "utf8"));
+      assert.equal(sha256Hex(text), createHash("sha256").update(text, "utf8").digest("hex"));
+      const tail = capUtf8Tail(text, maxBytes);
+      assert.ok(utf8ByteLength(tail) <= maxBytes);
+      assert.ok(text.endsWith(tail));
+    }),
+    500,
+  ));
 
 const deepEqual = (a: unknown, b: unknown): boolean => {
   try {

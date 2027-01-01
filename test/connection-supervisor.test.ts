@@ -25,6 +25,7 @@ import {
   NorthboundTransportDriver,
   createAmgMobileWebSdk,
   makeLiveWebSocketDriverLayer,
+  nodeClientLocalLayer,
   type ScopedNorthboundTransport,
 } from "@starlink/gateway-client-runtime";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
@@ -409,6 +410,7 @@ test("B11 回归：同步途中连接断开且同时亮屏恢复，两者都能�
         Effect.provide(
           AmgClientService.makeLayer({ accountId: "acc-1", deviceId: "dev-1" }).pipe(
             Layer.provide(driver),
+            Layer.provide(nodeClientLocalLayer),
           ),
         ),
       ),
@@ -456,6 +458,7 @@ test("真实驱动：升级握手迟迟没有应答时，拨号按时失败，�
                 platform: "ios",
               }).pipe(Layer.provide(platformLive)),
             ),
+            Layer.provide(nodeClientLocalLayer),
           ),
         ),
       ),
