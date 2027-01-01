@@ -18,6 +18,12 @@
 6. **`packages/gateway-client-runtime`**：客户端 唯一持有连接的 Supervisor（`connectionSupervisor.ts`，断线退避重连、后台 `30s` 停止重连、`150ms` 亮屏竞速）、本地发件箱（`outbox.ts`，指令先落盘再按会话顺序发送）、`1s` 静默探活、Schema `410` `RowStore`、跨离线空洞分页与 UTF-8 流缓冲环。
 7. **`packages/gateway-testkit`**：跨进程启动器、`t3StatefulAcpPeer.ts`（支持 `session/cancel` 与 `session/resume`）与 `t3TranscriptReplay.ts`。
 
+此外，“大脑操作另一台机器”（规范 §6.7）由三个包实现：
+
+- **`apps/machine-connector`**：在每台机器上运行，验证来访的大脑，并为每个大脑单独启动一个 `codex exec-server`。
+- **`packages/machine-link`**：大脑一侧的本机入口，负责领票并连到机器。
+- **`packages/device-identity`**：宿主机与机器共用的密钥文件、配对与进程锁。
+
 ## 客户端鉴权
 
 网关只验证账号系统签发的短期 JWT 访问令牌，不签发、不保存用户凭证。启动时必须指明账号系统，否则拒绝启动：
@@ -75,6 +81,32 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 
 做内存快照之前先向宿主机发送 `SIGUSR2`，等它输出 `HOST_SNAPSHOT_READY` 再拍摄，拍摄之后才签发下一份授权。
 
+### 让 Agent 在另一台机器上执行（规范 §6.7）
+
+宿主机只负责对话与决策（大脑），命令和文件操作发往另一台机器。目前只支持 Codex，大脑与机器须安装**同一版本**的 Codex。
+
+1. 在机器上配对并运行，批准方式与宿主机相同：
+
+```bash
+node apps/machine-connector/bin.ts enroll --gateway https://gateway.example
+node apps/machine-connector/bin.ts --gateway https://gateway.example --codex /path/to/codex
+```
+
+2. 大脑以 `--exec-on machine` 启动：
+
+```bash
+node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db host.sqlite --workspace ~/brain \
+  --exec-on machine --acp-cmd codex-acp --codex /path/to/codex
+```
+
+3. 用带 `agent.manage` 权限的令牌绑定：`PUT /v1/agents/{agentId}/machine`（`machineId`、机器上的绝对路径 `workspaceDir`）。`GET /v1/machines` 列出机器，`DELETE /v1/agents/{agentId}/machine` 解除绑定，`DELETE /v1/agents/{machineId}` 解绑整台机器。
+
+- **绑定等于允许这个 Agent 以运行 `machine-connector` 的系统用户身份执行任何命令**，工作目录不是安全边界。
+- 一台机器可供多个 Agent 使用；同一目录默认只给一个，要共用须传 `shareWorkspace: true`，文件冲突由使用者自行处理。
+- 机器连不上时工具调用会失败，命令不会改在大脑里执行。
+- 网关有多个副本时，须以 `--machine-ticket-key` 共用同一把票据密钥。
+- 机器在 Linux 以外的系统上运行时，用 `setsid` 脱离的后台命令在解绑后可能残留。
+
 ### 开放本机的 HTTP 服务
 
 宿主机以 `--endpoint-origin http://127.0.0.1:3000` 启动后，持 `agent.endpoint` 权限的令牌即可经 `https://<网关>/a/{agentId}/...` 访问这个服务，路径还须在该 Agent 的白名单内。大文件、SSE、上传和 WebSocket 都是边收边转，没有总大小上限；单条流最长 1 小时（规范 §9.6）。主域名不返回 HTML，因此还不能直接用浏览器打开 Agent 上的网页。网关与宿主机须一起升级：版本不一致时这一功能返回 `ENDPOINT_PROTOCOL_MISMATCH`，其他功能不受影响。
@@ -95,13 +127,13 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db /
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) -> 130/130 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (8/8) -> 138/138 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
 npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
 ```
 
-`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
 
 ### 属性测试
 

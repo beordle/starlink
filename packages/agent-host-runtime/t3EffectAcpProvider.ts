@@ -34,6 +34,7 @@ import {
   normalizeAcpPermissionKind,
   type InteractionOption,
 } from "@starlink/gateway-contracts";
+import type { RemoteExecution } from "./machineExecution.ts";
 import type {
   AbortStartingTurnResult,
   NativeProviderTurnInspection,
@@ -71,6 +72,8 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private readonly command: string;
   private readonly args: readonly string[];
   private readonly env?: Readonly<Record<string, string>>;
+  /** 命令在另一台机器上执行；此时 `workspaceDir` 只存放本机状态。 */
+  private readonly remote?: RemoteExecution;
   private readonly goldenTranscriptPath?: string;
   private readonly initTimeoutMs: number;
   private readonly lookupConversationId: (runId: string) => string;
@@ -86,7 +89,8 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private connectionEpoch = 0;
   private connectInFlight: Promise<AcpClient.AcpClient["Service"]> | null = null;
 
-  private readonly loadedSessionsInProcess = new Set<string>();
+  /** 引擎进程已载入的会话，以及载入时的工作目录。 */
+  private readonly loadedSessionsInProcess = new Map<string, string>();
   private readonly restoringSessionIds = new Set<string>();
   private readonly activeTurnByRunId = new Map<string, ActiveEffectTurn>();
   private readonly activeTurnBySessionId = new Map<string, ActiveEffectTurn>();
@@ -103,6 +107,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     readonly command: string;
     readonly args: readonly string[];
     readonly env?: Readonly<Record<string, string>>;
+    readonly remote?: RemoteExecution;
     readonly goldenTranscriptPath?: string;
     readonly initTimeoutMs?: number;
     readonly lookupConversationId: (runId: string) => string;
@@ -113,7 +118,8 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     this.workspaceDir = opts.workspaceDir;
     this.command = opts.command;
     this.args = opts.args;
-    this.env = opts.env;
+    this.env = { ...opts.env, ...opts.remote?.env };
+    this.remote = opts.remote;
     this.goldenTranscriptPath = opts.goldenTranscriptPath;
     this.initTimeoutMs = opts.initTimeoutMs ?? 15_000;
     this.lookupConversationId = opts.lookupConversationId;
@@ -155,6 +161,9 @@ export class T3EffectAcpProvider implements ProviderAdapter {
    * (defeating both `../../` and symlink escapes!), and throws `AcpRequestError.invalidParams` on any escape.
    */
   private resolveSandboxedWorkspacePath(requestedPath: string): string {
+    if (this.remote) {
+      throw AcpError.AcpRequestError.invalidParams("Files are on another machine");
+    }
     if (!requestedPath || typeof requestedPath !== "string" || requestedPath.includes("\0")) {
       throw AcpError.AcpRequestError.invalidParams("Invalid file path");
     }
@@ -261,7 +270,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const cmd = ChildProcess.make(this.command, [...this.args], {
           cwd: this.workspaceDir,
-          ...(this.env ? { env: { ...process.env, ...this.env } } : {}),
+          env: { ...process.env, ...this.env },
         });
         const handle = yield* spawner.spawn(cmd).pipe(Scope.provide(scope));
         localPid = Number(handle.pid);
@@ -495,7 +504,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
           .initialize({
             protocolVersion: 2,
             clientCapabilities: {
-              fs: { readTextFile: true, writeTextFile: true },
+              fs: { readTextFile: !this.remote, writeTextFile: !this.remote },
               terminal: false,
               elicitation: { form: {} },
             },
@@ -511,6 +520,12 @@ export class T3EffectAcpProvider implements ProviderAdapter {
             new Error(`ACP initialize timed out after ${this.initTimeoutMs}ms`),
           );
         }
+
+        const engineName = initOpt.value.agentInfo?.name;
+        yield* Effect.try({
+          try: () => this.remote?.assertEngine(engineName),
+          catch: (err) => err as Error,
+        });
 
         this.acpClient = client;
         return client;
@@ -553,6 +568,13 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         catch: (err) => (err instanceof Error ? err : new Error(String(err))),
       });
 
+      const cwd = this.remote
+        ? yield* Effect.tryPromise({
+            try: () => this.remote!.resolveWorkspace(),
+            catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+          })
+        : this.workspaceDir;
+
       // Serialize persisted `.amg-effect-acp-sessions.json` read/create per thread while allowing
       // distinct `loadSession` & `prompt` fibers to proceed with per-session isolation:
       let { sessionId, needsLoad } = yield* this.sessionSetupLock.withPermits(1)(
@@ -561,25 +583,33 @@ export class T3EffectAcpProvider implements ProviderAdapter {
           const existingId = persisted[turn.nativeThreadRef] ?? null;
           if (!existingId) {
             const created = yield* client.agent.createSession({
-              cwd: this.workspaceDir,
+              cwd,
               mcpServers: [],
             });
             this.writePersistedSession(turn.nativeThreadRef, created.sessionId);
-            this.loadedSessionsInProcess.add(created.sessionId);
+            this.loadedSessionsInProcess.set(created.sessionId, cwd);
             return { sessionId: created.sessionId, needsLoad: false };
           }
-          const shouldLoad = !this.loadedSessionsInProcess.has(existingId);
+          const shouldLoad = this.loadedSessionsInProcess.get(existingId) !== cwd;
           return { sessionId: existingId, needsLoad: shouldLoad };
         }),
       );
 
       if (needsLoad) {
+        if (this.loadedSessionsInProcess.has(sessionId)) {
+          // 换了工作目录：引擎对已载入的会话会忽略新目录，必须先关闭再载入。
+          // 关不掉就让本次任务失败，不能在旧目录里继续执行。
+          yield* this.getSessionPromptLock(sessionId).withPermits(1)(
+            client.agent.closeSession({ sessionId }),
+          );
+          this.loadedSessionsInProcess.delete(sessionId);
+        }
         this.restoringSessionIds.add(sessionId);
         const loadExit = yield* Effect.exit(
           client.agent
             .loadSession({
               sessionId,
-              cwd: this.workspaceDir,
+              cwd,
               mcpServers: [],
             })
             .pipe(
@@ -591,7 +621,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
             ),
         );
         if (loadExit._tag === "Success") {
-          this.loadedSessionsInProcess.add(sessionId);
+          this.loadedSessionsInProcess.set(sessionId, cwd);
         } else {
           // B26 Fix: Stale/GC'd `sessionId` on the ACP peer MUST NOT permanently brick this conversation!
           // Evict the expired session mapping and create a fresh ACP session transparently.
@@ -600,11 +630,11 @@ export class T3EffectAcpProvider implements ProviderAdapter {
               this.loadedSessionsInProcess.delete(sessionId);
               this.deletePersistedSession(turn.nativeThreadRef);
               const created = yield* client.agent.createSession({
-                cwd: this.workspaceDir,
+                cwd,
                 mcpServers: [],
               });
               this.writePersistedSession(turn.nativeThreadRef, created.sessionId);
-              this.loadedSessionsInProcess.add(created.sessionId);
+              this.loadedSessionsInProcess.set(created.sessionId, cwd);
               return created.sessionId;
             }),
           );

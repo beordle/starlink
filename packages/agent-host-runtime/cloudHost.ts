@@ -14,11 +14,15 @@ import {
   type LaunchRedeemClaims,
   type LaunchRedeemed,
 } from "@starlink/gateway-contracts";
+import {
+  gatewayRequest,
+  generateHostKey,
+  lockHostData,
+  signWithHostKey,
+  type HostKeyStore,
+} from "@starlink/device-identity";
 
-import { gatewayRequest } from "./gatewayHttp.ts";
-import { lockHostData } from "./processLock.ts";
 import { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
-import { generateHostKey, signWithHostKey, type HostKeyStore } from "./hostKeyStore.ts";
 import { startAgentHostDaemon, type AgentHostDaemonHandle } from "./index.ts";
 
 type DaemonOptions = Parameters<typeof startAgentHostDaemon>[0];

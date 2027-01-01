@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.4（在 v6.3 之上增加**云端编排**（§6.7）：大脑在 vmia 里运行，命令在另外的机器上执行；只有规范，代码尚未实现。v6.3 在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
+- **文档版本**：v6.4（在 v6.3 之上增加**云端编排**（§6.7）：大脑在 vmia 里运行，命令在另外的机器上执行；已实现“大脑经网关操作另一台机器”，见 §6.7 第 9 点。v6.3 在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -224,13 +224,14 @@ packages/
 ├── provider-acp/             # Tier 1 标准 ACP + Tier 2 Flavor 扩展: AcpTransport / AcpV1Session / AcpV2Session / Normalizer
 ├── provider-testing/         # 引擎实录回放基座: NDJSON ReplayTranscript / ProviderReplayGate / writeFakeCli 跨平台假进程
 ├── gateway-client-runtime/   # 跨端共享 Effect 内核: RaceSupervisor (150ms 竞速) / RowStore / IntervalHoleSet / Outbox (先落盘后发送)
-├── machine-link/             # 大脑与机器之间的拨号、选路与验票（§6.7，未实现）
+├── device-identity/          # 宿主机与机器共用: 密钥文件、配对、进程锁（§6.6）
+├── machine-link/             # 大脑与机器之间的拨号与验票（§6.7；直连选路未实现）
 └── gateway-testkit/          # 全系统确定性测试基座: TestClock Story DSL / Deferred Calls & Quiescence / Sql & Wire Tracer / oxlint 规则
 
 apps/
 ├── agent-orchestrator/       # 云端编排（§6.7，未实现）: 决定哪台 Agent 的大脑在哪个节点上运行
 ├── vmia-node/                # 每个 vmia 节点一个（§6.7，未实现）: 唯一调用 vmia 的一方
-├── machine-connector/        # 每台机器一个（§6.7，未实现）: 验证大脑并执行命令
+├── machine-connector/        # 每台机器一个（§6.7）: 验证大脑并执行命令
 ├── cloudfs-metadata/         # vmia cloudfs 的元数据服务（§6.7，未实现）
 └── agent-gateway/            # 无聊天库轻网关 (Effect Layer 装配): WsTicketAuth / RegistryLease / Mailbox / NorthEdge / SouthEdge / Endpoint / Push
 ```
@@ -1213,6 +1214,15 @@ CREATE TABLE IF NOT EXISTS agent_launches (
   redeemed_credential_id  TEXT
 );
 
+CREATE TABLE IF NOT EXISTS machine_bindings (
+  agent_id      TEXT PRIMARY KEY,
+  machine_id    TEXT NOT NULL,
+  binding_id    TEXT NOT NULL UNIQUE,
+  workspace_dir TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_machine_bindings_machine ON machine_bindings (machine_id);
+
 CREATE TABLE IF NOT EXISTS mailbox_commands (
   agent_id                TEXT NOT NULL,
   mailbox_seq             INTEGER NOT NULL,
@@ -1327,6 +1337,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    | `recovery.qnt` | 灾备恢复换代（§5.3） | 旧时间线的任务不自动重跑；先提交后停止在换代后仍成立 | 是 |
    | `handoff.qnt` | 引擎接力（§5.2），多个客户端各持新旧画面 | 同一会话不并行；放弃过的任务不复活；动过手的任务不接力 | 是（换引擎目前只有内核接口，没有客户端入口） |
    | `upgrade.qnt` | 宿主机换进程与协议版本并存（§5.5） | 排空过的升级不打断任务；一份数据只有一个使用者 | 是 |
+   | `machines.qnt` | 大脑、机器与网关之间的绑定、票据与代次（§6.7） | 旧大脑不能再操作机器；解绑后机器上不留执行进程 | 是 |
    | `cells.qnt` | Cell 切换与补投（§6.4） | 不重复执行；撤回过的任务不复活 | 否（代码未实现） |
 
    客户端以同一 ID 重发（§7.4）在模型里是任何时候都可能发生、且不改变任何状态的动作；发件箱自身的断网、撤回与重启由 `test/client-outbox.property.test.ts` 随机交错覆盖。
@@ -1527,7 +1538,7 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 编排：agent-orchestrator ◀─长轮询─ vmia-node（每个 vmia 节点一个）─▶ vmia ─▶ cloudfs-metadata、对象存储
 ```
 
-| 组件（均为新增） | 职责 |
+| 组件 | 职责 |
 | --- | --- |
 | `packages/machine-link` | 大脑与机器两端共用：拨号、选路、验票。大脑一侧在本机回环上给引擎提供一个 `exec-server` 地址 |
 | `apps/machine-connector` | 每台机器一个。保持到网关的连接，验证来访的大脑，为每个大脑单独启动一个执行进程 |
@@ -1538,7 +1549,7 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 | 事实 | 唯一所有者 | 说明 |
 | --- | --- | --- |
 | Agent、机器各属于哪个账号，哪把密钥有效 | 网关登记表 | 机器沿用 §6.6 的密钥与配对流程，只是登记类型为 `machine` |
-| 哪台 Agent 可以用哪台机器、工作目录在哪 | 网关 `machine_bindings` | 由用户授权（`agent.manage`），大脑与机器都不能自行添加 |
+| 哪台 Agent 可以用哪台机器、工作目录在哪 | 网关 `machine_bindings` | 一台 Agent 至多绑定一台机器，一台机器至多 64 台 Agent。由用户授权（`agent.manage`），大脑与机器都不能自行添加 |
 | 会话、任务、审批 | 大脑里的宿主机 | 与现在相同；机器不保存会话 |
 | 文件内容、进程是否还在运行 | 机器 | 大脑不缓存，也不推测 |
 | 大脑现在是否需要运行 | 网关，由第 4 点推导 | 编排方不另存“应当运行” |
@@ -1550,23 +1561,23 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 
 不用 ACP 自带的 `fs/*` 与 `terminal/*`：ACP v2 已提议删除它们，引擎支持也不普遍。
 
-- **引擎范围**：首版大脑只支持 Codex。其他引擎须先有等价的远端执行能力，否则只能用于本机托管；
+- **引擎范围**：首版大脑只支持 Codex（用户 2026-12-31 决定），经 `codex-acp` 驱动，其他引擎的任务一律以 `ENGINE_CANNOT_EXECUTE_REMOTELY` 失败。其他引擎须先有等价的远端执行能力，否则只能用于本机托管；
 - **版本**：该协议仍标为实验性，因此大脑镜像与 `machine-connector` 固定使用同一版本的 Codex，握手时比对，不一致返回 `MACHINE_PROTOCOL_MISMATCH`，不做多版本兼容；
-- **大脑里的其他执行入口一律关闭**：引擎的本地环境、本地 MCP 进程与钩子都不启用；需要的放到机器上运行。
+- **大脑里的其他执行入口一律关闭**：引擎的本地环境、本地 MCP 进程与钩子都不启用；需要的放到机器上运行。**目前只保证命令与文件操作发往机器**；引擎配置里自带的本地 MCP 与钩子还没有由代码关闭，须在第 9 点第 4 步由大脑镜像固定配置。
 
 #### 3. 连接、鉴权与围栏
-1. **凭据**：大脑经已鉴权的 Control 连接向网关领取**机器票据**。它是网关签名的 JWT，写明 `agentId`、`machineId`、工作目录、`authorityEpoch`，`5 分钟`内有效，只用于建立连接。网关签发前核对绑定关系与双方未解绑；
-2. **验票在机器上进行**，只需网关公钥。直连与中转因此安全性相同，中转者不能替大脑作主；
+1. **凭据**：大脑经已鉴权的 Control 连接向网关领取**机器票据**。它是网关签名的 JWT，写明 `agentId`、`machineId`、`bindingId`、工作目录、`authorityEpoch`，`5 分钟`内有效，只用于建立连接。网关签发前核对绑定关系与双方未解绑；
+2. **验票在机器上进行**，只需网关公钥。直连与中转因此安全性相同，中转者不能替大脑作主。多个网关副本须以 `--machine-ticket-key` 共用一把签名密钥，缺省时各自现场生成，只适合单副本；
 3. **中转**：机器没有公网地址也能用，因为隧道由机器主动拨出。大脑连接网关的 `/m/{machineId}`，网关在隧道上开一条流（§9.6 的传输接口）并原样转发字节。所说的 hub 就是网关的这一转发部分，以后可以单独部署，协议不变；
 4. **直连**：机器在 Control 连接上报告自己的 `wss://` 地址，大脑优先尝试，`1 秒`内没连上就走中转。控制连接始终经过网关，直连的只有执行流量；
 5. **引擎拿不到票据**：引擎只连本机回环上的 `machine-link`，由它领票、选路和重连；
 6. **一台 Agent 只有一个大脑能操作机器**：每次启动 `authorityEpoch` 都会增加（§6.6）。机器记住每台 Agent 见过的最大值，拒绝更小的；见到更大的，先结束该 Agent 旧的执行进程，再接受新连接。失联的旧大脑因此无法继续操作这台机器；
-7. **断线**：短暂断线由 `exec-server` 的会话接续处理，命令继续运行，输出不丢。大脑 `10 分钟`没有回来，机器结束它的执行进程；
-8. **解绑**：网关经 Control 连接通知机器立即切断并结束进程。机器此时若连不上网关，已有的直连最长还能维持 `1 小时`（单条连接的上限）。
+7. **断线**：短暂断线由 `exec-server` 的会话接续处理，命令继续运行，输出不丢。大脑 `10 分钟`没有回来，机器结束它的执行进程。结束时连同脱离进程组的后台命令一起清理，后者靠扫描 `/proc`，因此只在 Linux 上有效；
+8. **解绑与改绑**：网关把该机器**完整的**绑定列表（含 `bindingId` 与 `authorityEpoch`）推给机器，变化时立即推送，另每 `20 秒`复核一次；机器据此切断并结束不再允许的进程。改绑工作目录后，已有会话从下一次任务起在新目录执行，会话记录保留。机器此时若连不上网关，已有的直连最长还能维持 `1 小时`（单条连接的上限）。
 
 #### 4. 多个大脑共用一台机器
 - 每个大脑有自己的执行进程，可以单独结束，互不影响连接；
-- **默认一个工作目录只绑定一台 Agent**，由 `machine_bindings` 的唯一约束保证；同一仓库建议各用一个 `git worktree`。用户可以明确选择共用目录；
+- **默认一个工作目录只绑定一台 Agent**，由网关在写入绑定的事务内检查；同一仓库建议各用一个 `git worktree`。用户可以明确选择共用目录；
 - 共用目录时，系统**不裁决文件冲突**：命令可以改动任何文件，加锁只会给人虚假的安全感。这与几个人同时登录一台电脑相同；
 - **绑定一台机器，等于允许该 Agent 以机器上那个系统用户的身份执行任何命令。** 工作目录只是起点，不是边界。绑定时须向用户说明；需要限制时，用单独的系统用户运行 `machine-connector`。云端机器同一时间只属于一个账号。
 
@@ -1602,7 +1613,7 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 #### 7. 创建与删除
 - **创建**：App 以用户令牌（`agent.manage`）调用编排方 `POST /v1/cloud-agents`。编排方先落库，再以该行编号为 `requestId` 调用网关 `POST /v1/agents`，重试得到同一台。创建后等到有需要时才启动；
 - **机器**：用户的电脑与云端机器都以 `machine-connector enroll` 配对登记。首版云端机器由人工准备，不自动创建；
-- **删除**：解绑 Agent 后结束大脑与它在各机器上的执行进程，大脑数据保留 `7 天` 再删除。机器上的文件不动。
+- **删除**：解绑 Agent 后结束大脑与它在机器上的执行进程，大脑数据保留 `7 天` 再删除。机器上的文件不动。
 
 #### 8. 实测依据（2026-12-31）
 单台 4 核 Linux x86-64，vmia `52eae85`，Codex 0.180.0 与假模型，元数据与对象存储用 vmia 测试自带的模拟服务，都在本机，每种只测一次。只用于判断方案是否可行，不是性能承诺。
@@ -1613,7 +1624,9 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 | 命令执行中断开 `1.5s` | 自动接续，命令只执行一次，输出完整 |
 | 命令执行中一直断开 | 命令在机器上照常执行完，引擎得到“仍在运行” |
 | 机器连不上 | 工具调用报 `Selected environment remote is unavailable`，命令没有在大脑里执行 |
-| 经 ACP 适配器（`codex-acp` 2.18.0）驱动 | 命令在机器上执行，工具调用与输出正常上报；没有验证整轮正常结束 |
+| 经 ACP 适配器（`codex-acp` 2.18.0）驱动 | 命令在机器上执行，工具调用与输出正常上报，整轮正常结束 |
+| 第 1 步的完整链路（宿主机、网关、`machine-connector`、真实 Codex，2027-01-01） | 两个大脑同时执行；执行中切断机器到网关的连接，命令只执行一次且输出完整；大脑在机器离线时重启，机器回来后原会话继续；改绑目录后原会话在新目录执行 |
+| 机器离线时提交任务 | 任务不会立即失败：Codex 自行重试约 `26–60s` 后，工具调用才报告不可用。第 3 步的“机器在线才派发”会避免大多数这种等待 |
 | 宿主机在 vmia 里首次启动到 `HOST_READY` | `6.9s`，cloudfs 提交约 60 次，多数来自逐条建表 |
 | 休眠；换一个空目录（模拟换节点）唤醒 | `0.3s`；`2.0s`，身份与 `eventLogId` 不变。都不含引擎 |
 | 空闲宿主机占用内存 | 约 `380MB`（PSS，单个实例，不含引擎） |
@@ -1626,8 +1639,8 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 - vmia：存储连不上时，`vmia stop` 返回成功、`vmia ps` 不再列出，但进程仍在。
 
 #### 9. 落地顺序
-每步先改模型，再改代码；新增 `specs/machines.qnt`（票据、代次、解绑）与 `specs/orchestrator.qnt`（至多一个大脑、需要时最终会运行）。
-1. **机器**：`machine-link`、`machine-connector`、机器登记、绑定与票据，只走中转。先让现有宿主机里的 Codex 能操作另一台机器，不依赖 vmia；
+每步先改模型，再改代码；`specs/machines.qnt`（票据、代次、解绑）已有，`specs/orchestrator.qnt`（至多一个大脑、需要时最终会运行）随第 5 步加入。
+1. **机器**（已实现）：`machine-link`、`machine-connector`、机器登记、绑定与票据，只走中转。宿主机以 `--exec-on machine` 启动即为大脑，不依赖 vmia。机器的密钥暂不自动轮换；
 2. **直连**：加入直连选路，协议不变；
 3. **唤醒判断**：`host_busy`、`wake_requested_until_ms`、机器在线条件与 `GET /v1/cloud-agents/state`，合并建表；
 4. **大脑进 vmia**：`cloudfs-metadata` 与 `vmia-node`；
@@ -2062,7 +2075,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T139–T143`（§6.4）与 `T176–T193`（§6.7）**尚未实现**。
+> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T184`、`T185`、`T187–T191`（`test/machines.test.ts`）已实现并通过，其中 `T188`、`T189` 只含中转，`T181` 只含机器一侧；`T186` 的断线部分以真实 Codex 手工验证过，没有自动化测试；`T139–T143`（§6.4）与 `T176–T193` 的其余各项（§6.7）**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |
@@ -2258,7 +2271,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T190** | **大脑消失满 10 分钟** | 机器结束它的执行进程，不影响其他大脑 |
 | **T191** | **大脑与机器的 Codex 版本不同** | 返回 `MACHINE_PROTOCOL_MISMATCH`，不尝试兼容 |
 | **T192** | **大脑访问节点回环、内网或云厂商元数据地址** | 全部被拒绝 |
-| **T193** | **云端 Agent 被解绑** | 大脑与各机器上的执行进程都结束，不再启动；大脑数据保留 7 天，机器上的文件不动 |
+| **T193** | **云端 Agent 被解绑** | 大脑与机器上的执行进程都结束，不再启动；大脑数据保留 7 天，机器上的文件不动 |
 
 ### 12.2 `Effect v4` 真多进程 + `Starlink-Forward` 故障注入与异步对抗实测矩阵（`@starlink/workspace` 实测全绿）
 
@@ -2297,7 +2310,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
   - **P0（已具备完整可执行参考实现，直接迁入正式包接 MySQL/PG + Redis + `uWebSockets.js`）**：`gateway-contracts` + `tunnel-forward`（`1+0` 按需单飞、`N/R` 退避、四级流控、四元组目录、`SOUTH_PUB_ACK`、`105s` 摘流、`ByomSecurityGate`）+ `agent-host-runtime`（14 表 SQLite WAL `EventSink` + `T3EffectAcpProvider` 通用标准 ACP v1/v2 引擎适配）+ `gateway-client-runtime`（Schema `410` `RowStore` + `150ms` 竞速重连）+ `gateway-testkit`（`S0-1..S0-4` + `VF1–VF10` + `B1–B32`）；
     - **P0 增补（v6.1）**：先落地 §6.2 的会话定序与停止/审批快车道（`T134–T138`、`T144`），并让客户端、网关共用同一个 `mailboxPredecessors`；信箱正文静态加密与解密权限收敛（§6.5）；
     - **P0 增补（v6.2）**：落地 §6.6。先做密钥握手与本机配对（`T145–T151`、`T155–T158`），再做云端启动授权（`T152–T154`）。在此之前，网关的南向端口不得暴露到公网；
-    - **P0 增补（v6.4）**：按 §6.7 第 7 点的顺序落地云端编排（`T176–T193`）；
+    - **P0 增补（v6.4）**：按 §6.7 第 9 点的顺序落地云端编排（`T176–T193`）；
   - **P1（多集群 K8s 与真机弱网验收）**：先落地 §6.4 的信箱归属与切换（`T139–T143`），再开放多集群部署；国内/国际 K8s `Home Cell + Edge` 部署、`tc/netem` 真实丢包限速压测、APNs/FCM 真机锁屏审批推送闭环；
   - **P2（带宽与体验进阶）**：Wire `IdTable` 压缩开启、iOS `ActivityKit` 灵动岛聚合、`Stable Launcher` 自升级独立守护；
   - **P3（远期商业化扩展）**：跨实例共享块存储条件写自动迁移、`Cloud Read-Only Replica` 只读历史漫游副本。

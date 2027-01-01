@@ -22,7 +22,8 @@ import {
 } from "@starlink/gateway-contracts";
 import type { ControlStore } from "./controlStore.ts";
 
-export type AgentHostMode = "local_hosted" | "cloud_managed";
+/** `machine` 不是 Agent：它没有会话，只供大脑执行命令（§6.7）。 */
+export type AgentHostMode = "local_hosted" | "cloud_managed" | "machine";
 
 export interface AgentRecord {
   readonly agentId: string;
@@ -41,7 +42,12 @@ export type ActivationTarget =
       readonly agentId: string;
       readonly hostMode: AgentHostMode;
     }
-  | { readonly kind: "existing"; readonly agentId: string };
+  | {
+      readonly kind: "existing";
+      readonly agentId: string;
+      /** 缺省为本机托管的 Agent。 */
+      readonly hostMode?: AgentHostMode;
+    };
 
 export interface CredentialEnded {
   readonly agentId: string;
@@ -65,7 +71,8 @@ export interface AgentConnectionGrant {
 const VOID_CONNECTION_SQL =
   "lease_holder_id = NULL, connection_generation = connection_generation + 1";
 
-export const newAgentId = (): string => `ag_${randomBytes(16).toString("hex")}`;
+export const newRegisteredId = (hostMode: AgentHostMode): string =>
+  `${hostMode === "machine" ? "mc" : "ag"}_${randomBytes(16).toString("hex")}`;
 
 const grantHash = (grant: string): string => createHash("sha256").update(grant).digest("hex");
 
@@ -127,9 +134,35 @@ export class AgentRegistry {
   /** 账号名下未解绑的 Agent；所有以账号身份访问 Agent 的入口都从这里取得记录。 */
   requireUsable(accountId: string, agentId: string): AgentRecord {
     const agent = this.find(agentId);
-    if (!agent) {
+    if (!agent || agent.hostMode === "machine") {
       throw new ProtocolInvariantError("AGENT_NOT_FOUND", `Agent ${agentId} is not enrolled`, false);
     }
+    return this.assertOwnedAndActive(accountId, agent);
+  }
+
+  requireMachine(accountId: string, machineId: string): AgentRecord {
+    const machine = this.find(machineId);
+    if (machine?.hostMode !== "machine") {
+      throw new ProtocolInvariantError(
+        "MACHINE_NOT_FOUND",
+        `Machine ${machineId} is not enrolled`,
+        false,
+      );
+    }
+    return this.assertOwnedAndActive(accountId, machine);
+  }
+
+  listMachines(accountId: string): readonly Pick<AgentRecord, "agentId" | "displayName">[] {
+    const rows = this.db
+      .prepare(
+        `SELECT agent_id, display_name FROM agent_registry
+         WHERE owner_account_id = ? AND host_mode = 'machine' AND revoked = 0 ORDER BY agent_id`,
+      )
+      .all(accountId) as { agent_id: string; display_name: string | null }[];
+    return rows.map((row) => ({ agentId: row.agent_id, displayName: row.display_name }));
+  }
+
+  private assertOwnedAndActive(accountId: string, agent: AgentRecord): AgentRecord {
     if (agent.accountId !== accountId) {
       throw new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false);
     }
@@ -165,7 +198,7 @@ export class AgentRegistry {
           )
           .run(target.agentId, accountId, target.hostMode);
       } else {
-        this.requireOwnedForEnrollment(accountId, target.agentId);
+        this.requireOwnedForEnrollment(accountId, target.agentId, target.hostMode);
       }
       ended = this.replaceActive(target.agentId, credentialId, input.publicKeyJwk, "pairing", nowMs);
       this.db
@@ -182,7 +215,11 @@ export class AgentRegistry {
   }
 
   /** 恢复已有 Agent 前的归属检查；已解绑的 Agent 允许其所有者重新登记。 */
-  requireOwnedForEnrollment(accountId: string, agentId: string): AgentRecord {
+  requireOwnedForEnrollment(
+    accountId: string,
+    agentId: string,
+    hostMode: AgentHostMode = "local_hosted",
+  ): AgentRecord {
     const agent = this.find(agentId);
     if (!agent) {
       throw new ProtocolInvariantError("AGENT_NOT_FOUND", `Agent ${agentId} is not enrolled`, false);
@@ -194,10 +231,10 @@ export class AgentRegistry {
         false,
       );
     }
-    if (agent.hostMode !== "local_hosted") {
+    if (agent.hostMode !== hostMode) {
       throw new ProtocolInvariantError(
         "AGENT_HOST_MODE_MISMATCH",
-        "Cloud agents are launched by the orchestrator and cannot be paired",
+        `This identity is registered as ${agent.hostMode} and cannot be paired as ${hostMode}`,
         false,
       );
     }

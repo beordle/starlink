@@ -8,9 +8,15 @@
  * `--public-url` 是宿主机与客户端使用的地址，宿主机的签名以它为受众；缺省只适合本机调试。
  *     [--orchestrator-jwks <file | https URL> --orchestrator-issuer <iss> --orchestrator-audience <aud>]
  * `--orchestrator-*` 描述云端编排方，签发方与受众须和账号系统不同；不提供时没有云端启动接口。
+ *     [--machine-ticket-key <Ed25519 私钥 JWK 文件>]
+ * 签发机器票据（规范 §6.7）的密钥；多副本必须相同，不提供时每次启动现场生成，只适合单副本。
  * 三个 `--auth-*` 参数描述签发访问令牌的账号系统，缺一不可：没有它们网关不会启动。
  * Prints `GATEWAY_READY {"port":...,"httpBaseUrl":...,"wsBaseUrl":...}` on stdout when listening.
  */
+import { readFileSync } from "node:fs";
+
+import { makeMachineTicketSigner } from "@starlink/machine-link";
+
 import { loadJwks, makeJwtClientAuthenticator } from "./clientAuth.ts";
 import { startLiveGatewayServer } from "./index.ts";
 import { makeJwtOrchestratorAuthenticator } from "./orchestratorAuth.ts";
@@ -36,6 +42,7 @@ const clientAuth = {
   issuer: requireArg("--auth-issuer"),
   audience: requireArg("--auth-audience"),
 };
+const machineTicketKey = getArg("--machine-ticket-key", "");
 const orchestratorJwks = getArg("--orchestrator-jwks", "");
 
 const server = await startLiveGatewayServer({
@@ -43,6 +50,9 @@ const server = await startLiveGatewayServer({
   port,
   publicUrl: getArg("--public-url", "") || undefined,
   trustForwardedFor: process.argv.includes("--trust-forwarded-for"),
+  machineTicketSigner: machineTicketKey
+    ? await makeMachineTicketSigner(JSON.parse(readFileSync(machineTicketKey, "utf8")))
+    : undefined,
   clientAuthenticator: makeJwtClientAuthenticator(clientAuth),
   orchestratorAuthenticator: orchestratorJwks
     ? makeJwtOrchestratorAuthenticator({

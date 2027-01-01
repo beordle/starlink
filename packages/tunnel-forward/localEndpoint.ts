@@ -13,7 +13,7 @@ import {
   type EndpointRequestHead,
   type EndpointResponseHead,
 } from "@starlink/gateway-contracts";
-import type { InboundTunnelStream } from "@starlink/tunnel-forward/transport";
+import type { InboundTunnelStream } from "./transport.ts";
 
 export type EndpointServer = (stream: InboundTunnelStream, head: EndpointRequestHead) => void;
 

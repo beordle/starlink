@@ -10,12 +10,14 @@ import {
   ProtocolInvariantError,
   type ClientPrincipal,
   type ClientScope,
+  type BindMachineRequest,
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
 
 import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
 import type { AgentRegistry } from "./agentRegistry.ts";
 import { invalidProof, verifyAgentJws, verifySelfSignedJws } from "./agentSignatures.ts";
+import { toView, type MachineBindings } from "./machineBindings.ts";
 import type { OrchestratorPrincipal } from "./orchestratorAuth.ts";
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -26,8 +28,11 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   AUTH_FORBIDDEN: 403,
   AGENT_HOST_MODE_MISMATCH: 403,
   AGENT_NOT_FOUND: 404,
+  MACHINE_NOT_FOUND: 404,
   ENROLLMENT_NOT_FOUND: 404,
   AGENT_OWNED_BY_OTHER_ACCOUNT: 409,
+  WORKSPACE_IN_USE: 409,
+  MACHINE_BINDING_LIMIT: 409,
   ENROLLMENT_ACCOUNT_MISMATCH: 409,
   ENROLLMENT_NOT_APPROVED: 409,
   CREDENTIAL_SUPERSEDED: 409,
@@ -84,6 +89,17 @@ function parseLaunchRequest(body: Record<string, unknown>): LaunchRequest {
   return { launchId: requireText(body["launchId"]), previousInstance, dataOrigin };
 }
 
+function parseBindRequest(body: Record<string, unknown>): BindMachineRequest {
+  const { workspaceDir, shareWorkspace } = body;
+  if (
+    typeof workspaceDir !== "string" ||
+    (shareWorkspace !== undefined && typeof shareWorkspace !== "boolean")
+  ) {
+    throw invalidRequest();
+  }
+  return { machineId: requireText(body["machineId"]), workspaceDir, shareWorkspace };
+}
+
 /** 同一编排方以相同 `requestId` 重试时得到同一个编号，无须另存幂等记录。 */
 const cloudAgentId = (principal: OrchestratorPrincipal, requestId: string): string =>
   `ag_${createHash("sha256")
@@ -113,6 +129,7 @@ export function makeAgentHttpApi(deps: {
     handle: (principal: OrchestratorPrincipal) => void,
   ) => void;
   readonly registry: AgentRegistry;
+  readonly machineBindings: MachineBindings;
   readonly unbindAgent: (accountId: string, agentId: string) => void;
   readonly onEnrolled: (event: {
     readonly accountId: string;
@@ -122,7 +139,7 @@ export function makeAgentHttpApi(deps: {
   }) => void;
   readonly audit: (line: string) => void;
 }): (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean {
-  const { enrollments, registry, audit } = deps;
+  const { enrollments, registry, machineBindings, audit } = deps;
 
   const run = (res: http.ServerResponse, operation: string, work: () => unknown): void => {
     void (async () => work())().then(
@@ -148,11 +165,13 @@ export function makeAgentHttpApi(deps: {
       type: AGENT_JWS_TYPE.enrollmentRequest,
       audience: deps.audience(),
     });
-    const { agentId, displayName, platform } = signed.payload;
+    const { agentId, displayName, platform, kind } = signed.payload;
     if (agentId !== undefined && typeof agentId !== "string") throw invalidProof();
+    if (kind !== undefined && kind !== "agent" && kind !== "machine") throw invalidRequest();
     const created = enrollments.create({
       credentialId: signed.credentialId,
       publicKeyJwk: signed.publicKeyJwk,
+      kind,
       agentId,
       displayName,
       platform,
@@ -228,6 +247,28 @@ export function makeAgentHttpApi(deps: {
     return redeemed;
   };
 
+  /** `/v1/agents/{agentId}/machine`：这台 Agent 在哪台机器上执行命令。 */
+  const machineOf = async (
+    req: http.IncomingMessage,
+    { accountId }: ClientPrincipal,
+    agentId: string,
+  ) => {
+    if (req.method === "GET") {
+      registry.requireUsable(accountId, agentId);
+      const binding = machineBindings.forAgent(agentId);
+      return { binding: binding && toView(binding) };
+    }
+    if (req.method === "DELETE") {
+      machineBindings.unbind(accountId, agentId);
+      audit(`ACCEPT machine_unbind agent=${agentId} account=${accountId}`);
+      return { binding: null };
+    }
+    const request = parseBindRequest(await readJsonBody(req));
+    const binding = machineBindings.bind(accountId, agentId, request, Date.now());
+    audit(`ACCEPT machine_bind agent=${agentId} machine=${binding.machineId} account=${accountId}`);
+    return { binding: toView(binding) };
+  };
+
   return (req, res, path) => {
     const parts = path.split("/").slice(1).map(safeDecode);
     if (parts[0] !== "v1") return false;
@@ -287,6 +328,24 @@ export function makeAgentHttpApi(deps: {
       const agentId = parts[2];
       deps.withOrchestrator(req, res, (principal) =>
         run(res, "launch", () => launch(req, principal, agentId)),
+      );
+      return true;
+    }
+    if (route === "GET machines" && parts.length === 2) {
+      deps.withPrincipal(req, res, "agent.manage", ({ accountId }) =>
+        run(res, "machine_list", () => ({ machines: machineBindings.listMachines(accountId) })),
+      );
+      return true;
+    }
+    if (
+      /^(GET|PUT|DELETE) agents$/.test(route) &&
+      parts[2] &&
+      parts[3] === "machine" &&
+      parts.length === 4
+    ) {
+      const agentId = parts[2];
+      deps.withPrincipal(req, res, "agent.manage", (principal) =>
+        run(res, "machine_binding", () => machineOf(req, principal, agentId)),
       );
       return true;
     }

@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*",
+    "@starlink/machine-link": "*",
     "@starlink/tunnel-forward": "*",
     "effect": "^4.2.3",
     "jose": "^6.3.1",
