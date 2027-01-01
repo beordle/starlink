@@ -3,10 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "bundle:host": "sh ./image/bundle-host.sh"
+  },
   "exports": {
     ".": "./index.ts"
   },
   "dependencies": {
     "@starlink/gateway-contracts": "*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

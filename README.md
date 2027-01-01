@@ -26,7 +26,7 @@
 
 **`apps/cloudfs-metadata`** 保存云端大脑的数据目录：哪个实例能写、当前版本由哪些数据包组成。数据包本身在对象存储里。它的数据库丢失后，大脑数据无法还原，须单独备份。
 
-**`apps/vmia-node`** 在一台 Linux 服务器上启动和停止大脑，是唯一调用 vmia 的地方。每个大脑有自己的 cgroup 和系统用户，只能访问公网和明确允许的内部地址。需要 root、cgroup v2、`nft` 和 `setpriv`。大脑镜像这样构建（需要 docker），输出镜像摘要：
+**`apps/vmia-node`** 在一台 Linux 服务器上启动和停止大脑，是唯一调用 vmia 的地方。每个大脑有自己的 cgroup 和系统用户，只能访问公网和明确允许的内部地址。需要 root、cgroup v2、`nft` 和 `setpriv`。每个执行过任务的大脑约占 315 MB 内存，没有执行过的约 105 MB。大脑镜像这样构建（需要 docker），输出镜像摘要：
 
 ```bash
 sudo sh apps/vmia-node/image/build.sh /var/lib/starlink/images
@@ -168,7 +168,7 @@ sudo node apps/vmia-node/bin.ts --config node.json
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (3/3) -> 157/157 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (3/3) + 镜像打包 (1/1) -> 158/158 PASS
 sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、系统用户与防火墙，vmia 用替身 (4/4)
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
