@@ -48,7 +48,7 @@ sudo env "PATH=$PATH" npm run test:linux  # 节点程序，需要 root
 
 CI 会跑以上全部。本地通常只需跑改到的测试文件和类型检查。每晚另有一次随机种子的探索（`property-explore.yml`），失败日志里的 `seed` 与 `path` 可以重放，方法见 README 的“属性测试”。
 
-自动测试里的 vmia、模型和对象存储都是替身。改了 `apps/vmia-node`、大脑镜像或 `apps/cloudfs-metadata` 之后，应在真实 vmia 上手工验证一次。
+自动测试里的 vmia、模型和对象存储都是替身。改了 `apps/vmia-node`、大脑镜像或 `apps/cloudfs-metadata` 之后，应在真实 vmia 上手工验证一次，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md)。
 
 ## 收尾
 
