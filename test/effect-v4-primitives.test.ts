@@ -7,7 +7,10 @@
  * 5. `GET /metrics`（Prometheus 文本与 JSON 快照）与 `Effect.withSpan` 父子 Span 因果链断言（`rpc.submit` → `mailbox.dispatch`）。
  */
 import * as assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { test } from "node:test";
 
 import * as Effect from "effect/Effect";
@@ -21,6 +24,14 @@ import * as TestClock from "effect/testing/TestClock";
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
 import { makeJwtOrchestratorAuthenticator } from "@starlink/agent-gateway/orchestratorAuth";
+import {
+  gatewayClientLayer,
+  nodeToken,
+  orchestratorJwks,
+  startOrchestrator,
+} from "@starlink/agent-orchestrator";
+import { startCloudfsMetadata } from "@starlink/cloudfs-metadata";
+import { sessionToken } from "@starlink/cloudfs-metadata/sessionToken";
 import {
   AmgClientService,
   createAmgMobileWebSdk,
@@ -360,3 +371,190 @@ test("InMemorySpanRecorder 在嵌套 Effect.withSpan 下精确传播父子 trace
   assert.equal(child.parentSpanId, parent.spanId);
   assert.equal(parent.parentSpanId, null);
 });
+
+test("cloudfs-metadata、agent-orchestrator 与 agentHttpApi 的 effect/Schema HTTP 边界解码与 /metrics 端点", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "effect-schema-http-"));
+  const metaSecret = "m".repeat(32);
+  const nodeSecret = "n".repeat(32);
+  const userIdentity = await createTestIdentityProvider();
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const orchPrivateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const orchJwks = await orchestratorJwks(orchPrivateKeyPem);
+
+  const cloudfs = await startCloudfsMetadata({
+    dbPath: path.join(dir, "cloudfs.sqlite"),
+    secret: metaSecret,
+  });
+  const gateway = await startLiveGatewayServer({
+    clientAuthenticator: makeJwtClientAuthenticator({
+      issuer: userIdentity.issuer,
+      audience: userIdentity.audience,
+      jwks: userIdentity.jwks,
+    }),
+    orchestratorAuthenticator: makeJwtOrchestratorAuthenticator({
+      issuer: "https://orchestrator.test",
+      audience: "agent-gateway-orchestrator",
+      jwks: { keys: [...orchJwks.keys] },
+      clientAuth: { issuer: userIdentity.issuer, audience: userIdentity.audience },
+    }),
+  });
+  const orchestrator = await startOrchestrator({
+    dbPath: path.join(dir, "orchestrator.sqlite"),
+    gateway: gatewayClientLayer({
+      gatewayUrl: gateway.httpBaseUrl,
+      orchestratorId: "orch-schema",
+      issuer: "https://orchestrator.test",
+      audience: "agent-gateway-orchestrator",
+      privateKeyPem: orchPrivateKeyPem,
+    }),
+    clientAuthenticator: makeJwtClientAuthenticator({
+      issuer: userIdentity.issuer,
+      audience: userIdentity.audience,
+      jwks: userIdentity.jwks,
+    }),
+    nodeSecret,
+    imageDigest: "a".repeat(64),
+    storage: {
+      metadataSecret: metaSecret,
+      metadataUrl: cloudfs.url,
+      objectsUrl: "http://127.0.0.1:9/bucket",
+      region: "r1",
+      prefix: "brains",
+      accessKey: "ak",
+      secretKey: "sk",
+    },
+    engineEnv: {},
+    idleMs: 1_000,
+  });
+  t.after(async () => {
+    await orchestrator.close();
+    await gateway.close();
+    await cloudfs.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. cloudfs-metadata: 拒绝畸形/原型污染 commit，正常 commit 后 /metrics 可观测
+  const sessTok = sessionToken(metaSecret, "sess-1");
+  const openRes = await fetch(`${cloudfs.url}/sessions/sess-1/open`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${sessTok}` },
+    body: "{}",
+  });
+  assert.equal(openRes.status, 200);
+
+  const protoCommit = await fetch(`${cloudfs.url}/sessions/sess-1/commits`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${sessTok}` },
+    body: '{"__proto__":{"polluted":true},"term":"1","base_version":"0","commit":"1","log_position":"0","added":{"id":"1"},"removed":[]}',
+  });
+  assert.equal(protoCommit.status, 400);
+
+  const nonDecimalCommit = await fetch(`${cloudfs.url}/sessions/sess-1/commits`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${sessTok}` },
+    body: JSON.stringify({
+      term: "1",
+      base_version: "0",
+      commit: "not-a-number",
+      log_position: "0",
+      added: { id: "1" },
+      removed: [],
+    }),
+  });
+  assert.equal(nonDecimalCommit.status, 400);
+
+  const okCommit = await fetch(`${cloudfs.url}/sessions/sess-1/commits`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${sessTok}` },
+    body: JSON.stringify({
+      term: "1",
+      base_version: "0",
+      commit: "1",
+      log_position: "0",
+      added: { id: "1", size: "42" },
+      removed: [],
+    }),
+  });
+  assert.equal(okCommit.status, 200);
+
+  const cloudfsProm = await (await fetch(`${cloudfs.url}/metrics`)).text();
+  assert.ok(cloudfsProm.includes("starlink_cloudfs_requests_total"));
+  assert.ok(cloudfsProm.includes("starlink_cloudfs_commits_total"));
+  const cloudfsJson = (await (
+    await fetch(`${cloudfs.url}/metrics?format=json`)
+  ).json()) as { spans: { name: string; status: string }[] };
+  assert.ok(cloudfsJson.spans.some((s) => s.name === "cloudfs.metadata.request" && s.status === "ok"));
+
+  // 2. agent-orchestrator: 拒绝畸形 /v1/nodes/{id}/sync（负容量 / 非法状态 / 原型污染）与 /metrics 端点
+  const nTok = nodeToken(nodeSecret, "node-schema-1");
+  const badSyncCapacity = await fetch(`${orchestrator.url}/v1/nodes/node-schema-1/sync`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${nTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ term: 1, capacity: -3, brains: [], wait: false }),
+  });
+  assert.equal(badSyncCapacity.status, 400);
+
+  const badSyncState = await fetch(`${orchestrator.url}/v1/nodes/node-schema-1/sync`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${nTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      term: 1,
+      capacity: 2,
+      brains: [{ launchId: "l1", state: "hacked" }],
+      wait: false,
+    }),
+  });
+  assert.equal(badSyncState.status, 400);
+
+  const protoSync = await fetch(`${orchestrator.url}/v1/nodes/node-schema-1/sync`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${nTok}`, "Content-Type": "application/json" },
+    body: '{"__proto__":{"polluted":true},"term":1,"capacity":2,"brains":[],"wait":false}',
+  });
+  assert.equal(protoSync.status, 400);
+
+  const openNodeRes = await fetch(`${orchestrator.url}/v1/nodes/node-schema-1/open`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${nTok}`, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(openNodeRes.status, 200);
+  const { term } = (await openNodeRes.json()) as { term: number };
+
+  const goodSync = await fetch(`${orchestrator.url}/v1/nodes/node-schema-1/sync`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${nTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      term,
+      capacity: 2,
+      brains: [{ launchId: "stale-l1", state: "exited" }],
+    }),
+  });
+  assert.equal(goodSync.status, 200);
+
+  const orchPromRes = await fetch(`${orchestrator.url}/metrics`);
+  assert.equal(orchPromRes.status, 200);
+  const orchProm = await orchPromRes.text();
+  assert.ok(orchProm.includes("starlink_orchestrator_reconcile_total"));
+  const orchJsonRes = await fetch(`${orchestrator.url}/metrics?format=json`);
+  assert.equal(orchJsonRes.status, 200);
+  const orchJson = (await orchJsonRes.json()) as { metrics: unknown[]; spans: unknown[] };
+  assert.ok(Array.isArray(orchJson.metrics) && Array.isArray(orchJson.spans));
+
+  // 3. agentHttpApi: PUT /v1/agents/{id}/machine 拒绝非布尔 shareWorkspace 或缺失字段
+  const userTok = await userIdentity.issue("acc-schema-1");
+  const badBind = await fetch(`${gateway.httpBaseUrl}/v1/agents/ag-schema-1/machine`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${userTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ machineId: "m1", workspaceDir: "/tmp", shareWorkspace: "yes" }),
+  });
+  assert.equal(badBind.status, 400);
+
+  const protoBind = await fetch(`${gateway.httpBaseUrl}/v1/agents/ag-schema-1/machine`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${userTok}`, "Content-Type": "application/json" },
+    body: '{"__proto__":{"polluted":true},"machineId":"m1","workspaceDir":"/tmp"}',
+  });
+  assert.equal(protoBind.status, 400);
+});
+

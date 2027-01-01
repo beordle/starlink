@@ -3,11 +3,20 @@
  *
  * 一份授权对应一次运行。凭证失效或做过快照准备之后，当前守护进程不再恢复，
  * 而是等到新的授权后整体重建：从同一份内存快照恢复出的多个进程因此不会共享任何身份。
+ *
+ * 主循环、守护进程生命周期与退避等待由 Effect `ManagedRuntime` + `Scope` + `Effect.acquireRelease` +
+ * `Deferred` + `effect/Schedule` 托管，消除可变 `closing`/`wake` 标志位与手工 `new Promise` 定时回调。
  */
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Scope from "effect/Scope";
 
 import {
   AGENT_JWS_TYPE,
@@ -25,6 +34,7 @@ import {
 } from "@starlink/device-identity";
 
 import { openPlatform, platformLive, type Platform } from "@starlink/platform";
+import { exponentialBackoffSchedule, makeBackoffStepper } from "@starlink/platform/schedules";
 
 import { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 import { startAgentHostDaemon, type AgentHostDaemonHandle } from "./index.ts";
@@ -119,54 +129,80 @@ async function redeemWithDataLocked(opts: Parameters<typeof redeemLaunchGrant>[0
 
 export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
   const retryIntervalMs = opts.retryIntervalMs ?? 2_000;
-  const platform = Effect.runSync(Effect.provide(openPlatform, opts.platform ?? platformLive));
+  const runtime = ManagedRuntime.make(opts.platform ?? platformLive);
+  const platform = runtime.runSync(openPlatform);
+  const hostScope = Effect.runSync(Scope.make());
+  const shutdownSignal = Deferred.makeUnsafe<void>();
+  const isShutdown = (): boolean => Deferred.isDoneUnsafe(shutdownSignal);
+
   let daemon: AgentHostDaemonHandle | null = null;
-  let closing = false;
   /** 这份授权的那次运行已经结束，不能再用它重新开始。 */
   let finishedGrantHash: string | null = null;
-  let wake: () => void = () => {};
   let snapshotPreparation: Promise<void> | null = null;
 
-  const pause = (ms: number): Promise<void> =>
-    new Promise((resolve) => {
-      const cancel = platform.timers.after(ms, resolve);
-      wake = () => {
-        cancel();
-        resolve();
-      };
-    });
+  const runOnce = (grant: string): Effect.Effect<void, unknown> =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* Effect.tryPromise({
+          try: () => redeemLaunchGrant({ ...opts, platform, launchGrant: grant }),
+          catch: (err) => err,
+        });
+        if (isShutdown()) return;
+        const identityEnded = yield* Deferred.make<void>();
+        const running = yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () =>
+              startAgentHostDaemon({
+                ...opts,
+                onIdentityEnded: () => {
+                  finishedGrantHash = hashOf(grant);
+                  Deferred.doneUnsafe(identityEnded, Exit.void);
+                },
+              }),
+            catch: (err) => err,
+          }),
+          (started) =>
+            Effect.promise(async () => {
+              if (daemon === started) daemon = null;
+              await snapshotPreparation;
+              await started.close();
+            }),
+        );
+        daemon = running;
+        if (isShutdown()) return;
+        opts.onReady?.(running);
+        yield* Effect.raceFirst(Deferred.await(identityEnded), Deferred.await(shutdownSignal));
+      }),
+    );
 
-  const runOnce = async (grant: string): Promise<void> => {
-    await redeemLaunchGrant({ ...opts, platform, launchGrant: grant });
-    if (closing) return;
-    const { promise: ended, resolve: end } = Promise.withResolvers<void>();
-    const running = await startAgentHostDaemon({
-      ...opts,
-      onIdentityEnded: () => {
-        finishedGrantHash = hashOf(grant);
-        end();
-      },
-    });
-    daemon = running;
-    wake = end;
-    if (closing) end();
-    opts.onReady?.(running);
-    await ended;
-    daemon = null;
-    await snapshotPreparation;
-    await running.close();
-  };
-
-  const loop = (async () => {
-    while (!closing) {
+  const supervisorLoop: Effect.Effect<void> = Effect.gen(function* () {
+    const retryBackoff = yield* makeBackoffStepper(
+      exponentialBackoffSchedule({
+        baseMs: Math.max(20, retryIntervalMs),
+        maxMs: Math.max(20, retryIntervalMs),
+      }),
+    );
+    while (!isShutdown()) {
       let grant: string | null = null;
-      try {
-        grant = await opts.readLaunchGrant();
-        if (grant !== null && hashOf(grant) !== finishedGrantHash) {
-          await runOnce(grant);
-          continue;
-        }
-      } catch (err) {
+      const attemptExit = yield* Effect.exit(
+        Effect.gen(function* () {
+          grant = yield* Effect.tryPromise({
+            try: () => opts.readLaunchGrant(),
+            catch: (err) => err,
+          });
+          if (grant !== null && hashOf(grant) !== finishedGrantHash) {
+            yield* runOnce(grant);
+            yield* retryBackoff.reset;
+            return true;
+          }
+          return false;
+        }),
+      );
+      if (attemptExit._tag === "Success") {
+        if (attemptExit.value) continue;
+      } else {
+        if (Cause.hasInterruptsOnly(attemptExit.cause)) return;
+        const err = Cause.squash(attemptExit.cause);
         const known = err instanceof ProtocolInvariantError;
         opts.onNotice?.({
           code: known ? err.code : "CLOUD_HOST_START_FAILED",
@@ -175,9 +211,17 @@ export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
         // 被明确拒绝的授权不再重试，等待编排方给出新的。
         if (grant !== null && known && !err.retryable) finishedGrantHash = hashOf(grant);
       }
-      if (!closing) await pause(retryIntervalMs);
+      if (!isShutdown()) {
+        const waitMs = yield* retryBackoff.nextDelayMs;
+        yield* Effect.raceFirst(
+          Effect.sleep(`${waitMs} millis`),
+          Deferred.await(shutdownSignal),
+        );
+      }
     }
-  })();
+  });
+
+  const loopFiber = runtime.runSync(Effect.forkIn(supervisorLoop, hostScope));
 
   const requireRunning = (): AgentHostDaemonHandle => {
     if (!daemon) throw new ProtocolInvariantError("HOST_NOT_READY", "Host is not running yet", true);
@@ -195,9 +239,10 @@ export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
       return snapshotPreparation;
     },
     close: async () => {
-      closing = true;
-      wake();
-      await loop;
+      Deferred.doneUnsafe(shutdownSignal, Exit.void);
+      await runtime.runPromise(Effect.ignore(Fiber.await(loopFiber)));
+      await runtime.runPromise(Scope.close(hostScope, Exit.void));
+      await runtime.dispose();
     },
   };
 }
