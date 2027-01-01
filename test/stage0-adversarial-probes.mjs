@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
 import { CLIENT_SCOPES } from "@starlink/gateway-contracts";
 import {

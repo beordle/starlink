@@ -13,8 +13,9 @@ import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 
+import type { BrainSecrets } from "@starlink/gateway-contracts";
 import { waitForCondition } from "@starlink/gateway-testkit";
-import { BrainHost, type BrainHostOptions, type BrainSecrets } from "@starlink/vmia-node";
+import { BrainHost, type BrainHostOptions } from "@starlink/vmia-node";
 
 const UID_BASE = 310_000;
 const IMAGE = "a".repeat(64);

@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
 import { generateHostKey } from "@starlink/agent-host-runtime";
 import { WAKE_REQUEST_MS, type MailboxCommand } from "@starlink/gateway-contracts";

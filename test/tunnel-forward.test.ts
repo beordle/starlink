@@ -20,7 +20,7 @@ import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { createTestIdentityProvider, registerTestAgent, startEnrolledHost } from "@starlink/gateway-testkit";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 import {

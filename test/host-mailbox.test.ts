@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { AgentHostRuntime } from "@starlink/agent-host-runtime";
 import { PROTOCOL_LIMITS, type MailboxCommand } from "@starlink/gateway-contracts";
 import { createTestIdentityProvider, startEnrolledHost } from "@starlink/gateway-testkit";

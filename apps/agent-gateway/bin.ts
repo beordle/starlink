@@ -17,7 +17,7 @@ import { readFileSync } from "node:fs";
 
 import { makeMachineTicketSigner } from "@starlink/machine-link";
 
-import { loadJwks, makeJwtClientAuthenticator } from "./clientAuth.ts";
+import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { startLiveGatewayServer } from "./index.ts";
 import { makeJwtOrchestratorAuthenticator } from "./orchestratorAuth.ts";
 

@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
 import { assertSupportedProtocol } from "@starlink/gateway-contracts";
 import {

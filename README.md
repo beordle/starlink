@@ -26,7 +26,7 @@
 
 **`apps/cloudfs-metadata`** 保存云端大脑的数据目录：哪个实例能写、当前版本由哪些数据包组成。数据包本身在对象存储里。它的数据库丢失后，大脑数据无法还原，须单独备份。
 
-**`apps/vmia-node`** 在一台 Linux 服务器上启动和停止大脑，是唯一调用 vmia 的地方。每个大脑有自己的 cgroup 和系统用户，只能访问公网和明确允许的内部地址。需要 root、cgroup v2、`nft` 和 `setpriv`。目前只是库，由编排方驱动的守护进程还没有实现。大脑镜像这样构建（需要 docker），输出镜像摘要：
+**`apps/vmia-node`** 在一台 Linux 服务器上启动和停止大脑，是唯一调用 vmia 的地方。每个大脑有自己的 cgroup 和系统用户，只能访问公网和明确允许的内部地址。需要 root、cgroup v2、`nft` 和 `setpriv`。大脑镜像这样构建（需要 docker），输出镜像摘要：
 
 ```bash
 sudo sh apps/vmia-node/image/build.sh /var/lib/starlink/images
@@ -123,6 +123,31 @@ node apps/machine-connector/bin.ts --gateway https://gateway.example --codex /pa
   证书须被大脑所在的系统信任。由反向代理（例如 Tailscale、Caddy）负责 TLS 时，只监听 `127.0.0.1`，不需要证书参数。大脑的日志以 `MACHINE_CONNECTED` 说明走的是哪条路。
 - 机器在 Linux 以外的系统上运行时，用 `setsid` 脱离的后台命令在解绑后可能残留。
 
+### 自动启停云端大脑
+
+**`apps/agent-orchestrator`** 决定哪台 Agent 的大脑应当运行、在哪个节点上运行：有消息时唤醒，空闲 10 分钟后休眠。它只读取网关的判断，节点主动连到它，所以节点不需要公网地址。
+
+1. 生成密钥，按 `apps/agent-orchestrator/bin.ts` 中的 `OrchestratorConfig` 写好配置（权限 0600），把公钥交给网关的 `--orchestrator-jwks`，再启动：
+
+```bash
+openssl genpkey -algorithm ed25519 -out orchestrator.pem
+node apps/agent-orchestrator/bin.ts jwks --config orchestrator.json > orchestrator-jwks.json
+node apps/agent-orchestrator/bin.ts --config orchestrator.json
+```
+
+2. 在每台节点上放好镜像，按 `apps/vmia-node/bin.ts` 中的 `NodeConfig` 写好配置。访问令牌由编排方生成：
+
+```bash
+node apps/agent-orchestrator/bin.ts node-token node-1 --config orchestrator.json
+sudo node apps/vmia-node/bin.ts --config node.json
+```
+
+3. 用带 `agent.manage` 权限的令牌创建 Agent：编排方的 `POST /v1/cloud-agents`（`requestId`、`displayName`），再照上一节绑定机器。
+
+- 模型凭据写在编排方配置的 `engineEnv` 里，以环境变量交给 Codex，目前所有大脑共用一份。
+- 只能运行一个编排方进程；它停机时，运行中的大脑和消息收发不受影响。
+- 解绑 Agent 后大脑会停止，但它在对象存储里的数据目前不会自动删除。
+
 ### 开放本机的 HTTP 服务
 
 宿主机以 `--endpoint-origin http://127.0.0.1:3000` 启动后，持 `agent.endpoint` 权限的令牌即可经 `https://<网关>/a/{agentId}/...` 访问这个服务，路径还须在该 Agent 的白名单内。大文件、SSE、上传和 WebSocket 都是边收边转，没有总大小上限；单条流最长 1 小时（规范 §9.6）。主域名不返回 HTML，因此还不能直接用浏览器打开 Agent 上的网页。网关与宿主机须一起升级：版本不一致时这一功能返回 `ENDPOINT_PROTOCOL_MISMATCH`，其他功能不受影响。
@@ -143,7 +168,7 @@ node apps/machine-connector/bin.ts --gateway https://gateway.example --codex /pa
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) -> 154/154 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (3/3) -> 157/157 PASS
 sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、系统用户与防火墙，vmia 用替身 (4/4)
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对

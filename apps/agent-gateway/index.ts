@@ -73,7 +73,7 @@ import { EnrollmentService } from "./agentEnrollment.ts";
 import { makeAgentHttpApi } from "./agentHttpApi.ts";
 import type { CredentialEnded } from "./agentRegistry.ts";
 import { invalidProof, verifySelfSignedJws } from "./agentSignatures.ts";
-import { authHttpStatus, authenticateBearer, type ClientAuthenticator } from "./clientAuth.ts";
+import { authHttpStatus, authenticateBearer, type ClientAuthenticator } from "@starlink/access-tokens";
 import {
   StatelessAgentGateway,
   type AgentConnectionHandle,

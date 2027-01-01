@@ -14,7 +14,7 @@ import { decodeJwt } from "jose";
 import { WebSocket } from "ws";
 
 import { startLiveGatewayServer, type LiveGatewayServerHandle } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import {
   AgentHostRuntime,
   enrollHost,

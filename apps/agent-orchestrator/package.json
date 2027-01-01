@@ -1,0 +1,17 @@
+{
+  "name": "@starlink/agent-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./launchStore": "./launchStore.ts"
+  },
+  "dependencies": {
+    "@starlink/access-tokens": "*",
+    "@starlink/cloudfs-metadata": "*",
+    "@starlink/gateway-contracts": "*",
+    "effect": "^4.2.3",
+    "jose": "^6.3.1"
+  }
+}

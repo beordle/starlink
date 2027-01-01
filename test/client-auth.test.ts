@@ -11,7 +11,7 @@ import { WebSocket } from "ws";
 import * as Effect from "effect/Effect";
 
 import { startLiveGatewayServer, type LiveGatewayServerHandle } from "@starlink/agent-gateway";
-import { loadJwks, makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
 import {
   ProtocolInvariantError,

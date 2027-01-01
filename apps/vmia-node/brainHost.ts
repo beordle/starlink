@@ -10,6 +10,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import type { BrainSecrets } from "@starlink/gateway-contracts";
+
 import { BrainCgroups } from "./cgroup.ts";
 import { applyBrainFirewall } from "./firewall.ts";
 
@@ -52,19 +54,6 @@ export interface BrainLaunch {
   /** 大脑数据所在的 cloudfs 会话；同一台 Agent 始终相同。 */
   readonly dataSession: string;
   readonly imageDigest: string;
-}
-
-export interface BrainSecrets {
-  /** 网关签发的一次性启动授权（§6.6 第 4 点）。 */
-  readonly launchGrant: string;
-  readonly storage: {
-    readonly metadataToken: string;
-    readonly accessKey: string;
-    readonly secretKey: string;
-    readonly sessionToken?: string;
-  };
-  /** 模型凭据，以环境变量交给引擎。 */
-  readonly engineEnv: Readonly<Record<string, string>>;
 }
 
 export interface ObservedBrain {
