@@ -53,7 +53,7 @@ const WireErrorSchema = Schema.Struct({
 });
 const PlainObject = Schema.Record(Schema.String, Schema.Unknown);
 
-const NorthboundDownlinkFrameSchema = Schema.Union([
+export const NorthboundDownlinkFrameSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("RPC_RES"),
     rpcId: NonEmptyId,

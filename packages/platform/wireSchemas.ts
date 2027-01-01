@@ -151,7 +151,7 @@ const MachineTicketGrantSchema = Schema.Struct({
 
 // ---------------- 1. 通用南向首帧 Hello（Control / Data / Machine） ----------------
 
-const SouthHelloEnvelopeSchema = Schema.Struct({
+export const SouthHelloEnvelopeSchema = Schema.Struct({
   type: NonEmptyId,
   proof: ProofStr,
 });
@@ -177,7 +177,7 @@ export function decodeSouthHelloEnvelope(
 
 // ---------------- 2. 南向 Control（Host -> Gateway） ----------------
 
-const SouthboundControlHostToGatewaySchema = Schema.Union([
+export const SouthboundControlHostToGatewaySchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("SOUTH_HELLO"),
     proof: ProofStr,
@@ -257,7 +257,7 @@ const SouthRpcMethodSchema = Schema.Literals([
   "host.hasCommandReceipt",
 ]);
 
-const SouthboundControlGatewayToHostSchema = Schema.Union([
+export const SouthboundControlGatewayToHostSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("SOUTH_CHALLENGE"),
     nonce: NonEmptyId,
@@ -334,7 +334,7 @@ export function decodeSouthboundControlGatewayToHostFrame(
 
 // ---------------- 4. 南向 Data / Forward 短消息帧 ----------------
 
-const SouthboundDataFrameSchema = Schema.Union([
+export const SouthboundDataFrameSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("SOUTH_CHALLENGE"),
     nonce: NonEmptyId,
@@ -379,7 +379,7 @@ export function decodeSouthboundDataFrame(raw: string): WireDecodeResult<Southbo
 
 // ---------------- 5. 北向客户端 RPC 请求（Client -> Gateway） ----------------
 
-const NorthboundRpcEnvelopeSchema = Schema.Struct({
+export const NorthboundRpcEnvelopeSchema = Schema.Struct({
   type: Schema.Literal("RPC_REQ"),
   rpcId: NonEmptyId,
   method: NonEmptyId,
@@ -396,7 +396,7 @@ export function decodeNorthboundRpcRequest(raw: string): WireDecodeResult<Northb
 
 // ---------------- 6. 网关 -> 机器端帧（Gateway -> Machine Connector） ----------------
 
-const GatewayToMachineFrameSchema = Schema.Union([
+export const GatewayToMachineFrameSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("SOUTH_CHALLENGE"),
     nonce: NonEmptyId,
@@ -430,7 +430,7 @@ export function decodeGatewayToMachineFrame(raw: string): WireDecodeResult<Gatew
 
 // ---------------- 7. WS 票据签发 HTTP 请求体 ----------------
 
-const IssueWsTicketRequestSchema = Schema.Struct({
+export const IssueWsTicketRequestSchema = Schema.Struct({
   deviceId: Schema.optionalKey(NonEmptyId),
   platform: Schema.optionalKey(Schema.Literals(["ios", "android", "web", "desktop"])),
   protocolVersion: Schema.optionalKey(FiniteNum),

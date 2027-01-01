@@ -153,6 +153,7 @@ const NETWORK_BOUNDARY_FILES = [
   "apps/machine-connector/index.ts",
   "packages/agent-host-runtime/index.ts",
   "packages/gateway-client-runtime/driver.ts",
+  "packages/machine-link/engineEndpoint.ts",
   "packages/tunnel-forward/webSocketTunnel.ts",
 ];
 
@@ -205,6 +206,53 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
     mustContain: [/FiberHandle\.make/, /FiberSet\.make/, /connectionLock/],
     mustNotContain: [
       [/\bconnectInFlight\b/, "用 connectionLock Semaphore 串行化建连，禁止手工 Promise 缓存"],
+    ],
+  },
+  {
+    file: "packages/tunnel-forward/webSocketTunnel.ts",
+    mustContain: [/Effect\.acquireRelease/, /Scope\.makeUnsafe/, /Scope\.close/],
+    mustNotContain: [
+      [/\bstopTicking\b/, "用 Scope + Effect.acquireRelease 托管心跳定时器与 socket 监听器"],
+    ],
+  },
+  {
+    file: "packages/tunnel-forward/localEndpoint.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /Deferred\.make/, /Effect\.raceFirst/],
+    mustNotContain: [
+      [/\blet\s+responded\s*=/, "用一次性 Deferred 替代可变 responded 标志位"],
+    ],
+  },
+  {
+    file: "apps/machine-connector/execServer.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /Effect\.timeoutOption/],
+    mustNotContain: [
+      [/\bsetTimeout\s*\(/, "用 Effect.timeoutOption / Effect.sleep 替代手工 setTimeout"],
+    ],
+  },
+  {
+    file: "apps/machine-connector/directServer.ts",
+    mustContain: [/Effect\.acquireRelease/, /FiberHandle\.make/, /Scope\.close/],
+    mustNotContain: [
+      [/\bcancelDeadline\b/, "用 FiberHandle 替代手工 cancelDeadline"],
+      [/\bstopReloading\b/, "用 serverScope 内常驻纤程替代手工 stopReloading"],
+    ],
+  },
+  {
+    file: "packages/machine-link/engineEndpoint.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberSet\.make/, /FiberHandle\.make/],
+    mustNotContain: [
+      [/\bcancelTimeout\b/, "用 FiberHandle 替代手工 cancelTimeout"],
+      [/\bnew\s+AbortController\b/, "用 Effect 结构化并发中断替代手工 AbortController"],
+    ],
+  },
+  {
+    file: "apps/agent-gateway/index.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberHandle\.make/, /serverScope/],
+    mustNotContain: [
+      [/\bcancelDrainCutoff\b/, "用 drainCutoffFiber (FiberHandle) 替代手工 cancelDrainCutoff"],
+      [/\bstopRechecking\b/, "用 serverScope 内常驻纤程替代手工 stopRechecking"],
+      [/\bstopHeartbeat\b/, "用每会话 sessionScope 替代手工 stopHeartbeat"],
+      [/\bcancelExpiry\b/, "用 expiryFiber (FiberHandle) 替代手工 cancelExpiry"],
     ],
   },
 ];

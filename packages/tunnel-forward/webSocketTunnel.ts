@@ -6,6 +6,10 @@
  */
 import { Duplex } from "node:stream";
 
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+
 import {
   ENDPOINT_STREAM_LIMITS,
   ProtocolInvariantError,
@@ -36,6 +40,11 @@ export interface TunnelSocket {
   on(event: "message", listener: (data: unknown, isBinary: boolean) => void): unknown;
   on(event: "pong" | "ping", listener: () => void): unknown;
   once(event: "close", listener: () => void): unknown;
+  off?(event: "message" | "pong" | "ping" | "close", listener: (...args: any[]) => void): unknown;
+  removeListener?(
+    event: "message" | "pong" | "ping" | "close",
+    listener: (...args: any[]) => void,
+  ): unknown;
 }
 
 export type TunnelTimers = Pick<Timers, "monotonic" | "every">;
@@ -95,6 +104,15 @@ const RESET_CODES: ReadonlySet<string> = new Set<ForwardStreamResetCode>([
 /** 对端在执行请求之前就拒绝了，重试是安全的。 */
 const RETRYABLE_RESETS: ReadonlySet<string> = new Set(["STALE_ROUTE", "QUOTA_EXCEEDED"]);
 
+const detachSocketListener = (
+  socket: TunnelSocket,
+  event: "message" | "pong" | "ping" | "close",
+  listener: (...args: any[]) => void,
+): void => {
+  if (socket.off) socket.off(event, listener);
+  else socket.removeListener?.(event, listener);
+};
+
 class WebSocketTunnel implements TunnelConnection {
   readonly windowBytes: number;
   private readonly socket: TunnelSocket;
@@ -103,7 +121,7 @@ class WebSocketTunnel implements TunnelConnection {
   private readonly mux: FourTierStreamMux;
   private readonly socketBufferBytes: number;
   private readonly streams = new Map<number, MuxStream>();
-  private readonly stopTicking: () => void;
+  private readonly scope: Scope.Closeable = Scope.makeUnsafe();
   private open = true;
   private lastOpenedId = 0;
   private lastAcceptedId = 0;
@@ -130,9 +148,8 @@ class WebSocketTunnel implements TunnelConnection {
       receiveWindowBytes: this.windowBytes,
     });
     this.lastHeardAtMs = this.lastPingAtMs = this.timers.monotonic();
-    this.stopTicking = this.timers.every(TICK_MS, () => this.tick());
 
-    this.socket.on("message", (data, isBinary) => {
+    const onMessage = (data: unknown, isBinary: boolean): void => {
       this.lastHeardAtMs = this.timers.monotonic();
       if (!this.open) return;
       if (!isBinary) {
@@ -146,11 +163,33 @@ class WebSocketTunnel implements TunnelConnection {
         this.socket.close(1002, "PROTOCOL_ERROR");
         this.shutdown(new ProtocolInvariantError("STREAM_INTERRUPTED", err.message, false));
       }
-    });
+    };
     const heard = (): void => void (this.lastHeardAtMs = this.timers.monotonic());
-    this.socket.on("ping", heard);
-    this.socket.on("pong", heard);
-    this.socket.once("close", () => this.shutdown(null));
+    const onClose = (): void => this.shutdown(null);
+
+    // 所有监听器与周期心跳统一登记到隧道 Scope，关闭或中止时由 Effect.acquireRelease 一次性释放，零残留。
+    const bindResources = Effect.gen({ self: this }, function* () {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => this.timers.every(TICK_MS, () => this.tick())),
+        (stop) => Effect.sync(() => stop()),
+      );
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          this.socket.on("message", onMessage);
+          this.socket.on("ping", heard);
+          this.socket.on("pong", heard);
+          this.socket.once("close", onClose);
+        }),
+        () =>
+          Effect.sync(() => {
+            detachSocketListener(this.socket, "message", onMessage);
+            detachSocketListener(this.socket, "ping", heard);
+            detachSocketListener(this.socket, "pong", heard);
+            detachSocketListener(this.socket, "close", onClose);
+          }),
+      );
+    });
+    Effect.runSync(Scope.provide(this.scope)(bindResources));
   }
 
   get isOpen(): boolean {
@@ -334,7 +373,7 @@ class WebSocketTunnel implements TunnelConnection {
   private shutdown(reason: ProtocolInvariantError | null): void {
     if (!this.open) return;
     this.open = false;
-    this.stopTicking();
+    Effect.runSync(Scope.close(this.scope, Exit.void));
     for (const { streamId, status } of this.mux.abortEntireTunnelOnTransportBreakSync()) {
       const stream = this.streams.get(streamId);
       // 数据已经到齐、只是还没读完的流不受断线影响。
@@ -555,3 +594,15 @@ class InboundMuxStream extends MuxStream implements InboundTunnelStream {
 /** 在已完成握手的 WebSocket 上建立隧道；此后由隧道独占这条连接的收发。 */
 export const makeWebSocketTunnel = (opts: WebSocketTunnelOptions): TunnelConnection =>
   new WebSocketTunnel(opts);
+
+/** 将 WebSocket 隧道生命周期绑定到调用方 `Scope`，退出或被 `Fiber.interrupt` 时自动中止并释放全部监听与定时器。 */
+export const makeScopedWebSocketTunnel = (
+  opts: WebSocketTunnelOptions,
+): Effect.Effect<TunnelConnection, never, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.sync(() => makeWebSocketTunnel(opts)),
+    (tunnel) =>
+      Effect.sync(() =>
+        tunnel.abort(new ProtocolInvariantError("STREAM_INTERRUPTED", "Tunnel scope closed", true)),
+      ),
+  );

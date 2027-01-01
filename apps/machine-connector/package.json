@@ -6,7 +6,8 @@
   "exports": {
     ".": "./index.ts",
     "./brainSessions": "./brainSessions.ts",
-    "./execServer": "./execServer.ts"
+    "./execServer": "./execServer.ts",
+    "./directServer": "./directServer.ts"
   },
   "dependencies": {
     "@starlink/device-identity": "*",

@@ -10,7 +10,9 @@
     "./mailboxDispatcher": "./mailboxDispatcher.ts",
     "./sourceRateLimiter": "./sourceRateLimiter.ts",
     "./tunnelRelay": "./tunnelRelay.ts",
-    "./mailboxCipher": "./mailboxCipher.ts"
+    "./mailboxCipher": "./mailboxCipher.ts",
+    "./southHandshake": "./southHandshake.ts",
+    "./agentRegistry": "./agentRegistry.ts"
   },
   "dependencies": {
     "@starlink/access-tokens": "*",

@@ -8,6 +8,7 @@ import type { WebSocket } from "ws";
 
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 
 import {
@@ -99,7 +100,7 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
     readonly onAccepted: (identity: SouthIdentity, hello: Hello, nonce: string) => Promise<void> | void;
     readonly onRejected: (reason: string) => void;
   },
-): void {
+): Fiber.Fiber<void, never> {
   const nonce = randomBytes(32).toString("base64url");
   const reject = (err: unknown): void => opts.onRejected(closeSouthSocket(ws, err));
 
@@ -197,5 +198,5 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
     Effect.provideService(Clock.Clock, opts.timers.clock),
   );
 
-  Effect.runFork(program);
+  return Effect.runFork(program);
 }
