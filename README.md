@@ -226,10 +226,11 @@ sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、�
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
 npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
-npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的证明，约 4 分钟；首次要构建 Lean 的依赖，约一刻钟、5 GB
+npm run verify:liveness # 用 TLC 检查关键模型的活性（weak fairness / eventually / leadsTo），证明不会活锁或永久卡在队列/排空
+npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的证明（7 个模型）；首次要构建 Lean 的依赖，约一刻钟、5 GB
 ```
 
-`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，目前有数据删除、编排、信箱与网络四个模型。改了这四个模型的规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 与 `verify:liveness` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，目前覆盖数据删除、编排、信箱、网络、机器绑定、云端启动授权与客户端离线发件箱七个模型。改了这七个模型的规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
 
 ### 全 mock 世界
 

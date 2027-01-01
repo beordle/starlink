@@ -29,6 +29,7 @@ jobs:
           - test:probes -- --shard=3/3
           - test:model
           - verify:model
+          - verify:liveness
           - verify:proofs
           - test:linux
     steps:
@@ -42,7 +43,7 @@ jobs:
       # 匿名下载会受 GitHub 限流，不能每次改动别的依赖都重新下载。
       - id: quint
         run: echo "version=$(node -p "require('@informalsystems/quint/package.json').version")" >> "$GITHUB_OUTPUT"
-      - if: contains(matrix.script, 'model') || contains(matrix.script, 'proofs')
+      - if: contains(matrix.script, 'model') || contains(matrix.script, 'proofs') || contains(matrix.script, 'liveness')
         uses: actions/cache@v4
         with:
           path: ~/.quint

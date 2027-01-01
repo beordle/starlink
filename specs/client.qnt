@@ -9,7 +9,12 @@
 ///
 /// 每个会触发发件箱重算的动作结束时都执行 `pump`，与真实 `outbox.ts` 保持同步，
 /// 因此可在真实 `AmgClientService` 上逐步重放并比对状态（`test/model/client.test.ts`）。
-module client {
+module clientProtocol {
+  /// 证明对任何取值成立；重放与穷举的规模见文件末尾。
+  const RESTARTS: int
+  const LOSSES: int
+  const TTL_ADVANCES: int
+
   // ---------------------------------------------------------------- 类型
 
   /// 本地发件箱中的一条记录。status: "absent" | "queued" | "rejected"
@@ -149,12 +154,7 @@ module client {
     ttlAdvancesLeft: ttlAdvances,
   }
 
-  action init = {
-    nondet scenario = Set("default").oneOf()
-    s' = initialState(3, 4, 2)
-  }
-
-  action initExhaustive = s' = initialState(1, 1, 1)
+  action init = s' = initialState(RESTARTS, LOSSES, TTL_ADVANCES)
 
   /// 客户端把允许离线的指令落盘到发件箱，并立即触发一次 pump。
   action EnqueueOutbox = {
@@ -364,4 +364,17 @@ module client {
   /// 客户端记为已提交的审批，在网关上必定已提交。
   invariant approvalCommittedIsTrue =
     s.approval.status == "committed" implies s.gwLedger.get("a1") == "committed"
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要断线后最终会重连、网关持续受理在途请求，所有在本地发件箱排队的指令最终都会离开队列（受理、过期或撤回），不会活锁或永久卡在发件箱。
+  temporal outboxEventuallyDrains =
+    (Reconnect.weakFair(s) and GatewayAccept.weakFair(s))
+      implies eventually(OUTBOX_CMDS.forall(c => s.outbox.get(c).status != "queued"))
+}
+
+module client {
+  import clientProtocol(RESTARTS = 3, LOSSES = 4, TTL_ADVANCES = 2).*
+
+  action initExhaustive = s' = initialState(1, 1, 1)
 }

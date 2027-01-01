@@ -6,7 +6,11 @@
 ///
 /// 一拍为 15 秒，两段时间分别是 2 拍与 4 拍（规范的 30 秒与 60 秒）。时刻一律记作“距今几拍”，超过 OLD 的不再区分。编排方声明“旧实例已终止”时必须属实，模型以此为前提。
 /// 未建模：内存快照前的挂起准备、实例内进程重启、系统时钟跳变。
-module launch {
+module launchProtocol {
+  /// 证明对任何取值成立；重放与穷举的规模见文件末尾。
+  const INSTANCES: Set[str]
+  const MAX_GRANTS: int
+
   // ---------------------------------------------------------------- 类型
 
   /// status: "none" | "booted"（拿到授权，尚未兑换）| "active" | "ended"（得知凭证失效，停止认领）| "dead"
@@ -94,15 +98,12 @@ module launch {
     revoked: false,
     launch: { id: 0, grant: 0, wait: 0, needsRecovery: false, redeemedBy: "" },
     grants: 0,
-    instances: instances.mapBy(_ => NO_INSTANCE),
+    instances: instances.exclude(Set("")).mapBy(_ => NO_INSTANCE),
     volumeIsStale: false,
     startedOnStaleVolume: false,
   }
 
-  action init = s' = initialState(Set("i1", "i2", "i3", "i4"), 6)
-
-  /// 穷举检查用：旧实例、新实例各一个，外加一次没有兑换的授权。
-  action initExhaustive = s' = initialState(Set("i1", "i2"), 3)
+  action init = s' = initialState(INSTANCES, MAX_GRANTS)
 
   /// 同一副本上的旧连接当场断开；在别的副本上时，要等那个副本复核。
   pure def endCredential(before: State, after: State, noticed: bool): State =
@@ -280,4 +281,20 @@ module launch {
     val instance = s.instances.get(i)
     mayClaim(s, i) implies instance.checked < OLD
   })
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要时钟持续推进，一旦解绑，所有实例最终都无法再认领副作用，且从此永久停止。
+  temporal revokedEventuallyStopsClaiming =
+    Tick.weakFair(s) implies (s.revoked leadsTo always(s.instances.keys().forall(i => not(mayClaim(s, i)))))
+}
+
+module launch {
+  import launchProtocol(INSTANCES = Set("i1", "i2", "i3", "i4"), MAX_GRANTS = 6).*
+
+  /// 穷举检查用：旧实例、新实例各一个，外加一次没有兑换的授权。
+  action initExhaustive = s' = initialState(Set("i1", "i2"), 3)
+
+  /// 活性检查用：两实例与两次授权（全量 3 次授权的安全穷举仍走 initExhaustive）。
+  action initLiveness = s' = initialState(Set("i1", "i2"), 2)
 }
