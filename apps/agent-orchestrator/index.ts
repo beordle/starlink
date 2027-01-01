@@ -23,11 +23,13 @@ import {
   ProtocolInvariantError,
   type BrainReport,
   type BrainSecrets,
+  type BrainStorage,
   type CloudAgentStates,
   type NodeSyncRequest,
   type NodeSyncResponse,
 } from "@starlink/gateway-contracts";
 
+import { deleteBrainData } from "./brainData.ts";
 import type { GatewayClient } from "./gatewayClient.ts";
 import { LaunchStore, type BrainDemand } from "./launchStore.ts";
 import { isNodeToken, nodeToken } from "./nodeToken.ts";
@@ -37,6 +39,7 @@ export { nodeToken } from "./nodeToken.ts";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_IDLE_MS = 10 * 60_000;
+const DEFAULT_DATA_RETENTION_MS = 7 * 24 * 60 * 60_000;
 /** 限期（空闲、失联、重试）到了也要重新计划，不能只等消息。 */
 const PLAN_INTERVAL_MS = 1_000;
 const GATEWAY_RETRY_MS = 2_000;
@@ -50,13 +53,15 @@ export interface OrchestratorOptions {
   readonly nodeSecret: string;
   /** 新启动的大脑使用的镜像；运行中的不受影响，下次唤醒时才换。 */
   readonly imageDigest: string;
-  readonly storage: {
+  readonly storage: BrainStorage & {
     /** 与 `cloudfs-metadata` 共用。 */
     readonly metadataSecret: string;
-  } & Omit<BrainSecrets["storage"], "metadataToken">;
+  };
   readonly engineEnv: Readonly<Record<string, string>>;
   /** 无事可做多久之后休眠。 */
   readonly idleMs?: number;
+  /** 用户解绑多久之后删除大脑的数据，默认 7 天。删除后无法恢复。 */
+  readonly dataRetentionMs?: number;
   readonly host?: string;
   readonly port?: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
@@ -129,6 +134,8 @@ export async function startOrchestrator(opts: OrchestratorOptions): Promise<Orch
   nodeToken(opts.nodeSecret, ""); // 密钥太短时在启动时就报错。
   sessionToken(opts.storage.metadataSecret, "");
   const idleMs = opts.idleMs ?? DEFAULT_IDLE_MS;
+  const dataRetentionMs = opts.dataRetentionMs ?? DEFAULT_DATA_RETENTION_MS;
+  if (!(dataRetentionMs >= 0)) throw new Error("dataRetentionMs must be a non-negative number");
   const notice = (code: string, err: unknown): void =>
     opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
   const db = new DatabaseSync(opts.dbPath);
@@ -169,12 +176,33 @@ export async function startOrchestrator(opts: OrchestratorOptions): Promise<Orch
     }
   };
 
+  /**
+   * 删除解绑已满期限的 Agent 的数据。只依据刚从网关读到的状态；失败的留到下一次读取再试。
+   * 期限用网关的时钟计算，编排方自己的时钟不准也不会提前。
+   */
+  const deleteExpiredData = async ({ agents, serverNowMs }: CloudAgentStates): Promise<void> => {
+    for (const { agentId, revoked, unboundAtMs } of agents) {
+      if (stopping.signal.aborted) return;
+      if (!revoked || unboundAtMs === null || serverNowMs - unboundAtMs < dataRetentionMs) continue;
+      try {
+        if (!store.holdsIdleData(agentId)) continue;
+        await deleteBrainData(opts.storage, agentId, stopping.signal);
+        store.markDataDeleted(agentId, Date.now());
+        notice("BRAIN_DATA_DELETED", agentId);
+      } catch (err) {
+        notice("BRAIN_DATA_DELETE_FAILED", err);
+      }
+    }
+  };
+  let deleting: Promise<void> | null = null;
+
   const followGateway = async (): Promise<void> => {
     while (!stopping.signal.aborted) {
       try {
         const states = await opts.gateway.states(latest?.states.version ?? null, stopping.signal);
         latest = { states, clockSkewMs: states.serverNowMs - Date.now() };
         plan();
+        deleting ??= deleteExpiredData(states).finally(() => (deleting = null));
       } catch (err) {
         if (stopping.signal.aborted) return;
         notice("GATEWAY_UNAVAILABLE", err);
@@ -319,7 +347,7 @@ export async function startOrchestrator(opts: OrchestratorOptions): Promise<Orch
       stopping.abort();
       const closed = new Promise((resolve) => server.close(resolve));
       server.closeIdleConnections();
-      await Promise.all([closed, following, ...granting.values()].map((it) => it.catch(() => {})));
+      await Promise.all([closed, following, ...(deleting ? [deleting] : []), ...granting.values()].map((it) => it.catch(() => {})));
       db.close();
     },
   };

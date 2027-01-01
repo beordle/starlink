@@ -15,7 +15,7 @@ import {
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS cloud_agents (
   account_id       TEXT NOT NULL,
@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS cloud_agents (
   display_name     TEXT,
   agent_id         TEXT UNIQUE,
   created_at_ms    INTEGER NOT NULL,
+  -- 用户解绑满期限后，数据已从元数据服务与对象存储删除
+  data_deleted_at_ms INTEGER,
   PRIMARY KEY (account_id, request_id)
 );
 CREATE TABLE IF NOT EXISTS nodes (
@@ -94,6 +96,9 @@ export class LaunchStore {
       if (Number(user_version) > SCHEMA_VERSION) {
         throw new Error(`Database version ${user_version} is newer than supported ${SCHEMA_VERSION}`);
       }
+      if (Number(user_version) === 1) {
+        db.exec("ALTER TABLE cloud_agents ADD COLUMN data_deleted_at_ms INTEGER");
+      }
       db.exec(SCHEMA_SQL);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       // 编排方自己停机期间谁也没法同步，不能因此认定节点失联。
@@ -121,6 +126,22 @@ export class LaunchStore {
 
   finishAgent(creationId: string, agentId: string): void {
     this.db.prepare("UPDATE cloud_agents SET agent_id = ? WHERE creation_id = ?").run(agentId, creationId);
+  }
+
+  /** 数据还在，也没有未结束的启动。不是在这里创建的 Agent 一律不删：那说明连错了网关或换过数据库。 */
+  holdsIdleData(agentId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM cloud_agents a WHERE a.agent_id = ? AND a.data_deleted_at_ms IS NULL
+             AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.agent_id = a.agent_id AND l.state <> 'ended')`,
+        )
+        .get(agentId) !== undefined
+    );
+  }
+
+  markDataDeleted(agentId: string, nowMs: number): void {
+    this.db.prepare("UPDATE cloud_agents SET data_deleted_at_ms = ? WHERE agent_id = ?").run(nowMs, agentId);
   }
 
   // ---------------------------------------------------------------- 计划

@@ -5,12 +5,14 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./brainData": "./brainData.ts",
     "./launchStore": "./launchStore.ts"
   },
   "dependencies": {
     "@starlink/access-tokens": "*",
     "@starlink/cloudfs-metadata": "*",
     "@starlink/gateway-contracts": "*",
+    "aws4fetch": "^1.0.20",
     "effect": "^4.2.3",
     "jose": "^6.3.1"
   }

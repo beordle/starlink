@@ -78,6 +78,13 @@ export class CloudAgents {
     });
   }
 
+  /** 用户解绑了它。编排方据此计算何时删除数据，所以只在用户亲自解绑时调用；重复解绑不重新计时。 */
+  recordUnboundInTx(agentId: string, nowMs: number): void {
+    this.db
+      .prepare("UPDATE cloud_agents SET unbound_at_ms = ? WHERE agent_id = ? AND unbound_at_ms IS NULL")
+      .run(nowMs, agentId);
+  }
+
   /** 用户正在等大脑里的内容。不是云端 Agent 时什么也不做；短时间内重复请求只写一次。 */
   requestWake(accountId: string, agentId: string, nowMs: number): void {
     const due = this.db
@@ -121,6 +128,7 @@ export class CloudAgents {
       host_busy: number;
       idle_since_ms: number;
       wake_requested_until_ms: number;
+      unbound_at_ms: number | null;
     }[];
     const agents = rows.map((row): CloudAgentState => {
       const agentId = row.agent_id;
@@ -129,6 +137,7 @@ export class CloudAgents {
       return {
         agentId,
         revoked,
+        unboundAtMs: row.unbound_at_ms === null ? null : Number(row.unbound_at_ms),
         needed:
           !revoked &&
           (Number(row.host_busy) === 1 || wakeUntilMs > nowMs || this.mailbox.open(agentId, nowMs).needsHost()),

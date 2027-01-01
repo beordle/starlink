@@ -20,6 +20,11 @@ export interface CloudAgentState {
   readonly agentId: string;
   /** 已解绑：停止大脑，且不再启动。 */
   readonly revoked: boolean;
+  /**
+   * 用户何时解绑了它（网关时钟），没有解绑过为 `null`。删除数据只以此为准，不看 `revoked`：
+   * 凭证也可能因升级或运维而作废，那不是用户要求删除。
+   */
+  readonly unboundAtMs: number | null;
   /** 大脑此刻是否必须运行。编排方不另存这个判断。 */
   readonly needed: boolean;
   /** `needed` 为假时，从何时起无事可做（网关时钟）。 */
