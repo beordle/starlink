@@ -7,7 +7,7 @@
  *   fakeCodex.ts acp      以 ACP 应答；把提示词当作命令，发往 CODEX_EXEC_SERVER_URL 执行
  */
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 
@@ -44,9 +44,8 @@ function serveExecutor(): void {
     process.stdout.write(`ws://127.0.0.1:${(server.address() as AddressInfo).port}\n`),
   );
   const groups = new Set<number>();
-  server.on("connection", (ws) =>
-    ws.on("message", (raw) => {
-      const { id, command, cwd } = JSON.parse(String(raw)) as ExecRequest;
+  const run = ({ command, cwd }: ExecRequest): Promise<string> =>
+    new Promise((resolve) => {
       const child = spawn("/bin/sh", ["-c", command], { cwd, detached: true });
       if (child.pid) groups.add(child.pid);
       let output = "";
@@ -54,8 +53,18 @@ function serveExecutor(): void {
       child.on("error", (err) => (output += err.message));
       child.on("close", () => {
         groups.delete(child.pid ?? 0);
-        ws.send(JSON.stringify({ id, output } satisfies ExecResult));
+        resolve(output);
       });
+    });
+  /** 断线重连后以同一编号再次请求时，接续原来的命令，不重新执行。 */
+  const results = new Map<string, Promise<string>>();
+  server.on("connection", (ws) =>
+    ws.on("message", async (raw) => {
+      const request = JSON.parse(String(raw)) as ExecRequest;
+      const { id } = request;
+      const result = results.get(id) ?? run(request);
+      results.set(id, result);
+      ws.send(JSON.stringify({ id, output: await result } satisfies ExecResult), () => {});
     }),
   );
   process.on("SIGTERM", () => {
@@ -64,18 +73,25 @@ function serveExecutor(): void {
   });
 }
 
-/** 与 Codex 一样，连不上执行端就报告失败，不在本机执行。 */
-const execute = (command: string, cwd: string): Promise<string> =>
-  new Promise((resolve) => {
-    const ws = new WebSocket(process.env["CODEX_EXEC_SERVER_URL"]!);
-    ws.on("open", () => ws.send(JSON.stringify({ id: "1", command, cwd } satisfies ExecRequest)));
-    ws.on("message", (raw) => {
-      resolve((JSON.parse(String(raw)) as ExecResult).output);
-      ws.close();
+/** 与 Codex 一样：连不上执行端就报告失败，不在本机执行；执行中断线则重连接续。 */
+const execute = async (command: string, cwd: string): Promise<string> => {
+  const request = JSON.stringify({ id: randomUUID(), command, cwd } satisfies ExecRequest);
+  const attempt = () =>
+    new Promise<{ readonly output: string } | "lost">((resolve) => {
+      const ws = new WebSocket(process.env["CODEX_EXEC_SERVER_URL"]!);
+      ws.on("open", () => ws.send(request));
+      ws.on("message", (raw) => {
+        resolve(JSON.parse(String(raw)) as ExecResult);
+        ws.close();
+      });
+      ws.on("error", (err) => resolve({ output: `REMOTE_UNAVAILABLE ${err.message}` }));
+      ws.on("close", () => resolve("lost"));
     });
-    ws.on("error", (err) => resolve(`REMOTE_UNAVAILABLE ${err.message}`));
-    ws.on("close", () => resolve("REMOTE_LOST"));
-  });
+  for (;;) {
+    const result = await attempt();
+    if (result !== "lost") return result.output;
+  }
+};
 
 const serveAcp = Effect.gen(function* () {
   const agent = yield* AcpAgent.AcpAgent;

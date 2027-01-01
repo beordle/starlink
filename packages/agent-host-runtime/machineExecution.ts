@@ -26,6 +26,14 @@ export async function startMachineExecution(opts: {
     codexVersion: await readCodexVersion(opts.codexPath),
     requestTicket: opts.requestTicket,
     onRefused: opts.onNotice,
+    onConnected: ({ route, directFailure }) =>
+      opts.onNotice?.({
+        code: "MACHINE_CONNECTED",
+        message:
+          route === "direct"
+            ? "Connected to the machine directly"
+            : `Connected to the machine through the gateway${directFailure ? `; direct connection failed: ${directFailure}` : ""}`,
+      }),
   });
   return {
     execution: {

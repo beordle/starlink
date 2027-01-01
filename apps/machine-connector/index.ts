@@ -1,7 +1,7 @@
 /**
  * `apps/machine-connector` — 让这台机器可以被大脑使用（规范 §6.7）。
  *
- * 向网关保持一条主动拨出的连接，因此不需要公网地址。经它到来的每条流都是一个大脑的执行连接：
+ * 向网关保持一条主动拨出的连接，因此不需要公网地址；也可以另开直连入口。两处到来的每条流都是一个大脑的执行连接：
  * 在本机验票，再接到这台 Agent 自己的 `exec-server`。这里不保存会话，也不理解执行协议。
  */
 import * as path from "node:path";
@@ -17,18 +17,19 @@ import {
   ProtocolInvariantError,
   WS_CLOSE_CREDENTIAL_REJECTED,
   gatewayAudience,
+  machineDirectOrigin,
   type AgentPublicJwk,
-  type EndpointRequestHead,
   type GatewayToMachineFrame,
   type MachineToGatewayFrame,
   type SouthProofClaims,
 } from "@starlink/gateway-contracts";
 import { bearerTicket, readCodexVersion, verifyMachineTicket } from "@starlink/machine-link";
-import { makeLocalEndpointServer } from "@starlink/tunnel-forward/localEndpoint";
+import { makeLocalEndpointServer, type LocalRequestHead } from "@starlink/tunnel-forward/localEndpoint";
 import type { InboundTunnelStream } from "@starlink/tunnel-forward/transport";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 
 import { BrainSessions, type Brain, type ExecProcess } from "./brainSessions.ts";
+import { startDirectServer, type DirectListenOptions } from "./directServer.ts";
 import { killLeftovers, startExecServer } from "./execServer.ts";
 import { machineKeyStore, requireMachineIdentity } from "./identity.ts";
 
@@ -60,6 +61,8 @@ export interface MachineConnectorHandle {
   /** 凭证被网关判定无效：已结束全部执行进程且不再重连，需要重新配对。 */
   readonly isCredentialRejected: () => boolean;
   readonly sessions: BrainSessions;
+  /** 直连入口实际监听的端口。 */
+  readonly directPort: number | null;
   readonly close: () => Promise<void>;
 }
 
@@ -68,6 +71,8 @@ export async function startMachineConnector(opts: {
   readonly stateDir: string;
   readonly keyStore?: HostKeyStore;
   readonly codexPath?: string;
+  /** 提供后大脑可以不经网关直接连入。 */
+  readonly direct?: DirectListenOptions;
   readonly abandonedAfterMs?: number;
   readonly reconnectDelayMs?: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
@@ -79,6 +84,7 @@ export async function startMachineConnector(opts: {
 }): Promise<MachineConnectorHandle> {
   const { machineId } = requireMachineIdentity(opts.stateDir);
   const keyStore = opts.keyStore ?? machineKeyStore(opts.stateDir);
+  const directUrl = opts.direct && machineDirectOrigin(opts.direct.publicUrl);
   const codexPath = opts.codexPath ?? "codex";
   const executor = opts.executor ?? {
     version: await readCodexVersion(codexPath),
@@ -103,7 +109,7 @@ export async function startMachineConnector(opts: {
   let failures = 0;
   let reconnectTimer: NodeJS.Timeout | null = null;
 
-  const admit = async (stream: InboundTunnelStream, head: EndpointRequestHead): Promise<void> => {
+  const admit = async (stream: InboundTunnelStream, head: LocalRequestHead): Promise<void> => {
     if (!ticketKey) throw new Error("Not connected");
     const brain = await verifyMachineTicket(bearerTicket(head.headers["authorization"]), {
       publicKey: ticketKey,
@@ -145,6 +151,9 @@ export async function startMachineConnector(opts: {
     stream.resume();
   };
 
+  const serve = (stream: InboundTunnelStream, head: LocalRequestHead): void =>
+    void admit(stream, head).catch((err) => refuse(stream, err));
+
   const onMessage = (text: string): void => {
     const frame = JSON.parse(text) as GatewayToMachineFrame;
     if (frame.type === "MACHINE_ACCESS") sessions.applyAccess(frame.access);
@@ -183,6 +192,7 @@ export async function startMachineConnector(opts: {
           proof,
           protocolVersion: CONTROL_PROTOCOL_VERSION,
           streamProtocol: ENDPOINT_STREAM_PROTOCOL,
+          directUrl,
         } satisfies MachineToGatewayFrame),
       );
     };
@@ -206,9 +216,7 @@ export async function startMachineConnector(opts: {
         socket: ws,
         maxStreams: MAX_BRAIN_STREAMS,
         onMessage,
-        onStream: (stream) => {
-          admit(stream, stream.head as EndpointRequestHead).catch((err) => refuse(stream, err));
-        },
+        onStream: (stream) => serve(stream, stream.head as LocalRequestHead),
         onClosed: () => {},
       });
     };
@@ -231,10 +239,22 @@ export async function startMachineConnector(opts: {
       if (!closing) scheduleReconnect();
     });
   };
+  const direct = opts.direct
+    ? await startDirectServer({
+        listen: opts.direct,
+        machineId,
+        onStream: serve,
+        onNotice: opts.onNotice,
+      }).catch((err: unknown) => {
+        unlock();
+        throw err;
+      })
+    : null;
   connect();
 
   return {
     machineId,
+    directPort: direct?.port ?? null,
     isConnected: () => isOnline,
     isCredentialRejected: () => credentialRejected,
     sessions,
@@ -248,6 +268,7 @@ export async function startMachineConnector(opts: {
         await closed;
       }
       await sessions.close();
+      await direct?.close();
       unlock();
     },
   };

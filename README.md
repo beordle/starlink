@@ -105,6 +105,14 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db h
 - 一台机器可供多个 Agent 使用；同一目录默认只给一个，要共用须传 `shareWorkspace: true`，文件冲突由使用者自行处理。
 - 机器连不上时工具调用会失败，命令不会改在大脑里执行。
 - 网关有多个副本时，须以 `--machine-ticket-key` 共用同一把票据密钥。
+- 大脑能直接访问到机器时，可以在机器上开启直连，执行流量就不经过网关；连不上会自动改走网关，规则和权限不变：
+
+```bash
+node apps/machine-connector/bin.ts --gateway https://gateway.example --codex /path/to/codex \
+  --direct-url https://box.example:7443 --direct-listen 0.0.0.0:7443 --tls-cert cert.pem --tls-key key.pem
+```
+
+  证书须被大脑所在的系统信任。由反向代理（例如 Tailscale、Caddy）负责 TLS 时，只监听 `127.0.0.1`，不需要证书参数。大脑的日志以 `MACHINE_CONNECTED` 说明走的是哪条路。
 - 机器在 Linux 以外的系统上运行时，用 `setsid` 脱离的后台命令在解绑后可能残留。
 
 ### 开放本机的 HTTP 服务
@@ -127,7 +135,7 @@ node packages/agent-host-runtime/bin.ts --gateway https://gateway.example --db h
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (8/8) -> 138/138 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (12/12) -> 142/142 PASS
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
 npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
