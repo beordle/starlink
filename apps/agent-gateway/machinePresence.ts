@@ -11,6 +11,7 @@ const PRESENCE_TTL_MS = 60_000;
 export interface MachineConnection {
   readonly machineId: string;
   readonly connectionGeneration: number;
+  readonly directUrl?: string;
 }
 
 export class MachinePresence {
@@ -27,15 +28,16 @@ export class MachinePresence {
     if (connections.length === 0) return;
     this.store.writeTx(() => {
       const upsert = this.db.prepare(
-        `INSERT INTO machine_presence (machine_id, connection_generation, online_until_ms)
-         VALUES (?, ?, ?)
+        `INSERT INTO machine_presence (machine_id, connection_generation, online_until_ms, direct_url)
+         VALUES (?, ?, ?, ?)
          ON CONFLICT (machine_id) DO UPDATE SET
            connection_generation = excluded.connection_generation,
-           online_until_ms = excluded.online_until_ms
+           online_until_ms = excluded.online_until_ms,
+           direct_url = excluded.direct_url
          WHERE excluded.connection_generation >= connection_generation`,
       );
-      for (const { machineId, connectionGeneration } of connections) {
-        upsert.run(machineId, connectionGeneration, nowMs + PRESENCE_TTL_MS);
+      for (const { machineId, connectionGeneration, directUrl } of connections) {
+        upsert.run(machineId, connectionGeneration, nowMs + PRESENCE_TTL_MS, directUrl ?? null);
       }
     });
   }
@@ -44,11 +46,22 @@ export class MachinePresence {
     this.store.writeTx(() =>
       this.db
         .prepare(
-          `UPDATE machine_presence SET online_until_ms = 0
+          `UPDATE machine_presence SET online_until_ms = 0, direct_url = NULL
            WHERE machine_id = ? AND connection_generation = ?`,
         )
         .run(machineId, connectionGeneration),
     );
+  }
+
+  /** 读取当前在线机器最近声明的直连地址（跨网关副本共享）。 */
+  directUrlOf(machineId: string, nowMs: number): string | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT direct_url FROM machine_presence
+         WHERE machine_id = ? AND online_until_ms > ?`,
+      )
+      .get(machineId, nowMs) as { direct_url: string | null } | undefined;
+    return row?.direct_url ?? undefined;
   }
 
   /** 这台 Agent 绑定了机器，而那台机器不在线。没有绑定时为假。 */
