@@ -408,6 +408,7 @@ test("T176/T177/T178：大脑只在有事可做时才需要运行：机器离线
   const pending = () =>
     s.gateway.kernel.listMailboxEntries(ACCOUNT, agentId).map((e) => [e.clientCommandId, e.status]);
   assert.deepEqual(pending(), [[task.commandId, "pending"]]);
+  await s.phone.syncAgent(agentId);
   await s.close(first);
   const asleep = await states();
   assert.equal(asleep.agents[0]!.needed, false);
