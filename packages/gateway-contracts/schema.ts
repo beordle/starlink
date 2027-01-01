@@ -8,7 +8,7 @@
  */
 
 export const AGENT_HOST_SCHEMA_VERSION = 411;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 413;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 414;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 412;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -250,6 +250,15 @@ CREATE TABLE IF NOT EXISTS agent_launches (
   needs_disaster_recovery INTEGER NOT NULL,
   redeemed_credential_id  TEXT
 );
+
+CREATE TABLE IF NOT EXISTS machine_bindings (
+  agent_id      TEXT PRIMARY KEY,
+  machine_id    TEXT NOT NULL,
+  binding_id    TEXT NOT NULL UNIQUE,
+  workspace_dir TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_machine_bindings_machine ON machine_bindings (machine_id);
 
 CREATE TABLE IF NOT EXISTS mailbox_commands (
   agent_id                TEXT NOT NULL,

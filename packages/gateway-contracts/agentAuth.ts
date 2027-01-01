@@ -8,6 +8,9 @@ import { ProtocolInvariantError } from "./contracts.ts";
 
 export type SouthboundPoolKind = "control" | "forward";
 
+/** 登记的是什么：带会话的 Agent，还是供大脑执行命令的机器（规范 §6.7）。两者共用同一张登记表。 */
+export type EnrollmentKind = "agent" | "machine";
+
 /** 公钥的 JWK。私钥字段绝不能出现在这个类型的值里。 */
 export type AgentPublicJwk =
   | { readonly kty: "OKP"; readonly crv: "Ed25519"; readonly x: string }
@@ -27,8 +30,9 @@ export const AGENT_JWS_TYPE = {
 /** 对一条南向连接的 `nonce` 的签名内容。头部 `kid` 为 `credentialId`。 */
 export interface SouthProofClaims {
   readonly aud: string;
-  readonly pool: SouthboundPoolKind;
+  readonly pool: SouthboundPoolKind | "machine";
   readonly nonce: string;
+  /** 登记编号；`pool` 为 `machine` 时是 `machineId`。 */
   readonly agentId: string;
   readonly workerBootId: string;
 }
@@ -42,9 +46,11 @@ export interface RotationProofClaims {
 
 // ---------------- 本机配对 ----------------
 
-/** 头部 `jwk` 为待登记的公钥；`agentId` 只在本机已有数据库时出现。 */
+/** 头部 `jwk` 为待登记的公钥；`agentId` 只在本机已经登记过时出现。 */
 export interface EnrollmentRequestClaims {
   readonly aud: string;
+  /** 缺省为 `agent`。 */
+  readonly kind?: EnrollmentKind;
   readonly agentId?: string;
   readonly displayName: string;
   readonly platform: string;
@@ -59,6 +65,7 @@ export interface EnrollmentCreated {
 
 /** App 在批准前看到的内容。 */
 export interface EnrollmentReview {
+  readonly kind: EnrollmentKind;
   readonly displayName: string;
   readonly platform: string;
   readonly sourceAddress: string;
@@ -80,6 +87,7 @@ export interface EnrollmentConfirmClaims {
 }
 
 export interface EnrolledAgent {
+  /** 登记编号；登记的是机器时即 `machineId`。 */
   readonly agentId: string;
   readonly accountId: string;
   readonly credentialId: string;

@@ -16,11 +16,12 @@ import {
   type ClientPrincipal,
   type EnrolledAgent,
   type EnrollmentCreated,
+  type EnrollmentKind,
   type EnrollmentReview,
   type EnrollmentStatus,
 } from "@starlink/gateway-contracts";
 
-import { newAgentId, type AgentRegistry } from "./agentRegistry.ts";
+import { newRegisteredId, type AgentRegistry } from "./agentRegistry.ts";
 import { SourceRateLimiter } from "./sourceRateLimiter.ts";
 
 /** RFC 8628 §6.1 建议的字符集：没有元音，也没有易混淆的字符。 */
@@ -30,11 +31,14 @@ const MAX_WRONG_CODES_PER_ACCOUNT = 5;
 const MAX_ENROLLMENTS_PER_SOURCE = 20;
 const MAX_LABEL_LENGTH = 100;
 
+const HOST_MODE = { agent: "local_hosted", machine: "machine" } as const;
+
 interface Enrollment {
   readonly enrollmentId: string;
   readonly userCode: string;
   readonly credentialId: string;
   readonly publicKeyJwk: AgentPublicJwk;
+  readonly kind: EnrollmentKind;
   readonly existingAgentId: string | null;
   readonly displayName: string;
   readonly platform: string;
@@ -97,6 +101,7 @@ export class EnrollmentService {
   create(input: {
     readonly credentialId: string;
     readonly publicKeyJwk: AgentPublicJwk;
+    readonly kind?: EnrollmentKind;
     readonly agentId?: string;
     readonly displayName: unknown;
     readonly platform: unknown;
@@ -120,6 +125,7 @@ export class EnrollmentService {
       userCode,
       credentialId: input.credentialId,
       publicKeyJwk: input.publicKeyJwk,
+      kind: input.kind ?? "agent",
       existingAgentId: input.agentId ?? null,
       displayName: displayText(input.displayName, "未命名设备"),
       platform: displayText(input.platform, "unknown"),
@@ -143,8 +149,9 @@ export class EnrollmentService {
     const existing =
       e.existingAgentId === null
         ? null
-        : this.registry.requireOwnedForEnrollment(principal.accountId, e.existingAgentId);
+        : this.registry.requireOwnedForEnrollment(principal.accountId, e.existingAgentId, HOST_MODE[e.kind]);
     return {
+      kind: e.kind,
       displayName: e.displayName,
       platform: e.platform,
       sourceAddress: e.sourceAddress,
@@ -157,7 +164,7 @@ export class EnrollmentService {
   approve(principal: ClientPrincipal, userCode: string): void {
     const e = this.requireByCode(principal, userCode);
     if (e.existingAgentId !== null) {
-      this.registry.requireOwnedForEnrollment(principal.accountId, e.existingAgentId);
+      this.registry.requireOwnedForEnrollment(principal.accountId, e.existingAgentId, HOST_MODE[e.kind]);
     }
     e.approvedBy ??= { accountId: principal.accountId, label: accountLabel(principal) };
   }
@@ -190,11 +197,12 @@ export class EnrollmentService {
     if (expectedAccountId !== undefined && expectedAccountId !== accountId) {
       throw enrollmentError("ENROLLMENT_ACCOUNT_MISMATCH", "Approved by an unexpected account");
     }
+    const hostMode = HOST_MODE[e.kind];
     const { agentId } = this.registry.activateCredential({
       target:
         e.existingAgentId === null
-          ? { kind: "new", agentId: newAgentId(), hostMode: "local_hosted" }
-          : { kind: "existing", agentId: e.existingAgentId },
+          ? { kind: "new", agentId: newRegisteredId(hostMode), hostMode }
+          : { kind: "existing", agentId: e.existingAgentId, hostMode },
       accountId,
       credentialId: e.credentialId,
       publicKeyJwk: e.publicKeyJwk,

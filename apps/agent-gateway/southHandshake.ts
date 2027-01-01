@@ -15,7 +15,7 @@ import {
   assertRoutingIdentifierBounds,
   isCredentialRejection,
   type SouthboundChallengeFrame,
-  type SouthboundPoolKind,
+  type SouthProofClaims,
 } from "@starlink/gateway-contracts";
 
 import type { AgentRegistry } from "./agentRegistry.ts";
@@ -51,7 +51,7 @@ export function closeSouthSocket(ws: WebSocket, err: unknown): string {
 export async function verifySouthProof(input: {
   readonly registry: AgentRegistry;
   readonly proof: unknown;
-  readonly pool: SouthboundPoolKind;
+  readonly pool: SouthProofClaims["pool"];
   readonly nonce: string;
   readonly audience: string;
 }): Promise<SouthIdentity> {
@@ -67,6 +67,7 @@ export async function verifySouthProof(input: {
     claims["nonce"] !== input.nonce ||
     claims["pool"] !== input.pool ||
     claims["agentId"] !== agent.agentId ||
+    (input.pool === "machine") !== (agent.hostMode === "machine") ||
     typeof workerBootId !== "string"
   ) {
     throw invalidProof();
@@ -79,7 +80,7 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
   ws: WebSocket,
   opts: {
     readonly registry: AgentRegistry;
-    readonly pool: SouthboundPoolKind;
+    readonly pool: SouthProofClaims["pool"];
     readonly helloType: Hello["type"];
     readonly audience: string;
     /** 边缘层选路用的提示；不作为身份依据，但必须与签名一致。 */

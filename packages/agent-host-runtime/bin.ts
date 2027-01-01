@@ -14,6 +14,10 @@
  *     [--endpoint-origin http://127.0.0.1:3000] [--golden /path/to/golden.ndjson]
  * `--endpoint-origin` 是经网关 `/a/{agentId}/*` 访问的本机 HTTP 服务；不提供则不开放。
  *
+ * 只运行大脑、命令在另一台机器上执行（规范 §6.7，只支持 Codex）：加上
+ *     --exec-on machine [--codex /path/to/codex] [--acp-cmd /path/to/codex-acp]
+ * 用哪台机器、哪个目录由用户在 App 中绑定；`--workspace` 此时只存放本机状态。
+ *
  * 云端实例不配对，由编排方把一次性启动授权写入文件；文件与密钥都须放在 tmpfs：
  *   node packages/agent-host-runtime/bin.ts \
  *     --gateway https://gateway.example --db /data/host.sqlite --workspace /data/work \
@@ -82,6 +86,15 @@ async function confirmOnTerminal(accountLabel: string): Promise<boolean> {
   }
 }
 
+/** 写错时必须报错：当成缺省值会让命令在本机执行。 */
+function executesOnMachine(): boolean {
+  const target = process.argv.includes("--exec-on") ? requireArg("--exec-on") : "local";
+  if (target !== "local" && target !== "machine") {
+    throw new Error(`--exec-on must be "local" or "machine", got "${target}"`);
+  }
+  return target === "machine";
+}
+
 const acpArgsJson = getArg("--acp-args-json");
 const daemonOptions = {
   dbPath,
@@ -90,6 +103,7 @@ const daemonOptions = {
   workspaceDir: requireArg("--workspace"),
   acpCommand: getArg("--acp-cmd") || undefined,
   acpArgs: acpArgsJson ? (JSON.parse(acpArgsJson) as string[]) : undefined,
+  executeOnMachine: executesOnMachine() ? { codexPath: getArg("--codex", "codex") } : undefined,
   endpointOrigin: getArg("--endpoint-origin") || undefined,
   goldenTranscriptPath: getArg("--golden") || undefined,
   onNotice: ({ code, message }: { readonly code: string; readonly message: string }) =>

@@ -34,6 +34,7 @@ import {
   type MailboxRoute,
 } from "@starlink/gateway-contracts";
 import { AgentRegistry } from "./agentRegistry.ts";
+import { MachineBindings } from "./machineBindings.ts";
 import { ControlStore } from "./controlStore.ts";
 
 export interface ConnectedDeviceSession {
@@ -206,6 +207,7 @@ export class StatelessAgentGateway {
   readonly controlDb: DatabaseSync;
   private readonly store: ControlStore;
   readonly registry: AgentRegistry;
+  readonly machineBindings: MachineBindings;
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
   private readonly registeredPushDevices = new Map<
@@ -243,6 +245,7 @@ export class StatelessAgentGateway {
     this.laneSlots = opts?.laneSlots ?? DEFAULT_LANE_SLOTS;
     this.initControlSchema();
     this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts?.previousLeaseMs });
+    this.machineBindings = new MachineBindings(this.store, this.registry);
   }
 
   private initControlSchema(): void {
@@ -1483,8 +1486,10 @@ export class StatelessAgentGateway {
     this.store.beginWrite();
     let purgedCount = 0;
     let disconnectRevoked: () => void;
+    let announceUnbound: () => void;
     try {
       disconnectRevoked = this.registry.revokeInTx(agentId, this.now());
+      announceUnbound = this.machineBindings.removeAllInTx(agentId);
       // Only never-delivered `pending` commands can be truthfully recorded as `cancelled`.
       // Already-dispatched (`claimed` / `dispatched_unconfirmed`) commands scrub `command_json = NULL` and stay `dispatched_unconfirmed`! (Probe C)
       const cancelRule = resolveMailboxTransitionRule("cancel_pending_by_user_or_revoke", {
@@ -1531,6 +1536,7 @@ export class StatelessAgentGateway {
     const abortedTunnelStreams = streams ? streams.size : 0;
     this.activeTunnelStreams.delete(agentId);
     disconnectRevoked();
+    announceUnbound();
     return {
       closedLiveConnection,
       abortedTunnelStreams,

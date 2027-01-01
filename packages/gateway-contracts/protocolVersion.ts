@@ -6,7 +6,8 @@
  */
 import { ProtocolInvariantError } from "./contracts.ts";
 
-export const CONTROL_PROTOCOL_VERSION = 1;
+/** 2：宿主机可以经 Control 连接领取机器票据（§6.7）。 */
+export const CONTROL_PROTOCOL_VERSION = 2;
 export const MIN_CONTROL_PROTOCOL_VERSION = 1;
 
 /** 不带版本号的对端早于这条约束，按版本 1 处理。 */

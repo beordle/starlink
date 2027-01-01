@@ -1,23 +1,9 @@
-/**
- * 本机配对的宿主机一侧（规范 §6.6 第 3 点）：生成密钥、请用户在 App 批准、
- * 再在本机确认批准者的账号，之后才激活。
- */
-import * as os from "node:os";
+/** 本机托管的 Agent 配对（规范 §6.6 第 3 点）：身份写入 Host SQLite，跟随数据。 */
 import { DatabaseSync } from "node:sqlite";
 
-import {
-  AGENT_JWS_TYPE,
-  ProtocolInvariantError,
-  gatewayAudience,
-  keyFingerprint,
-  type EnrolledAgent,
-  type EnrollmentConfirmClaims,
-  type EnrollmentCreated,
-  type EnrollmentRequestClaims,
-  type EnrollmentStatus,
-} from "@starlink/gateway-contracts";
+import { pairWithGateway, type PairingOptions } from "@starlink/device-identity";
+import type { EnrolledAgent } from "@starlink/gateway-contracts";
 
-import { gatewayRequest } from "./gatewayHttp.ts";
 import {
   hasLocalData,
   localDataOwner,
@@ -25,165 +11,24 @@ import {
   readHostIdentity,
   writeHostIdentity,
 } from "./hostIdentity.ts";
-import {
-  generateHostKey,
-  signWithHostKey,
-  type HostKeyStore,
-  type PendingEnrollment,
-} from "./hostKeyStore.ts";
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
-export interface EnrollmentPrompt {
-  readonly userCode: string;
-  readonly keyFingerprint: string;
-  readonly replacesExistingAgent: boolean;
-  readonly expiresAtMs: number;
-}
 
 /** 返回后本机即可启动守护进程。可重复调用：未完成的登记会接着进行。 */
-export async function enrollHost(opts: {
-  readonly gatewayUrl: string;
-  readonly dbPath: string;
-  readonly keyStore: HostKeyStore;
-  readonly displayName?: string;
-  /** 无人值守时事先指定账号；不提供时必须由 `confirmAccount` 当面确认。 */
-  readonly expectAccountId?: string;
-  readonly confirmAccount?: (accountLabel: string) => Promise<boolean>;
-  readonly onPrompt: (prompt: EnrollmentPrompt) => void;
-  readonly pollIntervalMs?: number;
-}): Promise<EnrolledAgent> {
-  const { keyStore, confirmAccount } = opts;
-  if (opts.expectAccountId === undefined && !confirmAccount) {
-    throw new ProtocolInvariantError(
-      "ACCOUNT_CONFIRMATION_REQUIRED",
-      "Provide confirmAccount or expectAccountId",
-      false,
-    );
-  }
-  const audience = gatewayAudience(opts.gatewayUrl);
-  const base = `${audience}/v1/agent-enrollments`;
+export async function enrollHost(
+  opts: PairingOptions & { readonly dbPath: string },
+): Promise<EnrolledAgent> {
   const db = new DatabaseSync(opts.dbPath);
   try {
     prepareHostDatabase(db);
-    const owner = localDataOwner(db);
-    if (owner !== null && opts.expectAccountId !== undefined && owner !== opts.expectAccountId) {
-      throw new ProtocolInvariantError(
-        "AGENT_OWNED_BY_OTHER_ACCOUNT",
-        "This machine's data belongs to another account",
-        false,
-      );
-    }
-    const expectedAccountId = opts.expectAccountId ?? owner ?? undefined;
-    const existingAgentId = readHostIdentity(db)?.agentId;
-
-    const begin = async (): Promise<PendingEnrollment> => {
-      const nowMs = Date.now();
-      const keys = keyStore.load();
-      const key = await generateHostKey(nowMs);
-      const claims: EnrollmentRequestClaims = {
-        aud: audience,
-        agentId: existingAgentId,
-        displayName: opts.displayName ?? os.hostname(),
-        platform: `${os.type()} ${os.release()}`,
-      };
-      const created = await gatewayRequest<EnrollmentCreated>(base, {
-        request: await signWithHostKey(key, AGENT_JWS_TYPE.enrollmentRequest, "jwk", claims),
-      });
-      const pending: PendingEnrollment = {
-        key,
-        enrollmentId: created.enrollmentId,
-        userCode: created.userCode,
-        audience,
-        pollIntervalMs: created.pollIntervalMs,
-        expiresAtMs: nowMs + created.expiresInMs,
-        // 有数据却没有密钥，说明数据来自别处或旧备份，无法证明是最新的。
-        needsDisasterRecovery: keys.active === null && hasLocalData(db),
-      };
-      keyStore.update({ pendingEnrollment: pending });
-      return pending;
-    };
-
-    const status = (p: PendingEnrollment): Promise<EnrollmentStatus> =>
-      gatewayRequest<EnrollmentStatus>(`${base}/${p.enrollmentId}`);
-
-    const resume = async (): Promise<PendingEnrollment | null> => {
-      const saved = keyStore.load().pendingEnrollment;
-      if (!saved || saved.audience !== audience || Date.now() >= saved.expiresAtMs) return null;
-      try {
-        await status(saved);
-        return saved;
-      } catch (err) {
-        if (err instanceof ProtocolInvariantError && err.code === "ENROLLMENT_NOT_FOUND") return null;
-        throw err;
-      }
-    };
-
-    const pending = (await resume()) ?? (await begin());
-    const abandon = (code: string, message: string): never => {
-      keyStore.update({ pendingEnrollment: null });
-      throw new ProtocolInvariantError(code, message, false);
-    };
-    opts.onPrompt({
-      userCode: pending.userCode,
-      keyFingerprint: keyFingerprint(pending.key.credentialId),
-      replacesExistingAgent: existingAgentId !== undefined,
-      expiresAtMs: pending.expiresAtMs,
+    return await pairWithGateway({
+      ...opts,
+      kind: "agent",
+      existingId: readHostIdentity(db)?.agentId,
+      ownerAccountId: localDataOwner(db) ?? undefined,
+      // 有数据却没有密钥，说明数据来自别处或旧备份，无法证明是最新的。
+      needsDisasterRecovery: () => opts.keyStore.load().active === null && hasLocalData(db),
+      saveIdentity: ({ agentId, accountId }, { needsDisasterRecovery }) =>
+        writeHostIdentity(db, { agentId, accountId, hostMode: "local_hosted", needsDisasterRecovery }),
     });
-
-    let confirmed = false;
-    let enrolled: EnrolledAgent | null = null;
-    while (enrolled === null) {
-      try {
-        const current = await status(pending);
-        if (current.status === "activated") {
-          enrolled = current;
-          break;
-        }
-        if (current.status === "approved") {
-          confirmed ||=
-            opts.expectAccountId !== undefined || (await confirmAccount!(current.accountLabel));
-          if (!confirmed) abandon("ENROLLMENT_DECLINED", "Account was not confirmed on this machine");
-          const claims: EnrollmentConfirmClaims = {
-            aud: audience,
-            enrollmentId: pending.enrollmentId,
-            expectedAccountId,
-          };
-          enrolled = await gatewayRequest<EnrolledAgent>(`${base}/${pending.enrollmentId}/confirm`, {
-            request: await signWithHostKey(
-              pending.key,
-              AGENT_JWS_TYPE.enrollmentConfirm,
-              "kid",
-              claims,
-            ),
-          });
-          break;
-        }
-      } catch (err) {
-        if (!(err instanceof ProtocolInvariantError) || !err.retryable) {
-          keyStore.update({ pendingEnrollment: null });
-          throw err;
-        }
-      }
-      if (Date.now() >= pending.expiresAtMs) {
-        abandon("ENROLLMENT_EXPIRED", "Pairing was not completed in time");
-      }
-      await sleep(opts.pollIntervalMs ?? pending.pollIntervalMs);
-    }
-
-    // 先写身份再切换密钥：中间崩溃时 pendingEnrollment 仍在，重新运行即可补完。
-    writeHostIdentity(db, {
-      agentId: enrolled.agentId,
-      accountId: enrolled.accountId,
-      hostMode: "local_hosted",
-      needsDisasterRecovery: pending.needsDisasterRecovery,
-    });
-    keyStore.update({ active: pending.key, pendingRotation: null, pendingEnrollment: null });
-    return {
-      agentId: enrolled.agentId,
-      accountId: enrolled.accountId,
-      credentialId: enrolled.credentialId,
-    };
   } finally {
     db.close();
   }

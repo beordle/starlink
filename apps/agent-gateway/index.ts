@@ -8,6 +8,7 @@
  * - `/v1/agent-enrollments*`, `DELETE /v1/agents/{agentId}` -> 宿主机配对与解绑（规范 §6.6）
  * - `WS /southbound/control` -> Agent Control WSS (per-conversation Mailbox ordering, online approvals,
  *   disconnect -> `dispatched_unconfirmed` reconciliation)
+ * - `WS /southbound/machine`、`WS /m/{machineId}` -> 机器的常驻连接，以及大脑到机器的中转（规范 §6.7）
  * - `WS /southbound/data` -> Physically isolated Agent Data WSS (`OUTPUT_STREAM_FRAME` bypass streaming,
  *   zero head-of-line blocking against Control WSS!)
  */
@@ -30,6 +31,7 @@ import * as Scope from "effect/Scope";
 import {
   AGENT_JWS_TYPE,
   AUTHORITY_LEASE_MS,
+  CODEX_VERSION_HEADER,
   CREDENTIAL_PROPAGATION_MS,
   ENDPOINT_STREAM_LIMITS,
   ENDPOINT_STREAM_PROTOCOL,
@@ -65,6 +67,7 @@ import {
   TunnelBackoffController,
 } from "@starlink/tunnel-forward";
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
+import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import { EnrollmentService } from "./agentEnrollment.ts";
 import { makeAgentHttpApi } from "./agentHttpApi.ts";
@@ -79,8 +82,10 @@ import {
 import type { OrchestratorAuthenticator } from "./orchestratorAuth.ts";
 import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
 import { makeEndpointProxy, type ForwardTunnel } from "./endpointProxy.ts";
+import { MachineHub, type MachineHello } from "./machineHub.ts";
 import { SourceRateLimiter } from "./sourceRateLimiter.ts";
 import { closeSouthSocket, startSouthHandshake, type SouthIdentity } from "./southHandshake.ts";
+import { makeTunnelRelay, reportFailure, toProtocolError } from "./tunnelRelay.ts";
 
 /** `setTimeout` 的上限，超过会立即触发。 */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -113,6 +118,7 @@ interface RemoteAgentControlSession {
   readonly connId: string;
   readonly workerBootId: string;
   readonly workerConnSeq: number;
+  readonly authorityEpoch: number;
   readonly ws: WebSocket;
   readonly handle: AgentConnectionHandle;
   readonly heartbeat: BidirectionalHeartbeatMonitor;
@@ -179,6 +185,8 @@ export async function startLiveGatewayServer(opts: {
   readonly credentialRecheckMs?: number;
   /** 云端编排方的身份验证；未配置时不提供启动接口。 */
   readonly orchestratorAuthenticator?: OrchestratorAuthenticator;
+  /** 签发机器票据的密钥。多副本必须使用同一把；缺省时现场生成，只适合单副本。 */
+  readonly machineTicketSigner?: MachineTicketSigner;
   /** 仅供测试缩短等待；`leaseMs` 须与宿主机的租约时长一致。 */
   readonly leaseTimings?: { readonly propagationMs: number; readonly leaseMs: number };
   readonly southHeartbeatIntervalMs?: number;
@@ -217,6 +225,13 @@ export async function startLiveGatewayServer(opts: {
     draining: false,
     nowMs: Date.now(),
     ttlMs: 3_600_000,
+  });
+
+  const machines = new MachineHub({
+    registry: kernel.registry,
+    bindings: kernel.machineBindings,
+    signer: opts.machineTicketSigner ?? (await makeMachineTicketSigner()),
+    memory: podMemoryBudget,
   });
 
   const runtime = ManagedRuntime.make(Layer.empty);
@@ -308,6 +323,7 @@ export async function startLiveGatewayServer(opts: {
     securityGate.recordAudit(`DISCONNECT agent=${agentId} credential=${credentialId} reason=${reason}`);
   };
   kernel.registry.setOnCredentialEnded((ended) => {
+    machines.onCredentialEnded(ended);
     if (ended.rotatedTo === undefined) {
       disconnectCredential(ended);
       return;
@@ -329,6 +345,9 @@ export async function startLiveGatewayServer(opts: {
         gatewayId,
         bootId: gatewayBootId,
       });
+      machines.dropAll(
+        new ProtocolInvariantError("GATEWAY_DRAINING", "Gateway Pod is draining; reconnect", true),
+      );
       for (const df of res.drainFrames) {
         const ctrl = controlSessions.get(df.agentId);
         if (ctrl && ctrl.connId === df.connId) {
@@ -408,6 +427,11 @@ export async function startLiveGatewayServer(opts: {
           reason: err.code as CredentialEnded["reason"],
         });
       }
+    }
+    try {
+      machines.recheck();
+    } catch {
+      // 控制面暂不可用时保留连接，下次再查。
     }
   };
   const recheckTimer = setInterval(recheckConnections, opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS);
@@ -514,6 +538,10 @@ export async function startLiveGatewayServer(opts: {
     noServer: true,
     maxPayload: 256 * 1024,
   });
+  const wssSouthMachine = new WebSocketServer({
+    noServer: true,
+    maxPayload: 256 * 1024,
+  });
 
   /** 所有 HTTP 入口共用：先验证身份和权限，通过后才处理请求。 */
   const withPrincipal = (
@@ -561,15 +589,18 @@ export async function startLiveGatewayServer(opts: {
       .catch(() => res.destroy());
   };
 
+  const relayThroughTunnel = makeTunnelRelay({
+    fork: (effect) => runtime.runFork(effect),
+    responseHeadTimeoutMs: opts.endpointResponseHeadTimeoutMs,
+    maxLifetimeMs: opts.endpointMaxLifetimeMs,
+  });
   const proxyEndpointRequest = makeEndpointProxy({
     kernel,
     securityGate,
     poolFor: getOrCreateForwardPool,
     isDraining: () => podDrain.isDraining,
-    fork: (effect) => runtime.runFork(effect),
+    relay: relayThroughTunnel,
     dialBudgetMs: endpointDialBudgetMs,
-    responseHeadTimeoutMs: opts.endpointResponseHeadTimeoutMs,
-    maxLifetimeMs: opts.endpointMaxLifetimeMs,
   });
 
   const issueTicketFor = (
@@ -660,6 +691,7 @@ export async function startLiveGatewayServer(opts: {
           handle,
         )),
     registry: kernel.registry,
+    machineBindings: kernel.machineBindings,
     unbindAgent: (accountId, agentId) => void kernel.revokeAgentCredential(accountId, agentId),
     onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
       kernel.onPushSignals([
@@ -869,6 +901,7 @@ export async function startLiveGatewayServer(opts: {
       connId,
       workerBootId,
       workerConnSeq,
+      authorityEpoch,
       ws,
       handle,
       heartbeat,
@@ -907,6 +940,28 @@ export async function startLiveGatewayServer(opts: {
         void rotateSessionCredential(session, frame.proof).catch((err) =>
           closeSouthSocket(ws, err),
         );
+        return;
+      }
+
+      if (frame.type === "SOUTH_MACHINE_TICKET_REQ") {
+        const { requestId } = frame;
+        machines
+          .issueTicket({
+            agentId,
+            authorityEpoch,
+            connectionGeneration: handle.connectionGeneration,
+          })
+          .then(
+            (grant) => ({ ok: true as const, grant }),
+            (err: unknown) => ({ ok: false as const, error: toWireError(err) }),
+          )
+          .then((result) =>
+            sendJson(ws, {
+              type: "SOUTH_MACHINE_TICKET_RES",
+              requestId,
+              ...result,
+            } satisfies SouthboundControlGatewayToHostFrame),
+          );
         return;
       }
 
@@ -1108,25 +1163,61 @@ export async function startLiveGatewayServer(opts: {
       .catch(() => {});
   };
 
-  /** 直到确认 `101` 之前，升级请求与普通请求走同一套鉴权和错误应答。 */
+  /** 直到确认 `101` 之前，升级请求与普通请求走同一套鉴权和错误应答。不是 WebSocket 时已经答复，返回空。 */
+  const responseForUpgrade = (
+    req: http.IncomingMessage,
+    socket: Duplex,
+  ): http.ServerResponse | null => {
+    socket.on("error", () => {});
+    const res = new http.ServerResponse(req);
+    res.shouldKeepAlive = false;
+    res.assignSocket(socket as Socket);
+    res.once("finish", () => socket.end());
+    if (req.headers.upgrade?.toLowerCase() === "websocket") return res;
+    res.writeHead(501, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("UPGRADE_NOT_SUPPORTED");
+    return null;
+  };
+
   const acceptEndpointUpgrade = (
     req: http.IncomingMessage,
     socket: Duplex,
     first: Buffer,
     reqUrl: URL,
   ): void => {
-    socket.on("error", () => {});
-    const res = new http.ServerResponse(req);
-    res.shouldKeepAlive = false;
-    res.assignSocket(socket as Socket);
-    res.once("finish", () => socket.end());
-    if (req.headers.upgrade?.toLowerCase() !== "websocket") {
-      res.writeHead(501, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("UPGRADE_NOT_SUPPORTED");
-      return;
-    }
+    const res = responseForUpgrade(req, socket);
+    if (!res) return;
     withPrincipal(req, res, "agent.endpoint", (principal) =>
       proxyEndpointRequest(req, res, reqUrl, principal.accountId, { socket, first }),
+    );
+  };
+
+  /** 大脑经网关连接机器（规范 §6.7）。票据原样转给机器，由机器决定是否放行。 */
+  const acceptBrainUpgrade = (
+    req: http.IncomingMessage,
+    socket: Duplex,
+    first: Buffer,
+    machineId: string,
+  ): void => {
+    const res = responseForUpgrade(req, socket);
+    if (!res) return;
+    machines.authenticateBrain(req.headers.authorization, machineId).then(
+      () =>
+        relayThroughTunnel({
+          connect: machines
+            .connectionTo(machineId)
+            .pipe(Effect.map((connection) => ({ connection, workerConnSeq: 0 }))),
+          path: "/",
+          requestId: `brain_${randomUUID()}`,
+          forwardsHeader: (name) =>
+            name === "authorization" ||
+            name === CODEX_VERSION_HEADER ||
+            name.startsWith("sec-websocket-"),
+          req,
+          res,
+          upgrade: { socket, first },
+        }),
+      (err: unknown) => reportFailure(res, toProtocolError(err)),
     );
   };
 
@@ -1135,6 +1226,12 @@ export async function startLiveGatewayServer(opts: {
 
     if (reqUrl.pathname.startsWith("/a/")) {
       acceptEndpointUpgrade(req, socket, head, reqUrl);
+      return;
+    }
+
+    const brainTarget = /^\/m\/([A-Za-z0-9_-]+)$/.exec(reqUrl.pathname)?.[1];
+    if (brainTarget !== undefined) {
+      acceptBrainUpgrade(req, socket, head, brainTarget);
       return;
     }
 
@@ -1521,6 +1618,29 @@ export async function startLiveGatewayServer(opts: {
       return;
     }
 
+    if (reqUrl.pathname === "/southbound/machine") {
+      if (podDrain.isDraining) {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      wssSouthMachine.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {});
+        startSouthHandshake<MachineHello>(ws, {
+          registry: kernel.registry,
+          pool: "machine",
+          helloType: "MACHINE_HELLO",
+          audience,
+          routedAgentId: reqUrl.searchParams.get("machineId"),
+          onAccepted: (identity, hello) => machines.accept(ws, identity, hello),
+          onRejected: (reason) =>
+            securityGate.recordAudit(
+              `REJECT south_handshake pool=machine reason=${reason} source=${sourceAddress(req)}`,
+            ),
+        });
+      });
+      return;
+    }
+
     if (reqUrl.pathname === "/southbound/data") {
       if (podDrain.isDraining) {
         podDrain.registerConnection(`draining_drej_${++nextSouthConnSeq}`, "draining");
@@ -1627,6 +1747,7 @@ export async function startLiveGatewayServer(opts: {
       for (const ws of wssNorthbound.clients) ws.terminate();
       for (const ws of wssSouthControl.clients) ws.terminate();
       for (const ws of wssSouthData.clients) ws.terminate();
+      for (const ws of wssSouthMachine.clients) ws.terminate();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       await runtime.runPromise(Scope.close(dispatcherScope, Exit.void));
       await runtime.dispose();

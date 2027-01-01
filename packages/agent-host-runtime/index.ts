@@ -30,6 +30,7 @@ import {
   type ConversationFolder,
   type EndpointRequestHead,
   type ExpectedRecoveryScope,
+  type MachineTicketGrant,
   type MailboxCommand,
   type SouthboundControlGatewayToHostFrame,
   type SouthboundControlHostToGatewayFrame,
@@ -47,34 +48,34 @@ import {
 } from "@starlink/tunnel-forward";
 import type { InboundTunnelStream, TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
+import {
+  NO_KEYS,
+  defaultKeyFilePath,
+  generateHostKey,
+  lockHostData,
+  makeFileHostKeyStore,
+  signWithHostKey,
+  type HostKey,
+  type HostKeyStore,
+} from "@starlink/device-identity";
+import {
+  endpointNotConfigured,
+  makeLocalEndpointServer,
+  parseEndpointOrigin,
+} from "@starlink/tunnel-forward/localEndpoint";
 import { AuthorityLease } from "./authorityLease.ts";
 import {
   clearDisasterRecoveryFlag,
   prepareHostDatabase,
   readHostIdentity,
 } from "./hostIdentity.ts";
-import {
-  NO_KEYS,
-  defaultKeyFilePath,
-  generateHostKey,
-  makeFileHostKeyStore,
-  signWithHostKey,
-  type HostKey,
-  type HostKeyStore,
-} from "./hostKeyStore.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
-import {
-  endpointNotConfigured,
-  makeLocalEndpointServer,
-  parseEndpointOrigin,
-} from "./localEndpoint.ts";
-import { lockHostData } from "./processLock.ts";
+import { startMachineExecution } from "./machineExecution.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
 export { AgentHostRuntime } from "./kernel.ts";
-export { enrollHost, type EnrollmentPrompt } from "./enroll.ts";
+export { enrollHost } from "./enroll.ts";
 export { AuthorityLease } from "./authorityLease.ts";
-export { lockHostData } from "./processLock.ts";
 export { redeemLaunchGrant, runCloudHost, type CloudHostHandle } from "./cloudHost.ts";
 export {
   NO_KEYS,
@@ -85,7 +86,9 @@ export {
   type HostKey,
   type HostKeys,
   type HostKeyStore,
-} from "./hostKeyStore.ts";
+  lockHostData,
+  type EnrollmentPrompt,
+} from "@starlink/device-identity";
 export { prepareHostDatabase, readHostIdentity, writeHostIdentity } from "./hostIdentity.ts";
 export { AcpLifecycleNormalizer } from "./acpNormalizer.ts";
 export { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
@@ -112,7 +115,11 @@ class SouthConnectionClosed extends Error {
   }
 }
 
+const gatewayUnreachable = (): ProtocolInvariantError =>
+  new ProtocolInvariantError("GATEWAY_UNREACHABLE", "Not connected to the gateway", true);
+
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+const TICKET_TIMEOUT_MS = 10_000;
 const CLOSE_TIMEOUT_MS = 500;
 const MAX_SOUTH_FRAME_BYTES = 256 * 1024;
 /** 高于网关自己的上限，使网关刚归还的名额不会因本机稍晚释放而被拒。 */
@@ -172,6 +179,11 @@ export async function startAgentHostDaemon(opts: {
   readonly initialEventLogId?: string;
   readonly reconnectDelayMs?: number;
   readonly acpInitTimeoutMs?: number;
+  /**
+   * 命令与文件操作在用户为这台 Agent 选定的机器上执行，本机只运行引擎（规范 §6.7）。
+   * 只支持 Codex；`workspaceDir` 此时只存放本机状态，工作目录由绑定决定。
+   */
+  readonly executeOnMachine?: { readonly codexPath: string };
   /** `/a/{agentId}/*` 转发到的本机 HTTP 服务，例如 `http://127.0.0.1:3000`；缺省不提供。 */
   readonly endpointOrigin?: string;
 }): Promise<AgentHostDaemonHandle> {
@@ -419,6 +431,43 @@ export async function startAgentHostDaemon(opts: {
     void ensureDataTunnel().catch(() => {});
   };
 
+  /** 等待网关答复的领票请求。连接断开即失败，由引擎重连时再领。 */
+  const pendingTickets = new Map<string, PromiseWithResolvers<MachineTicketGrant>>();
+  const requestMachineTicket = async (): Promise<MachineTicketGrant> => {
+    const ws = controlWs;
+    if (!ws || ws.readyState !== ws.OPEN) throw gatewayUnreachable();
+    const requestId = randomUUID();
+    const answer = Promise.withResolvers<MachineTicketGrant>();
+    pendingTickets.set(requestId, answer);
+    const giveUp = (): void => answer.reject(gatewayUnreachable());
+    const timer = setTimeout(giveUp, TICKET_TIMEOUT_MS);
+    ws.once("close", giveUp);
+    sendControlFrame({ type: "SOUTH_MACHINE_TICKET_REQ", requestId });
+    try {
+      return await answer.promise;
+    } finally {
+      clearTimeout(timer);
+      ws.off("close", giveUp);
+      pendingTickets.delete(requestId);
+    }
+  };
+  let machineExecution: Awaited<ReturnType<typeof startMachineExecution>> | null = null;
+  try {
+    machineExecution = opts.executeOnMachine
+      ? await startMachineExecution({
+          ...opts.executeOnMachine,
+          gatewayUrl: opts.gatewayUrl,
+          requestTicket: requestMachineTicket,
+          onNotice: opts.onNotice,
+        })
+      : null;
+  } catch (err) {
+    await runtime.dispose();
+    db.close();
+    unlockData();
+    throw err;
+  }
+
   let kernelRef: AgentHostRuntime | null = null;
 
   const acpProvider =
@@ -427,9 +476,10 @@ export async function startAgentHostDaemon(opts: {
       : new T3EffectAcpProvider({
           providerInstanceId: "inst_acp_local",
           workspaceDir: opts.workspaceDir,
-          command: opts.acpCommand ?? "opencode",
-          args: opts.acpArgs ?? ["acp", "--cwd", opts.workspaceDir],
+          command: opts.acpCommand ?? (machineExecution ? "codex-acp" : "opencode"),
+          args: opts.acpArgs ?? (machineExecution ? [] : ["acp", "--cwd", opts.workspaceDir]),
           env: opts.acpEnv,
+          remote: machineExecution?.execution,
           goldenTranscriptPath: opts.goldenTranscriptPath,
           initTimeoutMs: opts.acpInitTimeoutMs,
           lookupConversationId: (runId) => {
@@ -856,6 +906,16 @@ export async function startAgentHostDaemon(opts: {
           return;
         }
 
+        if (frame.type === "SOUTH_MACHINE_TICKET_RES") {
+          const answer = pendingTickets.get(frame.requestId);
+          if (frame.ok) answer?.resolve(frame.grant);
+          else {
+            const { code, message, retryable } = frame.error;
+            answer?.reject(new ProtocolInvariantError(code, message, retryable));
+          }
+          return;
+        }
+
         if (frame.type === "SOUTH_PUB_ACK") {
           void runtime
             .runPromise(
@@ -1001,6 +1061,7 @@ export async function startAgentHostDaemon(opts: {
     if (acpProvider) {
       await acpProvider.shutdown();
     }
+    await machineExecution?.close();
     await closeSockets();
     await runtime.dispose();
     try {
