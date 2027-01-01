@@ -6,11 +6,16 @@
  * 之后保持运行：
  *   node apps/machine-connector/bin.ts --gateway https://gateway.example [--codex /path/to/codex]
  *
+ * 大脑能直接连到这台机器时，可以不经网关（连不上会自动改走网关）：
+ *   --direct-url https://box.example:7443 --direct-listen 0.0.0.0:7443 --tls-cert FILE --tls-key FILE
+ * 由本机的反向代理负责 TLS 时，只监听回环地址，不需要证书。
+ *
  * 被分配到这台机器的 Agent 能以当前系统用户的身份执行任何命令；需要限制时用单独的系统用户运行。
  * Codex 的版本须与大脑一侧相同。
  */
 import { createInterface } from "node:readline/promises";
 
+import type { DirectListenOptions } from "./directServer.ts";
 import { defaultStateDir, enrollMachine, startMachineConnector } from "./index.ts";
 
 function getArg(flag: string): string | undefined {
@@ -32,6 +37,23 @@ async function confirmOnTerminal(accountLabel: string): Promise<boolean> {
   } finally {
     terminal.close();
   }
+}
+
+function directOptions(): DirectListenOptions | undefined {
+  const names = ["--direct-url", "--direct-listen", "--tls-cert", "--tls-key"];
+  if (!names.some((name) => process.argv.includes(name))) return undefined;
+  const [publicUrl, listen, certFile, keyFile] = names.map(getArg);
+  const at = /^(?:\[(.+)\]|([^:]+)):(\d+)$/.exec(listen ?? "");
+  if (!publicUrl || !at) {
+    throw new Error("Direct connections need --direct-url and --direct-listen HOST:PORT");
+  }
+  if (!certFile !== !keyFile) throw new Error("--tls-cert and --tls-key must be given together");
+  return {
+    publicUrl,
+    host: (at[1] ?? at[2])!,
+    port: Number(at[3]),
+    tls: certFile && keyFile ? { certFile, keyFile } : undefined,
+  };
 }
 
 if (process.argv[2] === "enroll") {
@@ -56,6 +78,7 @@ if (process.argv[2] === "enroll") {
     gatewayUrl,
     stateDir,
     codexPath: getArg("--codex"),
+    direct: directOptions(),
     onNotice: ({ code, message }) =>
       void process.stderr.write(`MACHINE_NOTICE ${code}: ${message}\n`),
   });

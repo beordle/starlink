@@ -3,7 +3,8 @@
  *
  * 命令与文件操作使用 Codex 的 `exec-server` 协议，在这里只是一条不透明的 WebSocket。
  */
-import type { AgentPublicJwk } from "./agentAuth.ts";
+import { gatewayAudience, type AgentPublicJwk } from "./agentAuth.ts";
+import { ProtocolInvariantError } from "./contracts.ts";
 import type { SouthboundChallengeFrame, WireErrorPayload } from "./index.ts";
 
 export const MACHINE_TICKET_JWS_TYPE = "starlink-machine-ticket+jwt";
@@ -18,6 +19,21 @@ export const CODEX_VERSION_HEADER = "x-starlink-codex-version";
 
 export const machineConnectPath = (machineId: string): string =>
   `/m/${encodeURIComponent(machineId)}`;
+
+/** 机器报告的直连地址，规范成 origin。与网关地址一样，除本机回环外必须使用 TLS。 */
+export function machineDirectOrigin(raw: string): string {
+  try {
+    const { pathname, search, username } = new URL(raw);
+    if (pathname === "/" && !search && !username) return gatewayAudience(raw);
+  } catch {
+    // 统一在下面说明。
+  }
+  throw new ProtocolInvariantError(
+    "MACHINE_DIRECT_URL_INVALID",
+    "Direct URL must look like https://box.example:7443",
+    false,
+  );
+}
 
 /** 网关签名；机器只需网关公钥即可验证，因此直连与中转使用同一种票据。 */
 export interface MachineTicketClaims {
@@ -36,6 +52,8 @@ export interface MachineTicketGrant {
   readonly machineId: string;
   /** 机器上的绝对路径。 */
   readonly workspaceDir: string;
+  /** 可以直连时提供；连不上就走中转。 */
+  readonly directUrl?: string;
 }
 
 /** 机器据此决定放行谁。总是整份发送，丢失或重启后重发即可。 */
@@ -52,6 +70,8 @@ export type MachineToGatewayFrame = {
   readonly proof: string;
   readonly protocolVersion: number;
   readonly streamProtocol: number;
+  /** 只在这条连接存续期间有效，网关不落库。 */
+  readonly directUrl?: string;
 };
 
 export type GatewayToMachineFrame =

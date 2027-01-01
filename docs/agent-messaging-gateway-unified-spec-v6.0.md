@@ -1,6 +1,6 @@
 # Starlink 大规模 Agent 消息网关与多集群反向隧道织网（AMG + Starlink-Forward）：统一架构、领域建模、流控与同步协议终版规范
 
-- **文档版本**：v6.4（在 v6.3 之上增加**云端编排**（§6.7）：大脑在 vmia 里运行，命令在另外的机器上执行；已实现“大脑经网关操作另一台机器”，见 §6.7 第 9 点。v6.3 在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
+- **文档版本**：v6.4（在 v6.3 之上增加**云端编排**（§6.7）：大脑在 vmia 里运行，命令在另外的机器上执行；已实现“大脑经网关或直接操作另一台机器”，见 §6.7 第 9 点。v6.3 在 v6.2 之上把 **Agent Endpoint 改为真正的流式转发**，并抽出与 WebSocket 无关的传输接口（§9.6）；慢消费者由“5 秒重置”改为反压到 Agent（§9.4）；空闲关闭只由网关负责（§9.2）。v6.2 在 v6.1 之上增加**宿主机登记与南向鉴权**（§6.6），以 Host 密钥签名取代 HMAC 拨号票据。v6.1 在 v6.0 之上修订三处设计：**按会话定序的信箱与停止/审批快车道**（§6.2）、**信箱归属与 Cell 切换**（§6.4）、**不做端到端加密及其明文边界**（§6.5）。代码已落实 §6.2 的定序与快车道，以及 §6.6 的宿主机登记与南向鉴权；§6.4 与信箱正文静态加密（§6.5）尚未落实，契约与 Schema 差异见 §6.1 末尾，验收项状态见 §12.1）
 - **v6.0 基线说明**：**AMG 领域内核 + `Starlink-Forward` 多集群反向隧道织网 + `Effect v4` 真多进程异步运行时终版合体规范**：在 `v5.3` 纯 SSOT 领域与同步协议闭环基线［`T01–T133` 133/133 全绿 + `224/224` 历史对抗探针全绿］之上，完整合入 **`Starlink-Forward` 大规模反向隧道与流复用工程设计**［`1` 条常驻 `Control/Notify` + `0..1` 条按需单飞合并 `Data/Forward`（空闲 `60s ± 20%` 自动回收回 `0`）、`N/R` 机群重连抖动窗口与 `>= 60s + >= 2 Pongs` 稳定度重置规则、`429` 租户 / `503` 池双层准入令牌桶、零 Fiber 分配同步 `Uint8Array` 四级流控（`16KiB` 切片 · `64KiB / 5s SLOW_CONSUMER` 单流熔断 · `2MiB` 单隧道 · `512MiB` 单 Pod `80% -> 65%×30s` 批流削峰）与断链**零自动重放**（`OUTCOME_UNKNOWN / STREAM_INTERRUPTED`）、多集群 K8s `Home Cell + Edge` 拓扑与 `(clusterId, gatewayId, bootId, connId)` 四元组路由目录（心跳 `0` Redis 写 + `Lua` CAS 注销 + Redis 主从回滚 `A -> B -> A` 免疫的 Worker 单串行点 `WorkerActiveConnectionFence`）、双向 `20s ± 10%` `SOUTH_PING/PONG` 半开黑洞检测 + **`SOUTH_PUB_ACK(ackedPts, ackedPushIds)` 发布确认水位保护**、K8s `105s` 四阶段幂等优雅摘流状态机 `PodDrainStateMachine`、以及 BYOM `HMAC-SHA256` 一次性 `challengeNonce` 拨号票据与零敏感载荷脱敏审计门禁 `ByomSecurityGate`］，并在 **`@starlink/workspace` 七包 `Effect v4`（`effect@4.2.3`）+ `t3code` 原生 `effect-acp` 真多进程参考实现**中全部落地跑绿：**`S0-1..S0-4` 真三进程 + `SIGKILL` E2E `4/4` 全绿**、**`VF1–VF10` `Starlink-Forward` 故障注入与实时 HTTP Endpoint 反向代理 E2E `10/10` 全绿**、**`B1–B32` 四轮分布式/多租户安全/ACP 沙箱对抗探针 `32/32` 全绿**、TypeScript 5.9.3 `--strict` 零错误
 - **设计模式**：Greenfield（从零设计，彻底替代基于云主机运维通道 WebSocket/PTY 直连本机端口与虚拟 HTTP 代理的传统链路，统一云端托管 VM/容器与 BYOM 自有 Mac/内网机接入）
 - **目标读者**：架构评审专家、独立评审 Agent（如 Claude / Codex）、移动端/网关/多集群基础设施/Agent 运行时研发工程师
@@ -225,7 +225,7 @@ packages/
 ├── provider-testing/         # 引擎实录回放基座: NDJSON ReplayTranscript / ProviderReplayGate / writeFakeCli 跨平台假进程
 ├── gateway-client-runtime/   # 跨端共享 Effect 内核: RaceSupervisor (150ms 竞速) / RowStore / IntervalHoleSet / Outbox (先落盘后发送)
 ├── device-identity/          # 宿主机与机器共用: 密钥文件、配对、进程锁（§6.6）
-├── machine-link/             # 大脑与机器之间的拨号与验票（§6.7；直连选路未实现）
+├── machine-link/             # 大脑与机器之间的拨号、选路与验票（§6.7）
 └── gateway-testkit/          # 全系统确定性测试基座: TestClock Story DSL / Deferred Calls & Quiescence / Sql & Wire Tracer / oxlint 规则
 
 apps/
@@ -1569,7 +1569,7 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 1. **凭据**：大脑经已鉴权的 Control 连接向网关领取**机器票据**。它是网关签名的 JWT，写明 `agentId`、`machineId`、`bindingId`、工作目录、`authorityEpoch`，`5 分钟`内有效，只用于建立连接。网关签发前核对绑定关系与双方未解绑；
 2. **验票在机器上进行**，只需网关公钥。直连与中转因此安全性相同，中转者不能替大脑作主。多个网关副本须以 `--machine-ticket-key` 共用一把签名密钥，缺省时各自现场生成，只适合单副本；
 3. **中转**：机器没有公网地址也能用，因为隧道由机器主动拨出。大脑连接网关的 `/m/{machineId}`，网关在隧道上开一条流（§9.6 的传输接口）并原样转发字节。所说的 hub 就是网关的这一转发部分，以后可以单独部署，协议不变；
-4. **直连**：机器在 Control 连接上报告自己的 `wss://` 地址，大脑优先尝试，`1 秒`内没连上就走中转。控制连接始终经过网关，直连的只有执行流量；
+4. **直连**（可选，由机器主人开启）：机器握手时报告自己的 `https://` 地址，网关随票据转告大脑，不落库。大脑每次连接都先试直连，`1 秒`内没有建立、证书不可信或被拒绝时就走中转，并向用户说明原因。除回环外必须使用 TLS，证书校验通过之后才送出票据；证书文件每小时重新读取，更换证书不必重启。直连期间机器与网关断开不影响已有连接。控制连接始终经过网关，直连的只有执行流量；已经走中转的连接不会中途切换，下次重连时再试直连；
 5. **引擎拿不到票据**：引擎只连本机回环上的 `machine-link`，由它领票、选路和重连；
 6. **一台 Agent 只有一个大脑能操作机器**：每次启动 `authorityEpoch` 都会增加（§6.6）。机器记住每台 Agent 见过的最大值，拒绝更小的；见到更大的，先结束该 Agent 旧的执行进程，再接受新连接。失联的旧大脑因此无法继续操作这台机器；
 7. **断线**：短暂断线由 `exec-server` 的会话接续处理，命令继续运行，输出不丢。大脑 `10 分钟`没有回来，机器结束它的执行进程。结束时连同脱离进程组的后台命令一起清理，后者靠扫描 `/proc`，因此只在 Linux 上有效；
@@ -1641,7 +1641,7 @@ App ──▶ 网关 ◀── 控制 ── 大脑（vmia）── 直连 ─�
 #### 9. 落地顺序
 每步先改模型，再改代码；`specs/machines.qnt`（票据、代次、解绑）已有，`specs/orchestrator.qnt`（至多一个大脑、需要时最终会运行）随第 5 步加入。
 1. **机器**（已实现）：`machine-link`、`machine-connector`、机器登记、绑定与票据，只走中转。宿主机以 `--exec-on machine` 启动即为大脑，不依赖 vmia。机器的密钥暂不自动轮换；
-2. **直连**：加入直连选路，协议不变；
+2. **直连**（已实现）：加入直连选路，协议不变；
 3. **唤醒判断**：`host_busy`、`wake_requested_until_ms`、机器在线条件与 `GET /v1/cloud-agents/state`，合并建表；
 4. **大脑进 vmia**：`cloudfs-metadata` 与 `vmia-node`；
 5. **编排方**：打通“给休眠的 Agent 发消息 → 唤醒 → 在机器上执行 → 再休眠”。
@@ -2075,7 +2075,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 
 ### 12.1 T01–T129 协议一致性验收矩阵（`T01–T129` 共 129 项已在 `node:sqlite` + `storyHarness` 确定性测试基座实测 `129/129` 全绿，同时通过 `v5.1` `21/21` 探针、`v5.0` `20/20` 探针、`v4.9` 探针［客户端 Schema 升至 `410` 后，按 `410/411` 版本预期适配为 `18/18` 全绿，未改旧 `409` 版本断言直接复跑为 `15/17`］、`v4.8` `18/18` 主套件 + `7/7` 恢复授权探针、`v4.7` `20/20` 探针及 `v3.9–v4.6` 历史探针套件适配后 `120/120` 全绿［合计 `223/223` 外部独立检查全绿；历史脚本运行条件显式说明：① `v3.9–v4.7` 应用随包归档的 `amg-sim/legacy-probe-adaptation-v4.8.diff`（及 `v4.1` 起 `retryUnknownRun` 的 `expectedAttemptId` 参数）为 `140/140`；② `amg-v4.8-resume-scope.mjs` 传入 `--trial` 携带冻结范围时为 `7/7`；③ `amg-v4.9-ssot-probes.mjs` Probe D 编写于客户端 `user_version = 409` 时期，`v5.2` 为隔离旧客户端将 `CLIENT_REPLICA_SCHEMA_VERSION` 升至 `410`（Host/Gateway 仍为 `409`）］与 TypeScript 5.9.3 `--strict --noUncheckedIndexedAccess` 零错误门禁；三端 SQLite Schema、核心 TS 契约与 §6.2 可执行状态转移表均由源码生成并经 `T77 / T88` 四字段反向篡改校验）
 
-> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T184`、`T185`、`T187–T191`（`test/machines.test.ts`）已实现并通过，其中 `T188`、`T189` 只含中转，`T181` 只含机器一侧；`T186` 的断线部分以真实 Codex 手工验证过，没有自动化测试；`T139–T143`（§6.4）与 `T176–T193` 的其余各项（§6.7）**尚未实现**。
+> **v6.1 / v6.2 状态**：上述“全绿”结论针对 v6.0 规则。`T60`、`T92`、`T94`、`T100`、`T103`、`T116` 已按会话定序改写，但 `T01–T133` 套件不在本仓库，尚未按新规则重跑。`T134–T138`、`T144`（`test/mailbox-dispatcher.test.ts`）与 `T145–T151`、`T155–T158`（`test/agent-auth.test.ts`）以及 `T152–T154`（`test/cloud-launch.test.ts`，含 `T150`、`T158` 涉及云端启动授权的部分）已实现并通过；`T169–T175`（`test/host-mailbox.test.ts`、`test/mailbox-dispatcher.test.ts`、`test/model/network.test.ts`、`test/upgrade.test.ts`）已实现并通过；`T181`、`T184–T191`（`test/machines.test.ts`）已实现并通过，`T181` 只含机器一侧；`T186` 的自动化测试使用 Codex 替身，真实 Codex 只手工验证过中转断线；`T139–T143`（§6.4）与 `T176–T193` 的其余各项（§6.7）**尚未实现**。
 
 | 编号 | 故障注入 / 对抗场景 | 必达通过条件 |
 | --- | --- | --- |

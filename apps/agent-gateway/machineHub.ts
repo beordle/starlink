@@ -11,6 +11,7 @@ import {
   ENDPOINT_STREAM_PROTOCOL,
   ProtocolInvariantError,
   assertSupportedProtocol,
+  machineDirectOrigin,
   type GatewayToMachineFrame,
   type MachineAccess,
   type MachineTicketGrant,
@@ -33,6 +34,7 @@ interface MachineSession {
   readonly connectionGeneration: number;
   readonly ws: WebSocket;
   readonly tunnel: TunnelConnection;
+  readonly directUrl?: string;
   /** 最近一次告知机器的状态，用来避免重复发送。 */
   sentAccess: string;
 }
@@ -65,6 +67,8 @@ export class MachineHub {
     if (hello.streamProtocol !== ENDPOINT_STREAM_PROTOCOL) {
       throw interrupted("ENDPOINT_PROTOCOL_MISMATCH", "Machine and gateway must be upgraded together");
     }
+    const directUrl =
+      hello.directUrl === undefined ? undefined : machineDirectOrigin(hello.directUrl);
     const machineId = identity.agentId;
     const { connectionGeneration } = this.registry.openConnection(identity);
     const previous = this.sessions.get(machineId);
@@ -89,6 +93,7 @@ export class MachineHub {
           if (this.sessions.get(machineId) === session) this.sessions.delete(machineId);
         },
       }),
+      directUrl,
       sentAccess: JSON.stringify(access),
     };
     this.sessions.set(machineId, session);
@@ -125,7 +130,7 @@ export class MachineHub {
       },
       Date.now(),
     );
-    return { ticket, machineId, workspaceDir };
+    return { ticket, machineId, workspaceDir, directUrl: this.sessions.get(machineId)?.directUrl };
   }
 
   authenticateBrain(authorization: string | undefined, machineId: string): Promise<unknown> {

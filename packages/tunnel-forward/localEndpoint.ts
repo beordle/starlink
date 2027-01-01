@@ -15,7 +15,9 @@ import {
 } from "@starlink/gateway-contracts";
 import type { InboundTunnelStream } from "./transport.ts";
 
-export type EndpointServer = (stream: InboundTunnelStream, head: EndpointRequestHead) => void;
+/** 转给本机服务时用到的部分；流从哪条隧道来与此无关。 */
+export type LocalRequestHead = Pick<EndpointRequestHead, "method" | "path" | "headers" | "upgrade">;
+export type EndpointServer = (stream: InboundTunnelStream, head: LocalRequestHead) => void;
 
 export function parseEndpointOrigin(raw: string): URL {
   const url = new URL(raw);

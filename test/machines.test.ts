@@ -1,11 +1,13 @@
 /**
- * 规范 §6.7 第 1–4 点：大脑经网关操作另一台机器（T181、T184、T185、T187–T191 中不依赖 vmia 与直连的部分）。
+ * 规范 §6.7 第 1–4 点：大脑经网关或直接操作另一台机器（T181、T184–T191 中不依赖 vmia 的部分）。
  *
  * 网关、宿主机、机器都走真实的 HTTP / WebSocket、签名与子进程；只有 Codex 用替身 `fakeCodex.ts`，
  * 它把提示词当作命令发往执行端，所以任务的输出就是命令的输出。
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -78,6 +80,8 @@ const setUp = async (t: TestContext) => {
         void api("POST", `/v1/agent-enrollments/by-code/${userCode}/approve`, undefined, accountId),
     });
   const notices: string[] = [];
+  /** 大脑最近一次报告的连接路径。 */
+  const routes: string[] = [];
   const startMachine = async (
     name: string,
     opts: Partial<Parameters<typeof startMachineConnector>[0]> = {},
@@ -107,7 +111,10 @@ const setUp = async (t: TestContext) => {
         acpCommand: CODEX,
         acpArgs: ["acp"],
         acpEnv,
-        onNotice: ({ code }) => notices.push(code),
+        onNotice: ({ code, message }) => {
+          notices.push(code);
+          if (code === "MACHINE_CONNECTED") routes.push(message);
+        },
       }),
     );
   const bind = async (
@@ -182,7 +189,32 @@ const setUp = async (t: TestContext) => {
     return JSON.stringify(items.find((item) => item.itemId === `a-${id}`));
   };
   return {
-    dir, users, signer, gateway, api, enroll, startMachine, startBrain, bind, run, close, notices,
+    dir, users, signer, gateway, api, enroll, startMachine, startBrain, bind, run, close, track, notices, routes,
+  };
+};
+
+/** 机器直连端口前面的一段“网络”，可以随时切断。 */
+const openNetwork = async () => {
+  const sockets = new Set<net.Socket>();
+  let target = 0;
+  const server = net.createServer((inbound) => {
+    const outbound = net.connect(target, "127.0.0.1");
+    for (const [from, to] of [[inbound, outbound], [outbound, inbound]] as const) {
+      sockets.add(from);
+      from.on("error", () => {});
+      from.once("close", () => (sockets.delete(from), to.destroy()));
+      from.pipe(to);
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    port: (server.address() as net.AddressInfo).port,
+    leadTo: (port: number | null) => void (target = port!),
+    close: async () => {
+      const closed = new Promise((resolve) => server.close(resolve));
+      for (const socket of sockets) socket.destroy();
+      await closed;
+    },
   };
 };
 
@@ -398,4 +430,119 @@ test("配对的类型不能混用：机器不能当作 Agent 连接，Agent 的�
   const { userCode } = (await res.json()) as { userCode: string };
   const approval = await api("POST", `/v1/agent-enrollments/by-code/${userCode}/approve`);
   assert.equal(approval.body["code"], "AGENT_HOST_MODE_MISMATCH");
+});
+
+test("T186：能直连时不经网关；命令执行中直连断开则改走中转，命令只执行一次且输出完整", async (t) => {
+  const { dir, enroll, startMachine, startBrain, bind, run, close, track, routes } = await setUp(t);
+  const { machineId } = await enroll("box");
+  const network = track(await openNetwork());
+  const machine = await startMachine("box", {
+    direct: { publicUrl: `http://127.0.0.1:${network.port}`, host: "127.0.0.1", port: 0 },
+  });
+  network.leadTo(machine.directPort);
+  const brain = await startBrain("ag-a");
+  await bind("ag-a", machineId, "work");
+  const started = path.join(dir, "started");
+  const result = run(brain, `echo $$ >> ${started}; sleep 1; echo complete`);
+  await pidFrom(started);
+  assert.deepEqual(routes, ["Connected to the machine directly"]);
+
+  await close(network);
+  assert.match(await result, /complete/);
+  assert.equal(fs.readFileSync(started, "utf8").trim().split("\n").length, 1);
+  assert.match(routes.at(-1)!, /through the gateway; direct connection failed: .*ECONNREFUSED/);
+});
+
+test("T188/T189：直连同样由机器验票；解绑立即切断直连", async (t) => {
+  const { enroll, startMachine, startBrain, bind, gateway, signer, api } = await setUp(t);
+  const { machineId } = await enroll("box");
+  const machine = await startMachine("box", {
+    direct: { publicUrl: "http://127.0.0.1:1", host: "127.0.0.1", port: 0 },
+  });
+  await startBrain("ag-a");
+  await bind("ag-a", machineId, "work");
+  const { bindingId, workspaceDir } = gateway.kernel.machineBindings.forAgent("ag-a")!;
+  const authorityEpoch = gateway.kernel.registry.find("ag-a")!.authorityEpoch;
+  const claims = { aud: machineId, agentId: "ag-a", bindingId, workspaceDir, authorityEpoch };
+  const knock = (ticket: string, version = VERSION, id = machineId) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${machine.directPort}/m/${id}`, {
+      headers: { authorization: `Bearer ${ticket}`, "x-starlink-codex-version": version },
+    });
+    const status = new Promise<number>((resolve) => {
+      ws.on("open", () => resolve(101));
+      ws.on("unexpected-response", (_req, res) => (resolve(res.statusCode!), ws.terminate()));
+      ws.on("error", () => {});
+    });
+    return { ws, status };
+  };
+  const now = Date.now();
+  const valid = await signer.sign(claims, now);
+  assert.equal(await knock("").status, 401);
+  assert.equal(await knock(await (await makeMachineTicketSigner()).sign(claims, now)).status, 401);
+  assert.equal(
+    await knock(await signer.sign({ ...claims, authorityEpoch: authorityEpoch - 1 }, now)).status,
+    403,
+  );
+  assert.equal(await knock(valid, "codex-cli 9.9.9").status, 409);
+  assert.equal(await knock(valid, VERSION, "mc_other").status, 404);
+
+  const { ws, status } = knock(valid);
+  assert.equal(await status, 101);
+  const closed = new Promise((resolve) => ws.on("close", resolve));
+  await api("DELETE", "/v1/agents/ag-a/machine");
+  await closed;
+  assert.equal(await knock(valid).status, 403);
+});
+
+test("直连地址的证书不受信任时不送出票据，改走中转；明文入口只能监听回环地址", async (t) => {
+  const { dir, enroll, startMachine, startBrain, bind, run, track, routes } = await setUp(t);
+  const { machineId } = await enroll("box");
+  const listen = { host: "0.0.0.0", port: 0 };
+  await assert.rejects(
+    startMachine("box", { direct: { publicUrl: "https://box.example", ...listen } }),
+    /--tls-cert/,
+  );
+  await assert.rejects(
+    startMachine("box", { direct: { publicUrl: "http://box.example", ...listen } }),
+    { code: "MACHINE_DIRECT_URL_INVALID" },
+  );
+
+  const [certFile, keyFile] = ["cert.pem", "key.pem"].map((name) => path.join(dir, name));
+  execFileSync(
+    "openssl",
+    `req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost -days 1 -keyout ${keyFile} -out ${certFile}`.split(" "),
+    { stdio: "ignore" },
+  );
+  const network = track(await openNetwork());
+  const machine = await startMachine("box", {
+    direct: {
+      publicUrl: `https://localhost:${network.port}`,
+      host: "127.0.0.1",
+      port: 0,
+      tls: { certFile: certFile!, keyFile: keyFile! },
+    },
+  });
+  network.leadTo(machine.directPort);
+  const brain = await startBrain("ag-a");
+  await bind("ag-a", machineId, "work");
+  assert.match(await run(brain, "echo hello"), /hello/);
+  assert.match(routes.at(-1)!, /through the gateway; direct connection failed: .*self-signed/);
+});
+
+test("直连地址没有反应时，约 1 秒后改走中转", async (t) => {
+  const { enroll, startMachine, startBrain, bind, run, routes } = await setUp(t);
+  const { machineId } = await enroll("box");
+  const held: net.Socket[] = [];
+  const silent = net.createServer((socket) => void held.push(socket.on("error", () => {})));
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of held) socket.destroy();
+    silent.close();
+  });
+  const publicUrl = `https://localhost:${(silent.address() as net.AddressInfo).port}`;
+  await startMachine("box", { direct: { publicUrl, host: "127.0.0.1", port: 0 } });
+  const brain = await startBrain("ag-a");
+  await bind("ag-a", machineId, "work");
+  assert.match(await run(brain, "echo hello"), /hello/);
+  assert.match(routes.at(-1)!, /through the gateway; direct connection failed: Timed out/);
 });
