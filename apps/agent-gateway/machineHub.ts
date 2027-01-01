@@ -92,7 +92,7 @@ export class MachineHub {
         : machineDirectOrigin(hello.directUrl, { allowLoopback: this.allowLoopbackDirect() });
     const machineId = identity.agentId;
     const { connectionGeneration } = this.registry.openConnection(identity);
-    this.presence.keepOnline([{ machineId, connectionGeneration }], this.timers.now());
+    this.presence.keepOnline([{ machineId, connectionGeneration, directUrl }], this.timers.now());
     const previous = this.sessions.get(machineId);
     const access = this.bindings.accessFor(machineId);
     const send = (frame: GatewayToMachineFrame): void => ws.send(JSON.stringify(frame));
@@ -144,6 +144,7 @@ export class MachineHub {
       );
     }
     const { machineId, bindingId, workspaceDir } = binding;
+    const nowMs = this.timers.now();
     const ticket = await this.signer.sign(
       {
         aud: machineId,
@@ -152,9 +153,11 @@ export class MachineHub {
         workspaceDir,
         authorityEpoch: connection.authorityEpoch,
       },
-      this.timers.now(),
+      nowMs,
     );
-    return { ticket, machineId, workspaceDir, directUrl: this.sessions.get(machineId)?.directUrl };
+    const directUrl =
+      this.sessions.get(machineId)?.directUrl ?? this.presence.directUrlOf(machineId, nowMs);
+    return { ticket, machineId, workspaceDir, directUrl };
   }
 
   authenticateBrain(authorization: string | undefined, machineId: string): Promise<unknown> {

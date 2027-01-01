@@ -1192,7 +1192,8 @@ CREATE INDEX IF NOT EXISTS idx_machine_bindings_machine ON machine_bindings (mac
 CREATE TABLE IF NOT EXISTS machine_presence (
   machine_id            TEXT PRIMARY KEY,
   connection_generation INTEGER NOT NULL,
-  online_until_ms       INTEGER NOT NULL
+  online_until_ms       INTEGER NOT NULL,
+  direct_url            TEXT
 );
 
 CREATE TABLE IF NOT EXISTS cloud_agents (
@@ -1240,6 +1241,19 @@ CREATE TABLE IF NOT EXISTS mailbox_commands (
 
 CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
   ON mailbox_commands (agent_id, conversation_id, status, mailbox_seq);
+
+CREATE TABLE IF NOT EXISTS ws_tickets (
+  ticket                  TEXT PRIMARY KEY,
+  account_id              TEXT NOT NULL,
+  verified_email          TEXT,
+  scopes_json             TEXT NOT NULL,
+  principal_expires_at_ms INTEGER NOT NULL,
+  device_id               TEXT NOT NULL,
+  expires_at_ms           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_tickets_expires
+  ON ws_tickets (expires_at_ms);
 ```
 <!-- GENERATED:GATEWAY_CONTROL_SCHEMA_SQL:END -->
 

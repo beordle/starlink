@@ -48,9 +48,40 @@ export const serveFakeEngine = (opts: {
         return {};
       }),
     );
+    let nextToolCall = 1;
     yield* agent.handlePrompt(({ sessionId, prompt }) =>
       Effect.gen(function* () {
-        const command = prompt.map((block) => (block.type === "text" ? block.text : "")).join("");
+        const raw = prompt.map((block) => (block.type === "text" ? block.text : "")).join("");
+        let command = raw;
+        if (raw.startsWith("[APPROVE] ")) {
+          command = raw.slice("[APPROVE] ".length);
+          const perm = yield* agent.client.requestPermission({
+            sessionId,
+            title: `Approve machine command: ${command.slice(0, 64)}`,
+            options: [
+              { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+            ],
+            subject: {
+              type: "tool_call",
+              toolCall: {
+                toolCallId: `fake_tc_${nextToolCall++}`,
+                title: command.slice(0, 64),
+                kind: "execute",
+              },
+            },
+          });
+          if (
+            perm.outcome.outcome === "cancelled" ||
+            (perm.outcome.outcome === "selected" && perm.outcome.optionId === "reject_once")
+          ) {
+            yield* agent.client.sessionUpdate({
+              sessionId,
+              update: { sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" },
+            });
+            return;
+          }
+        }
         const output = yield* Effect.promise(() => opts.execute(command, workspaces.get(sessionId)!));
         yield* agent.client.sessionUpdate({
           sessionId,

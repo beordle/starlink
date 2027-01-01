@@ -223,9 +223,17 @@ export async function startAgentHostDaemon(opts: {
     : endpointNotConfigured;
 
   const unlockData = lockHostData(opts.dbPath);
-  const db = new DatabaseSync(opts.dbPath);
-  if (opts.dbPath !== ":memory:") {
-    db.exec("PRAGMA journal_mode = WAL;");
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(opts.dbPath);
+    if (opts.dbPath !== ":memory:") {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec("PRAGMA journal_mode = WAL;");
+    }
+  } catch (err) {
+    db?.close();
+    unlockData();
+    throw err;
   }
 
   const keyStore = opts.keyStore ?? makeFileHostKeyStore(defaultKeyFilePath(opts.dbPath));
@@ -637,28 +645,37 @@ export async function startAgentHostDaemon(opts: {
   // Mint a cryptographically unique `eventLogId` whenever initializing a brand-new empty SQLite DB
   // (existing persisted DBs retain their stored `sync_state.event_log_id`), AND enable `deferPublicationAck: true`
   // so `published_pts` and `push_outbox.dispatched` advance ONLY upon Gateway `SOUTH_PUB_ACK`!
-  const kernel = new AgentHostRuntime({
-    agentId,
-    accountId,
-    db,
-    eventLogId: opts.initialEventLogId ?? `elog_${agentId}_${randomUUID()}`,
-    defaultProviderInstanceId: "inst_acp_local",
-    provider: activeProvider,
-    deferPublicationAck: true,
-  });
-  kernel.registerProviderInstance({
-    providerInstanceId: "inst_acp_local",
-    providerKind: "acp",
-    adapter: activeProvider,
-  });
-  kernelRef = kernel;
+  let kernel: AgentHostRuntime;
+  try {
+    kernel = new AgentHostRuntime({
+      agentId,
+      accountId,
+      db,
+      eventLogId: opts.initialEventLogId ?? `elog_${agentId}_${randomUUID()}`,
+      defaultProviderInstanceId: "inst_acp_local",
+      provider: activeProvider,
+      deferPublicationAck: true,
+    });
+    kernel.registerProviderInstance({
+      providerInstanceId: "inst_acp_local",
+      providerKind: "acp",
+      adapter: activeProvider,
+    });
+    kernelRef = kernel;
 
-  // 1. Run crash recovery (`recoverAfterProcessLoss`) BEFORE connecting Southbound sockets!
-  if (enrollment.identity.needsDisasterRecovery) {
-    kernel.bootstrapFromAsyncDisasterBackup(`elog_${agentId}_${randomUUID()}`, timers.now());
-    clearDisasterRecoveryFlag(db);
+    // 1. Run crash recovery (`recoverAfterProcessLoss`) BEFORE connecting Southbound sockets!
+    if (enrollment.identity.needsDisasterRecovery) {
+      kernel.bootstrapFromAsyncDisasterBackup(`elog_${agentId}_${randomUUID()}`, timers.now());
+      clearDisasterRecoveryFlag(db);
+    }
+    kernel.recoverAfterProcessLoss(timers.now());
+  } catch (err) {
+    await machineExecution?.close().catch(() => {});
+    await runtime.dispose().catch(() => {});
+    db.close();
+    unlockData();
+    throw err;
   }
-  kernel.recoverAfterProcessLoss(timers.now());
 
   // 2. Define real-time `EventSink` committed batch & push listeners (`B32` + `SOUTH_PUB_ACK` Fix):
   const liveListeners = {

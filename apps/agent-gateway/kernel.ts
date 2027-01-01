@@ -28,6 +28,7 @@ import {
   targetRunIdOf,
   type ClientAuthorization,
   type ClientPrincipal,
+  type ClientScope,
   type CommandSubmitResult,
   type MailboxCommandOutcomeView,
   type MailboxLane,
@@ -220,10 +221,6 @@ export class StatelessAgentGateway {
     string,
     { accountId: string; agentId: string; expiresAtMs: number }
   >();
-  private readonly redisWsTickets = new Map<
-    string,
-    { principal: ClientPrincipal; deviceId: string; expiresAtMs: number }
-  >();
   private wsTicketSeq = 0;
   public readonly publishShedder = new PublishShedder();
   private readonly activeApprovalAgentsByAccount = new Map<string, Set<string>>();
@@ -242,6 +239,8 @@ export class StatelessAgentGateway {
     },
   ) {
     this.controlDb = controlDb;
+    // 多 Pod 共享同一 SQLite WAL 控制库时，必须配置忙等超时避免并发 BEGIN IMMEDIATE 立即触发 SQLITE_BUSY
+    this.controlDb.exec("PRAGMA busy_timeout = 5000;");
     this.store = new ControlStore(this.controlDb);
     this.now = opts.now;
     this.laneSlots = opts.laneSlots ?? DEFAULT_LANE_SLOTS;
@@ -315,6 +314,15 @@ export class StatelessAgentGateway {
       if (existingVersion === 415) {
         // 416：用户解绑的时间。此前解绑的没有记录，它们的数据因此不会被自动删除。
         this.controlDb.exec("ALTER TABLE cloud_agents ADD COLUMN unbound_at_ms INTEGER");
+      }
+      if (existingVersion >= 415 && existingVersion < 417) {
+        // 417：机器直连地址随在席记录落盘，使多 Pod 网关任意副本都能下发直连地址（同时新增 ws_tickets 表）。
+        const cols = this.controlDb
+          .prepare("PRAGMA table_info(machine_presence)")
+          .all() as { readonly name: string }[];
+        if (!cols.some((c) => c.name === "direct_url")) {
+          this.controlDb.exec("ALTER TABLE machine_presence ADD COLUMN direct_url TEXT");
+        }
       }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
       if (existingVersion === 411) {
@@ -1687,21 +1695,31 @@ export class StatelessAgentGateway {
     nowMs: number;
     ttlMs?: number;
   }): { ticket: string; expiresAtMs: number } {
-    // B31 Fix: Sweep expired unconsumed one-time tickets and mint 128-bit CSPRNG random tokens!
-    for (const [k, grant] of this.redisWsTickets.entries()) {
-      if (input.nowMs > grant.expiresAtMs) {
-        this.redisWsTickets.delete(k);
-      }
-    }
     const ttlMs = input.ttlMs ?? PROTOCOL_LIMITS.WS_TICKET_TTL_MS;
     const entropyHex = randomBytes(16).toString("hex");
     const ticket = `wst_${++this.wsTicketSeq}_${entropyHex}`;
     // 票据不能比换取它的凭证活得更久。
     const expiresAtMs = Math.min(input.nowMs + ttlMs, input.principal.expiresAtMs);
-    this.redisWsTickets.set(ticket, {
-      principal: input.principal,
-      deviceId: input.deviceId,
-      expiresAtMs,
+    const scopesJson = JSON.stringify([...input.principal.scopes]);
+    this.store.writeTx(() => {
+      this.controlDb
+        .prepare("DELETE FROM ws_tickets WHERE expires_at_ms < ?")
+        .run(input.nowMs);
+      this.controlDb
+        .prepare(
+          `INSERT INTO ws_tickets (
+             ticket, account_id, verified_email, scopes_json, principal_expires_at_ms, device_id, expires_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          ticket,
+          input.principal.accountId,
+          input.principal.verifiedEmail ?? null,
+          scopesJson,
+          input.principal.expiresAtMs,
+          input.deviceId,
+          expiresAtMs,
+        );
     });
     return { ticket, expiresAtMs };
   }
@@ -1714,29 +1732,56 @@ export class StatelessAgentGateway {
     nowMs: number;
     onFrame: ConnectedDeviceSession["onFrame"];
   }): ConnectedDeviceSession {
-    const grant = this.redisWsTickets.get(input.ticket);
-    this.redisWsTickets.delete(input.ticket);
-    if (!grant) {
+    const row = this.store.writeTx(() => {
+      const found = this.controlDb
+        .prepare(
+          `SELECT account_id, verified_email, scopes_json, principal_expires_at_ms, device_id, expires_at_ms
+             FROM ws_tickets
+            WHERE ticket = ?`,
+        )
+        .get(input.ticket) as
+        | {
+            account_id: string;
+            verified_email: string | null;
+            scopes_json: string;
+            principal_expires_at_ms: number;
+            device_id: string;
+            expires_at_ms: number;
+          }
+        | undefined;
+      if (found) {
+        this.controlDb.prepare("DELETE FROM ws_tickets WHERE ticket = ?").run(input.ticket);
+      }
+      return found;
+    });
+    if (!row) {
       throw new ProtocolInvariantError(
         "WS_TICKET_INVALID_OR_REPLAYED",
         "401 Unauthorized: wsTicket missing or already consumed",
         false,
       );
     }
-    if (input.nowMs > grant.expiresAtMs) {
+    if (input.nowMs > Number(row.expires_at_ms)) {
       throw new ProtocolInvariantError(
         "WS_TICKET_EXPIRED",
         "401 Unauthorized: wsTicket expired (>10s)",
         false,
       );
     }
+    const scopes = new Set<ClientScope>(JSON.parse(row.scopes_json) as ClientScope[]);
+    const principal: ClientPrincipal = {
+      accountId: row.account_id,
+      verifiedEmail: row.verified_email ?? undefined,
+      scopes,
+      expiresAtMs: Number(row.principal_expires_at_ms),
+    };
     return this.connectDevice({
-      deviceId: grant.deviceId,
-      accountId: grant.principal.accountId,
+      deviceId: row.device_id,
+      accountId: principal.accountId,
       platform: input.platform,
       foreground: input.foreground ?? true,
       focusedKey: input.focusedKey ?? null,
-      authorization: grant.principal,
+      authorization: principal,
       onFrame: input.onFrame,
     });
   }
