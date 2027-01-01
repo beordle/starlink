@@ -183,6 +183,13 @@ export interface LiveGatewayServerHandle {
   readonly northboundOutputStatsForAccountForTest: (accountId: string) => readonly OutputRelayStats[];
   readonly debugSouthControlClients: () => ReadonlySet<WebSocket>;
   readonly debugSouthDataClients: () => ReadonlySet<WebSocket>;
+  readonly getActiveSouthControlHandleForTest: (agentId: string) => AgentConnectionHandle | null;
+  readonly callSouthControlRpcForTest: <T>(
+    agentId: string,
+    accountId: string | null,
+    method: Extract<SouthboundControlGatewayToHostFrame, { type: "SOUTH_RPC_REQ" }>["method"],
+    params: Record<string, unknown>,
+  ) => Promise<{ readonly hostEventLogId: string; readonly result: T }>;
   readonly close: () => Promise<void>;
 }
 
@@ -226,6 +233,8 @@ export async function startLiveGatewayServer(opts: {
     readonly hardStreamCutoffOffsetMs?: number;
     readonly totalGraceBudgetMs?: number;
   };
+  /** 仅供模型精化重放测试关闭 `SOUTH_HELLO` 后的自动派发，由驱动逐步调度真实网络派发。 */
+  readonly disableAutoDispatchForTest?: boolean;
   readonly platform?: PlatformLayer;
 }): Promise<LiveGatewayServerHandle> {
   const platform = opts.platform ?? platformLive;
@@ -630,6 +639,7 @@ export async function startLiveGatewayServer(opts: {
     }).pipe(Scope.provide(serverScope)),
   );
   const dispatchReady = (agentId: string): void => {
+    if (opts.disableAutoDispatchForTest) return;
     void runtime.runPromise(dispatcher.dispatchReady(agentId)).catch(() => {});
   };
 
@@ -1997,6 +2007,14 @@ export async function startLiveGatewayServer(opts: {
     },
     debugSouthControlClients: () => wssSouthControl.clients,
     debugSouthDataClients: () => wssSouthData.clients,
+    getActiveSouthControlHandleForTest: (agentId) => {
+      const session = controlSessions.get(agentId);
+      return session && session.handle.active && session.ws.readyState === session.ws.OPEN
+        ? session.handle
+        : null;
+    },
+    callSouthControlRpcForTest: (agentId, accountId, method, params) =>
+      runtime.runPromise(callRemoteHostRpc(agentId, accountId, method, params)),
     close: async () => {
       stopping.abort();
       await runtime.runPromise(Scope.close(serverScope, Exit.void));

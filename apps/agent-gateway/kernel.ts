@@ -1074,6 +1074,7 @@ export class StatelessAgentGateway {
   claimMailboxBatch(
     handle: AgentConnectionHandle,
     leaseMs: number,
+    onlyClientCommandId?: string,
   ): { readonly claim: MailboxClaim; readonly entries: readonly ClaimedMailboxEntry[] } {
     const nowMs = this.now();
     const { claim, claimedRows } = this.store.writeTx(() => {
@@ -1091,10 +1092,16 @@ export class StatelessAgentGateway {
         ) {
           continue;
         }
-        slots[lane] -= 1;
         const full = this.controlDb
           .prepare("SELECT * FROM mailbox_commands WHERE agent_id = ? AND mailbox_seq = ?")
           .get(handle.agentId, row.seq) as Record<string, unknown>;
+        if (
+          onlyClientCommandId !== undefined &&
+          String(full.client_command_id) !== onlyClientCommandId
+        ) {
+          continue;
+        }
+        slots[lane] -= 1;
         const claimRule = resolveMailboxTransitionRule("claim_open_batch", {
           fromStatus: row.status,
           offlineAllowed,

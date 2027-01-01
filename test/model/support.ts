@@ -127,9 +127,11 @@ export async function replayModel<W extends World, Spec>(
     /** 与 `World.view` 投影成同一形状再比较。 */
     readonly viewOfSpec: (state: Spec) => unknown;
     readonly maxSteps?: number;
+    readonly nTraces?: number;
   },
 ): Promise<void> {
   const { initPick = "scenario" } = opts;
+  const targetTraces = opts.nTraces ?? TRACES;
   const specPath = path.join(SPECS, opts.spec);
   let history: string[] = [];
   const performed = new Map<string, number>();
@@ -161,8 +163,8 @@ export async function replayModel<W extends World, Spec>(
       spec: specPath,
       backend: "rust",
       seed: process.env.QUINT_SEED ?? "0x5eed",
-      nTraces: TRACES,
-      maxSamples: TRACES,
+      nTraces: targetTraces,
+      maxSamples: targetTraces,
       maxSteps: opts.maxSteps ?? 50,
       step: "walk",
       driver,
@@ -171,7 +173,7 @@ export async function replayModel<W extends World, Spec>(
         isDeepStrictEqual,
       ),
     });
-    assert.equal(tracesReplayed, TRACES);
+    assert.equal(tracesReplayed, targetTraces);
   } catch (err) {
     t.diagnostic(`动作序列：\n${history.join("\n")}`);
     throw err;

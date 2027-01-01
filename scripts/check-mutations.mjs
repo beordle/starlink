@@ -149,6 +149,23 @@ const MUTATIONS = [
     expectedPattern: /violation|Invariant .* is violated/i,
     run: quintCmd((dir) => ["verify", path.join(dir, "cells.qnt"), "--backend", "tlc", "--init", "initExhaustive"]),
   },
+  {
+    id: "e2e-composition-unbound-exec",
+    description: "e2e_composition.qnt: 去掉未绑定机器拒绝守卫，确认 TLC 捕获 e2eNoExecutionWhenUnbound",
+    tier: "fast",
+    file: "specs/e2e_composition.qnt",
+    find: "} else if (not(s.machineBound)) {",
+    replace: "} else if (false) {",
+    expectedPattern: /violation|Invariant .* is violated/i,
+    run: quintCmd((dir) => [
+      "verify",
+      path.join(dir, "e2e_composition.qnt"),
+      "--backend",
+      "tlc",
+      "--init",
+      "initExhaustive",
+    ]),
+  },
 
   // ------------------------------------------------------------------ 2. 真实 TS 代码精化变异（test:model 必挂）
   {
@@ -230,6 +247,17 @@ const MUTATIONS = [
     replace: '// mutated: skip clearing packs on session end',
     expectedPattern: /AssertionError|not ok|Mismatch|diff|failed/i,
     run: nodeTestCmd(["test/model/deletion.test.ts"]),
+  },
+  {
+    id: "code-e2e-network-dr-guard",
+    description:
+      "host kernel/mailbox.ts: 去掉 turn.submit 跨 DR eventLogId 降级守卫，确认真实 HTTP/WSS 网络栈精化重放必拦截",
+    tier: "code",
+    file: "packages/agent-host-runtime/kernel/mailbox.ts",
+    find: "input.submittedEventLogId !== null && input.submittedEventLogId !== currentLogId;",
+    replace: "false;",
+    expectedPattern: /AssertionError|not ok|Mismatch|diff|failed/i,
+    run: nodeTestCmd(["test/model/e2e-network-refinement.test.ts"]),
   },
 
   // ------------------------------------------------------------------ 3. 任意规模 Lean/Veil 证明变异（夜间 --all）
@@ -440,6 +468,25 @@ const MUTATIONS = [
       "veil",
       "--proofs",
       path.join(dir, "proofs", "cells.lean"),
+    ]),
+  },
+  {
+    id: "e2e-composition-lean-unbound",
+    description: "e2e_composition.lean: 去掉未绑定机器检查确认任意规模 Lean 证明必报错",
+    tier: "lean",
+    file: "specs/e2e_composition.qnt",
+    find: "} else if (not(s.machineBound)) {",
+    replace: "} else if (false) {",
+    expectedPattern: /is not proved|are not proved/i,
+    run: quintCmd((dir) => [
+      "verify",
+      path.join(dir, "e2e_composition.qnt"),
+      "--main",
+      "e2eCompositionProtocol",
+      "--backend",
+      "veil",
+      "--proofs",
+      path.join(dir, "proofs", "e2e_composition.lean"),
     ]),
   },
 ];
