@@ -12,7 +12,8 @@
     "./tunnelRelay": "./tunnelRelay.ts",
     "./mailboxCipher": "./mailboxCipher.ts",
     "./southHandshake": "./southHandshake.ts",
-    "./agentRegistry": "./agentRegistry.ts"
+    "./agentRegistry": "./agentRegistry.ts",
+    "./agentEnrollment": "./agentEnrollment.ts"
   },
   "dependencies": {
     "@starlink/access-tokens": "*",

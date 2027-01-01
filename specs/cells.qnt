@@ -7,8 +7,12 @@
 /// 副本，而旧 Cell 可能还活着：它能继续受理、撤回，也能继续派发给还没见过新代次的宿主机。
 ///
 /// 只保留“提交”一种指令，互不排队；定序、停止与超时见 mailbox.qnt。未建模：指令超出时限、切换回原 Cell。
-module cells {
-  // ---------------------------------------------------------------- 类型
+module cellsProtocol {
+  // ---------------------------------------------------------------- 参数与类型
+
+  /// 每条指令归属哪个客户端。证明对任意指令与客户端集合成立，穷举只用文件末尾那一组。
+  const COMMANDS: str -> str
+  pure val CLIENTS: Set[str] = COMMANDS.keys().map(c => COMMANDS.get(c))
 
   /// status: "absent" | "pending" | "unconfirmed"（可能已派发）| "committed" | "cancelled"
   type Row = {
@@ -46,9 +50,6 @@ module cells {
     // 已答复用户“撤回成功”的指令。
     withdrawn: Set[str],
   }
-
-  pure val COMMANDS: str -> str = Map("c1" -> "phone", "c2" -> "web")
-  pure val CLIENTS = Set("phone", "web")
 
   pure val ABSENT: Row = { status: "absent", reconfirm: false }
 
@@ -301,4 +302,22 @@ module cells {
     // 撤回之后才被旧 Cell 恢复出来的，只会停在待确认。
     rowOf(s, s.owner, c).status == "cancelled" implies s.runs.get(c) == 0 or s.confirmed.contains(c),
   })
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 切流到新 Cell 后旧 Cell 终将只读封口，且所有进入待确认集合的指令在用户确认下终将清零。
+  temporal switchAndHeldEventuallySettle =
+    (ImportOldMailbox.weakFair(s) and UserConfirms.weakFair(s)) implies and {
+      (s.owner == "b" and s.cells.get("a").writable) leadsTo not(s.cells.get("a").writable),
+      (s.held != Set()) leadsTo (s.held == Set()),
+    }
+}
+
+module cells {
+  import cellsProtocol(COMMANDS = Map("c1" -> "phone", "c2" -> "web")).*
+}
+
+/// 活性检查专用单指令实例：保留完整的无损/有损切换与旧信箱封口、待确认指令清零路径，状态空间小、TLC 活性数秒收敛。
+module cellsLiveness {
+  import cellsProtocol(COMMANDS = Map("c1" -> "phone")).*
 }
