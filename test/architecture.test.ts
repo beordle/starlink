@@ -168,3 +168,57 @@ test("全网络边界禁止裸 JSON.parse，必须走 effect/Schema 严格解码
     );
   }
 });
+
+/** 已迁入 Effect 结构化并发的协议状态机：禁止回退到散落关闭标志位与手工定时器取消补丁。 */
+const STRUCTURED_CONCURRENCY_FILES: readonly {
+  readonly file: string;
+  readonly mustContain: readonly RegExp[];
+  readonly mustNotContain: readonly (readonly [RegExp, string])[];
+}[] = [
+  {
+    file: "apps/agent-gateway/southHandshake.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /Queue\.unbounded/, /Effect\.timeoutOption/],
+    mustNotContain: [
+      [/\bcancelTimeout\b/, "用 Effect.timeoutOption 替代手工 cancelTimeout"],
+      [/\brejectEarlyFrame\b/, "用 Scope 内早到帧纤程替代手工 ws.off 补丁"],
+    ],
+  },
+  {
+    file: "apps/machine-connector/index.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberHandle\.make/, /Queue\.unbounded/],
+    mustNotContain: [
+      [/\blet\s+closing\s*=/, "用 Scope.close 替代可变 closing 标志位"],
+      [/\bcancel(Reconnect|Timeout|Stable)\b/, "用 Effect.sleep/timeoutOption/forkScoped 替代手工取消函数"],
+    ],
+  },
+  {
+    file: "packages/agent-host-runtime/index.ts",
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberHandle\.make/, /Queue\.unbounded/],
+    mustNotContain: [
+      [/\blet\s+stopping\s*=/, "用 Deferred shutdownSignal + Scope.close 替代可变 stopping 标志位"],
+      [/\bcancelTimeout\b/, "用 Effect.timeoutOption 替代手工 cancelTimeout"],
+      [/\binFlightDataDial\b/, "用 dataDialLock Semaphore 替代手工 Promise 缓存"],
+    ],
+  },
+  {
+    file: "packages/agent-host-runtime/t3EffectAcpProvider.ts",
+    mustContain: [/FiberHandle\.make/, /FiberSet\.make/, /connectionLock/],
+    mustNotContain: [
+      [/\bconnectInFlight\b/, "用 connectionLock Semaphore 串行化建连，禁止手工 Promise 缓存"],
+    ],
+  },
+];
+
+test("已迁移状态机必须保持 Effect 结构化并发，禁止回退到手写回调标志位", () => {
+  for (const rule of STRUCTURED_CONCURRENCY_FILES) {
+    const code = fs
+      .readFileSync(path.join(ROOT, rule.file), "utf8")
+      .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+    for (const req of rule.mustContain) {
+      assert.match(code, req, `${rule.file} 缺少结构化并发原语 ${req}`);
+    }
+    for (const [banned, reason] of rule.mustNotContain) {
+      assert.doesNotMatch(code, banned, `${rule.file} 不得回退：${reason}`);
+    }
+  }
+});

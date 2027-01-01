@@ -94,7 +94,7 @@ const runOrCrash = (run: () => void): Effect.Effect<void> =>
 
 /** Effect 时钟的回调形式，供事件监听器一类不在 fiber 里运行的代码使用。 */
 export class Timers {
-  private readonly clock: Clock.Clock;
+  readonly clock: Clock.Clock;
 
   constructor(clock: Clock.Clock) {
     this.clock = clock;
