@@ -38,6 +38,7 @@ import { CloudAgents } from "./cloudAgents.ts";
 import { ControlStore } from "./controlStore.ts";
 import { MachineBindings } from "./machineBindings.ts";
 import { MachinePresence } from "./machinePresence.ts";
+import type { MailboxCipher, MailboxEnvelopeAad } from "./mailboxCipher.ts";
 import { MailboxReadiness, type OpenMailboxRow } from "./mailboxReadiness.ts";
 
 export interface ConnectedDeviceSession {
@@ -228,6 +229,7 @@ export class StatelessAgentGateway {
   private readonly activeApprovalAgentsByAccount = new Map<string, Set<string>>();
   private readonly now: () => number;
   private readonly laneSlots: MailboxLaneSlots;
+  private readonly mailboxCipher: MailboxCipher | null;
 
   constructor(
     controlDb: DatabaseSync,
@@ -235,18 +237,31 @@ export class StatelessAgentGateway {
       readonly now: () => number;
       readonly previousLeaseMs?: number;
       readonly laneSlots?: MailboxLaneSlots;
+      /** 规范 §6.5 信箱正文静态加密器；提供后 `command_json` 落盘只存密文信封。 */
+      readonly mailboxCipher?: MailboxCipher;
     },
   ) {
     this.controlDb = controlDb;
     this.store = new ControlStore(this.controlDb);
     this.now = opts.now;
     this.laneSlots = opts.laneSlots ?? DEFAULT_LANE_SLOTS;
+    this.mailboxCipher = opts.mailboxCipher ?? null;
     this.initControlSchema();
     this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts.previousLeaseMs });
     this.machineBindings = new MachineBindings(this.store, this.registry);
     this.machinePresence = new MachinePresence(this.store);
     this.mailbox = new MailboxReadiness(this.controlDb, this.machinePresence);
     this.cloudAgents = new CloudAgents(this.store, this.registry, this.mailbox);
+  }
+
+  private encodeStoredCommandJson(commandJson: string | null, aad: MailboxEnvelopeAad): string | null {
+    if (commandJson === null) return null;
+    return this.mailboxCipher ? this.mailboxCipher.encrypt(commandJson, aad) : commandJson;
+  }
+
+  private decodeStoredCommandJson(stored: string, aad: MailboxEnvelopeAad): MailboxCommand {
+    const plaintext = this.mailboxCipher ? this.mailboxCipher.decrypt(stored, aad) : stored;
+    return JSON.parse(plaintext) as MailboxCommand;
   }
 
   private initControlSchema(): void {
@@ -554,7 +569,11 @@ export class StatelessAgentGateway {
         targetRunIdOf(input.command),
         admitted.payloadSha256,
         input.submittedEventLogId,
-        row.commandJson,
+        this.encodeStoredCommandJson(row.commandJson, {
+          accountId: input.accountId,
+          agentId: input.agentId,
+          clientCommandId: input.clientCommandId,
+        }),
         row.status,
         row.claim?.claimId ?? null,
         row.claim?.connectionGeneration ?? null,
@@ -784,7 +803,11 @@ export class StatelessAgentGateway {
       status: r.status as "pending" | "claimed" | "rejected",
       rejectCode: r.reject_code === null ? null : String(r.reject_code),
       rejectMessage: r.reject_message === null ? null : String(r.reject_message),
-      command: JSON.parse(String(r.command_json)) as MailboxCommand,
+      command: this.decodeStoredCommandJson(String(r.command_json), {
+        accountId: String(r.account_id),
+        agentId: String(r.agent_id),
+        clientCommandId: String(r.client_command_id),
+      }),
     }));
   }
 
@@ -1120,7 +1143,13 @@ export class StatelessAgentGateway {
         commandExpiresAtMs: Number(r.command_expires_at_ms),
         payloadSha256: String(r.payload_sha256 ?? ""),
         command:
-          r.command_json === null ? null : (JSON.parse(String(r.command_json)) as MailboxCommand),
+          r.command_json === null
+            ? null
+            : this.decodeStoredCommandJson(String(r.command_json), {
+                accountId: String(r.account_id),
+                agentId: String(r.agent_id),
+                clientCommandId: String(r.client_command_id),
+              }),
       })),
     };
   }

@@ -44,7 +44,7 @@
 ### 可以直接开工
 
 1. ~~**让客户端 SDK 能在非 Node 宿主里运行。**~~ **核心解耦已完成**（不接 Expo，面向原生 App + QuickJS）：`@starlink/gateway-contracts` 与 `@starlink/gateway-client-runtime/core` 已零 `node:*` / `ws` / `Buffer` / `TextEncoder` 依赖，所有宿主能力（`ClientSqlite`、`ClientHttp`、`ClientWebSocket`、`ClientRandomId`）经 Effect `Context.Service` 注入，并由 `test/architecture.test.ts` 锁死；Node.js 适配集中在 `node.ts`。原生 App 侧按 `host.ts` 接上 QuickJS 宿主桥接即可。
-2. **信箱正文静态加密（规范 §6.5）。** 规范要求 `command_json` 加密后写库，现在是明文。排队只用路由列，已有测试（`T144`）证明加密不影响排队。要先定密钥从哪里来：单机部署可用配置文件里的主密钥，接口按 KMS 信封加密设计。
+2. ~~**信箱正文静态加密（规范 §6.5）。**~~ **已实现**（`apps/agent-gateway/mailboxCipher.ts`）：提供 KMS 兼容信封加密接口（`MailboxKekProvider` / `EnvelopeMailboxCipher`）与内置多版本 AES-256-GCM 密钥环（支持 `k1 -> k2` 零停机轮换、`--mailbox-key-file` 加载与 `(accountId, agentId, clientCommandId)` AAD 绑定），落盘密文不透明且不影响路由列排队（`T144`）。
 3. **部署用的文件。** 仓库里除了大脑镜像，没有别的服务的镜像、systemd 单元、反向代理示例和数据库备份脚本。需要：网关、编排方、元数据服务、节点程序各一份，以及三个 SQLite 库的备份与恢复步骤。元数据库丢失后大脑数据无法还原，备份它最要紧。
 4. **监控。** 现在各程序只往标准输出和标准错误写状态行，没有指标和告警。至少要能看到：节点失联、大脑连续启动失败、信箱积压、对象存储拒绝访问（大脑会停在启动途中不断重试，既不退出也不报告）。
 
@@ -84,7 +84,6 @@
 - 机器（`machine-connector`）的密钥不自动轮换；宿主机的会。
 - 私钥只存成 0600 文件，没有接系统钥匙串；配对没有二维码。
 - 机器不在 Linux 上时，用 `setsid` 脱离的后台命令在解绑后可能残留。
-- 网关摘流满 75 秒的强制切断（`advanceDrainClock`）没有接到实时网关。
 - `resolveRoute`、`LayeredGatewayAdmissionGate` 只有测试在用：它们属于多集群设计，还没有接入。
 - 访问令牌没有绑定设备密钥（DPoP）。
 - 节点与编排方共用对象存储的凭据，它本身有权删除对象。

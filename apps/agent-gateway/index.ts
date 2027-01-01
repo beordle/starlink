@@ -91,6 +91,7 @@ import {
 } from "./kernel.ts";
 import type { OrchestratorAuthenticator } from "./orchestratorAuth.ts";
 import { makeMailboxDispatcher } from "./mailboxDispatcher.ts";
+import type { MailboxCipher } from "./mailboxCipher.ts";
 import { makeEndpointProxy, type ForwardTunnel } from "./endpointProxy.ts";
 import { MachineHub, type MachineHello } from "./machineHub.ts";
 import { SourceRateLimiter } from "./sourceRateLimiter.ts";
@@ -208,6 +209,14 @@ export async function startLiveGatewayServer(opts: {
   readonly northboundOutputHighWaterBytes?: number;
   readonly northboundOutputMaxTotalBytes?: number;
   readonly northboundOutputMaxRunTailBytes?: number;
+  /** 规范 §6.5 信箱正文静态加密器；提供后 `mailbox_commands.command_json` 只存密文信封。 */
+  readonly mailboxCipher?: MailboxCipher;
+  /** 摘流阶段时长（默认 30s 通知 / 75s 强制切断 / 105s 总优雅宽限）。 */
+  readonly drainTimings?: {
+    readonly batchSignalWindowMs?: number;
+    readonly hardStreamCutoffOffsetMs?: number;
+    readonly totalGraceBudgetMs?: number;
+  };
   readonly platform?: PlatformLayer;
 }): Promise<LiveGatewayServerHandle> {
   const platform = opts.platform ?? platformLive;
@@ -229,10 +238,15 @@ export async function startLiveGatewayServer(opts: {
     propagationMs: CREDENTIAL_PROPAGATION_MS,
     leaseMs: AUTHORITY_LEASE_MS,
   };
-  const kernel = new StatelessAgentGateway(db, { previousLeaseMs: propagationMs + leaseMs, now: timers.now });
+  const kernel = new StatelessAgentGateway(db, {
+    previousLeaseMs: propagationMs + leaseMs,
+    now: timers.now,
+    mailboxCipher: opts.mailboxCipher,
+  });
   const directory = new MultiClusterDirectory();
   const securityGate = new ByomSecurityGate();
-  const podDrain = new PodDrainStateMachine();
+  const hardDrainCutoffOffsetMs = opts.drainTimings?.hardStreamCutoffOffsetMs ?? 75_000;
+  const podDrain = new PodDrainStateMachine(opts.drainTimings);
   const podMemoryBudget = new PodMemoryBudget();
 
   directory.renewGatewayProcessLease({
@@ -355,6 +369,34 @@ export async function startLiveGatewayServer(opts: {
     }
   });
 
+  let cancelDrainCutoff = (): void => {};
+  const enforceDrainCutoff = (cutoffNowMs: number): void => {
+    const step = podDrain.advanceDrainClock(cutoffNowMs);
+    if (step.phase !== "cutoff_75_90s") return;
+    const err = new ProtocolInvariantError(
+      "DRAIN_DEADLINE",
+      "Gateway drain deadline reached; reconnect to a healthy Pod",
+      true,
+    );
+    for (const session of [...controlSessions.values()]) {
+      dropControlSession(session, err);
+    }
+    for (const [agentId, sockets] of [...dataSocketsByAgent.entries()]) {
+      for (const [ws, binding] of [...sockets.entries()]) {
+        sockets.delete(ws);
+        binding.connection.abort(err);
+        closeSouthSocket(ws, err);
+      }
+      dataSocketsByAgent.delete(agentId);
+    }
+    for (const pool of forwardPoolsByAgent.values()) {
+      void runtime.runPromise(pool.shutdown()).catch(() => {});
+    }
+    for (const ws of wssNorthbound.clients) {
+      ws.close(1012, "DRAIN_DEADLINE");
+    }
+  };
+
   const initiatePodDrain: LiveGatewayServerHandle["initiatePodDrain"] = (nowMs = timers.now()) => {
     const res = podDrain.initiateDrain(nowMs);
     if (res.newlyEntered) {
@@ -390,6 +432,10 @@ export async function startLiveGatewayServer(opts: {
           );
         }
       }
+      // 满 hardDrainCutoffOffsetMs（默认 75 秒）自动推进摘流时钟并强制切断所有残余连接与在途流。
+      cancelDrainCutoff = timers.after(hardDrainCutoffOffsetMs, () => {
+        enforceDrainCutoff(nowMs + hardDrainCutoffOffsetMs);
+      });
     }
     return res;
   };
@@ -1818,6 +1864,7 @@ export async function startLiveGatewayServer(opts: {
     debugSouthDataClients: () => wssSouthData.clients,
     close: async () => {
       stopping.abort();
+      cancelDrainCutoff();
       stopRechecking();
       for (const ctrl of controlSessions.values()) ctrl.stopHeartbeat();
       for (const pool of forwardPoolsByAgent.values()) {
