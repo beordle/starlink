@@ -22,6 +22,12 @@ export interface MachineBinding extends MachineBindingView {
   readonly bindingId: string;
 }
 
+/** 这一对的绑定有增减或改动。改绑到另一台机器时，新旧两台各通知一次。 */
+export interface BindingChange {
+  readonly agentId: string;
+  readonly machineId: string;
+}
+
 interface BindingRow {
   readonly agent_id: string;
   readonly machine_id: string;
@@ -52,7 +58,7 @@ export class MachineBindings {
   private readonly store: ControlStore;
   private readonly db: DatabaseSync;
   private readonly registry: AgentRegistry;
-  private onAccessChanged: (machineId: string) => void = () => {};
+  private onChanged: (change: BindingChange) => void = () => {};
 
   constructor(store: ControlStore, registry: AgentRegistry) {
     this.store = store;
@@ -61,8 +67,8 @@ export class MachineBindings {
   }
 
   /** 提交之后通知；丢失的通知由定期复核补上。 */
-  setOnAccessChanged(listener: (machineId: string) => void): void {
-    this.onAccessChanged = listener;
+  setOnChanged(listener: (change: BindingChange) => void): void {
+    this.onChanged = listener;
   }
 
   /** 绑定或改绑。改绑后旧绑定立即作废，机器随之结束原来的执行进程；内容不变则什么也不做。 */
@@ -105,7 +111,7 @@ export class MachineBindings {
         .run(agentId, machineId, next.bindingId, workspaceDir, nowMs);
       return next;
     });
-    for (const id of affected) this.onAccessChanged(id);
+    for (const id of affected) this.onChanged({ agentId, machineId: id });
     return binding;
   }
 
@@ -117,10 +123,10 @@ export class MachineBindings {
   /** 删除一台 Agent 或一台机器的全部绑定。须在写事务内调用，提交后再调用返回的函数。 */
   removeAllInTx(registeredId: string): () => void {
     const removed = this.db
-      .prepare("DELETE FROM machine_bindings WHERE agent_id = ?1 OR machine_id = ?1 RETURNING machine_id")
-      .all(registeredId) as { machine_id: string }[];
+      .prepare("DELETE FROM machine_bindings WHERE agent_id = ?1 OR machine_id = ?1 RETURNING agent_id, machine_id")
+      .all(registeredId) as { agent_id: string; machine_id: string }[];
     return () => {
-      for (const id of new Set(removed.map((row) => row.machine_id))) this.onAccessChanged(id);
+      for (const row of removed) this.onChanged({ agentId: row.agent_id, machineId: row.machine_id });
     };
   }
 

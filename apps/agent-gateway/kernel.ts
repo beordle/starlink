@@ -34,8 +34,11 @@ import {
   type MailboxRoute,
 } from "@starlink/gateway-contracts";
 import { AgentRegistry } from "./agentRegistry.ts";
-import { MachineBindings } from "./machineBindings.ts";
+import { CloudAgents } from "./cloudAgents.ts";
 import { ControlStore } from "./controlStore.ts";
+import { MachineBindings } from "./machineBindings.ts";
+import { MachinePresence } from "./machinePresence.ts";
+import { MailboxReadiness, type OpenMailboxRow } from "./mailboxReadiness.ts";
 
 export interface ConnectedDeviceSession {
   readonly deviceId: string;
@@ -101,14 +104,6 @@ interface AdmittedCommand {
   readonly payloadSha256: string;
   readonly commandJson: string;
   readonly commandExpiresAtMs: number;
-}
-
-/** 信箱中尚未结清的一行，只含定序与租约所需的列。 */
-interface OpenMailboxRow extends MailboxRoute {
-  readonly status: "pending" | "claimed" | "dispatched_unconfirmed";
-  readonly connectionGeneration: number;
-  readonly authorityEpoch: number;
-  readonly leaseExpiresAtMs: number;
 }
 
 /** 租约是否仍归当前或更新的连接所有。旧连接的租约立即失效，不必等到期（T60）。 */
@@ -208,6 +203,9 @@ export class StatelessAgentGateway {
   private readonly store: ControlStore;
   readonly registry: AgentRegistry;
   readonly machineBindings: MachineBindings;
+  readonly machinePresence: MachinePresence;
+  readonly cloudAgents: CloudAgents;
+  private readonly mailbox: MailboxReadiness;
   private readonly activeAgentRoutes = new Map<string, AgentConnectionHandle>();
   private readonly deviceConnections = new Set<ConnectedDeviceSession>();
   private readonly registeredPushDevices = new Map<
@@ -246,6 +244,9 @@ export class StatelessAgentGateway {
     this.initControlSchema();
     this.registry = new AgentRegistry(this.store, { previousLeaseMs: opts?.previousLeaseMs });
     this.machineBindings = new MachineBindings(this.store, this.registry);
+    this.machinePresence = new MachinePresence(this.store);
+    this.mailbox = new MailboxReadiness(this.controlDb, this.machinePresence);
+    this.cloudAgents = new CloudAgents(this.store, this.registry, this.mailbox);
   }
 
   private initControlSchema(): void {
@@ -654,10 +655,19 @@ export class StatelessAgentGateway {
         commandKind: command.kind,
         targetRunId: targetRunIdOf(command),
       };
-      const open = this.openMailboxRows(handle.agentId);
-      const blocked = mailboxPredecessors(self, open).length > 0;
+      const open = this.mailbox.open(handle.agentId, admitted.rxNowMs);
+      const blocked = mailboxPredecessors(self, open.rows).length > 0;
+      const awaitsMachine = open.awaitsMachine({
+        ...self,
+        status: "pending",
+        commandExpiresAtMs: admitted.commandExpiresAtMs,
+      });
       const { offlineAllowed, lane } = COMMAND_POLICIES[command.kind];
-      if (blocked || freeSlots(this.laneSlots, open, claim, admitted.rxNowMs)[lane] === 0) {
+      if (
+        blocked ||
+        awaitsMachine ||
+        freeSlots(this.laneSlots, open.rows, claim, admitted.rxNowMs)[lane] === 0
+      ) {
         if (!offlineAllowed || this.hasUnstagedAttachment(input)) {
           throw blocked
             ? new ProtocolInvariantError(
@@ -665,11 +675,17 @@ export class StatelessAgentGateway {
                 `${command.kind} must wait for an earlier command in this conversation to settle`,
                 true,
               )
-            : new ProtocolInvariantError(
-                "MAILBOX_INFLIGHT_FULL",
-                `Too many ${lane} commands are in flight for this Agent`,
-                true,
-              );
+            : awaitsMachine
+              ? new ProtocolInvariantError(
+                  "MACHINE_OFFLINE",
+                  "The machine is offline, and local attachments cannot wait in the mailbox",
+                  true,
+                )
+              : new ProtocolInvariantError(
+                  "MAILBOX_INFLIGHT_FULL",
+                  `Too many ${lane} commands are in flight for this Agent`,
+                  true,
+                );
         }
         return {
           accepted: this.insertPending(input, admitted, mailboxSeq, "enqueue_online_blocked"),
@@ -722,29 +738,6 @@ export class StatelessAgentGateway {
       authorityEpoch: Number(authority_epoch),
       leaseExpiresAtMs: nowMs + leaseMs,
     };
-  }
-
-  /** 尚未结清的指令，按提交顺序。只读路由与租约列，不读正文。 */
-  private openMailboxRows(agentId: string): OpenMailboxRow[] {
-    const rows = this.controlDb
-      .prepare(
-        `SELECT mailbox_seq, conversation_id, command_kind, target_run_id, status,
-                claim_conn_gen, claim_authority_epoch, claim_expires_at_ms
-         FROM mailbox_commands
-         WHERE agent_id = ? AND status IN ('pending', 'claimed', 'dispatched_unconfirmed')
-         ORDER BY mailbox_seq ASC`,
-      )
-      .all(agentId) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      seq: Number(r.mailbox_seq),
-      conversationId: String(r.conversation_id),
-      commandKind: String(r.command_kind) as CommandKind,
-      targetRunId: r.target_run_id === null ? null : String(r.target_run_id),
-      status: String(r.status) as OpenMailboxRow["status"],
-      connectionGeneration: Number(r.claim_conn_gen ?? 0),
-      authorityEpoch: Number(r.claim_authority_epoch ?? 0),
-      leaseExpiresAtMs: Number(r.claim_expires_at_ms ?? 0),
-    }));
   }
 
   /** 必须在写事务内调用：别的副本随时可能接管这台 Agent，本进程的记忆不能作为依据。 */
@@ -1059,15 +1052,15 @@ export class StatelessAgentGateway {
     const { claim, claimedRows } = this.store.writeTx(() => {
       this.assertCurrentConnection(handle);
       const claim = this.newClaim(handle, nowMs, leaseMs);
-      const open = this.openMailboxRows(handle.agentId);
-      const slots = freeSlots(this.laneSlots, open, claim, nowMs);
+      const open = this.mailbox.open(handle.agentId, nowMs);
+      const slots = freeSlots(this.laneSlots, open.rows, claim, nowMs);
       const claimedRows: Record<string, unknown>[] = [];
-      for (const row of open) {
+      for (const row of open.rows) {
         const { lane, offlineAllowed } = COMMAND_POLICIES[row.commandKind];
         if (
           slots[lane] === 0 ||
           (row.status !== "pending" && isLeaseHeld(row, claim, nowMs)) ||
-          mailboxPredecessors(row, open).length > 0
+          !open.isReady(row)
         ) {
           continue;
         }

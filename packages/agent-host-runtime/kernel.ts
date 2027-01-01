@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { AGENT_HOST_SCHEMA_VERSION } from "@starlink/gateway-contracts/schema";
 import type { MailboxConsumeOutcome } from "@starlink/gateway-contracts";
-import { prepareHostDatabase } from "./hostIdentity.ts";
+import { prepareHostDatabaseInTx } from "./hostIdentity.ts";
 import {
   DEFAULT_PROVIDER_CAPABILITIES,
   PROTOCOL_LIMITS,
@@ -349,7 +349,7 @@ export class AgentHostRuntime {
           false,
         );
       }
-      prepareHostDatabase(this.db);
+      prepareHostDatabaseInTx(this.db);
 
       const existing = this.db
         .prepare("SELECT singleton_id FROM sync_state WHERE singleton_id = 1")
@@ -5244,6 +5244,26 @@ export class AgentHostRuntime {
         )
         .get() !== undefined
     );
+  }
+
+  /**
+   * 是否还有不必等用户就会继续的任务：已交给引擎或等待审批的、预留给接力的，以及排在未被暂停的队列里的。
+   * 云端大脑据此报告忙闲（规范 §6.7 第 5 点）；队列因故暂停时，要等用户确认，不需要大脑一直运行。
+   */
+  hasUnfinishedWork(): boolean {
+    const isActive = this.db
+      .prepare(
+        `SELECT 1 FROM run_attempts
+         WHERE status IN ('pending_dispatch', 'starting', 'running', 'waiting_interaction', 'cancelling')
+         UNION ALL
+         SELECT 1 FROM runs WHERE queue_state = 'awaiting_handoff' LIMIT 1`,
+      )
+      .get();
+    if (isActive) return true;
+    const queued = this.db
+      .prepare("SELECT DISTINCT conversation_id FROM runs WHERE queue_state = 'queued'")
+      .all() as { conversation_id: string }[];
+    return queued.some((row) => !this.isConversationQueueHeld(row.conversation_id));
   }
 
   /** `startTurns` 为假时不启动新任务，停止与审批照常派发。 */

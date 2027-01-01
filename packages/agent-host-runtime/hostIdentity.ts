@@ -18,8 +18,20 @@ export interface HostIdentity {
   readonly needsDisasterRecovery: boolean;
 }
 
-/** 建表并升级到当前结构。登记可能先于内核首次打开数据库，因此由两者共用；版本号由内核写入。 */
+/** 登记可能先于内核首次打开数据库。整个过程是一次提交：云端每次提交都要往返一次对象存储。 */
 export function prepareHostDatabase(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    prepareHostDatabaseInTx(db);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+/** 建表并升级到当前结构，由登记与内核共用；版本号由内核写入。须在写事务内调用。 */
+export function prepareHostDatabaseInTx(db: DatabaseSync): void {
   const { user_version: version } = db.prepare("PRAGMA user_version").get() as {
     user_version: number;
   };
