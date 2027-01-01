@@ -101,8 +101,8 @@ export class LaunchStore {
       }
       db.exec(SCHEMA_SQL);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-      // 编排方自己停机期间谁也没法同步，不能因此认定节点失联。
-      db.prepare("UPDATE nodes SET last_seen_ms = MAX(last_seen_ms, ?)").run(nowMs);
+      // 编排方自己停机或宿主机重启后单调时钟重新起算，为已知节点刷新起点，不误判失联。
+      db.prepare("UPDATE nodes SET last_seen_ms = ?").run(nowMs);
     });
   }
 
@@ -159,7 +159,7 @@ export class LaunchStore {
             .prepare("UPDATE launches SET state = 'stopping', stop_requested = 1 WHERE seq = ?")
             .run(launch.seq);
           changed = true;
-        } else if (!launch && demand === "must_run" && nowMs >= this.retryAtMs(agentId)) {
+        } else if (!launch && demand === "must_run" && nowMs >= this.retryAtMs(agentId, nowMs)) {
           starting.push(agentId);
         }
       }
@@ -200,7 +200,7 @@ export class LaunchStore {
   }
 
   /** 连续启动不成功时逐次加倍等待，避免坏掉的镜像或数据让节点空转。 */
-  private retryAtMs(agentId: string): number {
+  private retryAtMs(agentId: string, nowMs: number): number {
     const recent = this.db
       .prepare("SELECT * FROM launches WHERE agent_id = ? ORDER BY seq DESC LIMIT 10")
       .all(agentId) as unknown as LaunchRow[];
@@ -212,7 +212,10 @@ export class LaunchStore {
     );
     const failures = healthy === -1 ? recent.length : healthy;
     if (failures === 0) return 0;
-    return recent[0]!.ended_at_ms! + Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS);
+    const endedAt = recent[0]!.ended_at_ms!;
+    // 单调时钟跨机器重启归零时，历史时间戳可能大于当前单调时钟，直接放行重试。
+    if (endedAt > nowMs) return 0;
+    return endedAt + Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS);
   }
 
   // ---------------------------------------------------------------- 节点同步

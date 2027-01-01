@@ -93,7 +93,7 @@ export async function startSimulation(opts: SimulationOptions = {}) {
       NodeServices.layer,
       engineSpawnerLayer(view, timers),
       Layer.succeed(Network, view),
-      Layer.succeed(Clock.Clock, time.clock),
+      Layer.succeed(Clock.Clock, time.clockFor(name)),
       Layer.succeed(Random.Random, {
         nextDoubleUnsafe: random,
         nextIntUnsafe: () => Math.floor(random() * Number.MAX_SAFE_INTEGER),
@@ -303,12 +303,33 @@ export async function startSimulation(opts: SimulationOptions = {}) {
     });
     return { agentId, conversationId, runId };
   };
+  /** 在手机端提交停止指令；可与断网、NTP 跳变或并发任务交错。 */
+  const stop = (task: TaskRef): void => {
+    const sdk = phone.current;
+    if (!sdk) return;
+    void sdk
+      .submitMailboxCommand({
+        agentId: task.agentId,
+        clientCommandId: `stop-${task.runId}-${++requests}`,
+        command: {
+          kind: "turn.interrupt",
+          conversationId: task.conversationId,
+          runId: task.runId,
+          expectedRunAttemptId: null,
+          nowMs: time.nowMs,
+        },
+      })
+      .catch((err: unknown) =>
+        noticesOf("phone")({ code: "STOP_FAILED", message: String(err) }),
+      );
+  };
+
   /** 手机上看到的回复；还没有就是 `undefined`。 */
   const replyOnPhone = ({ agentId, conversationId, runId }: TaskRef) =>
     phone.current?.getTimelineItems(agentId, conversationId).find(({ itemId }) => itemId === `assistant-${runId}`)
       ?.payload;
 
-  const inject = makeFaultInjector({ timers, network, processes, nodes, vmia });
+  const inject = makeFaultInjector({ time, timers, network, processes, nodes, vmia });
 
   for (const process of [metadata, gateway, orchestrator, ...nodes, phone]) await process.start();
 
@@ -330,6 +351,7 @@ export async function startSimulation(opts: SimulationOptions = {}) {
     bind,
     removeAgent,
     submit,
+    stop,
     replyOnPhone,
     inject,
     close: async (): Promise<void> => {

@@ -3,6 +3,7 @@ import type { Timers } from "@starlink/platform";
 
 import type { SimulatedNetwork } from "./network.ts";
 import type { SimulatedProcess } from "./process.ts";
+import type { VirtualTime } from "./virtualTime.ts";
 import type { SimulatedVmia } from "./vmia.ts";
 
 type AnyProcess = SimulatedProcess<{ readonly close: () => Promise<void> }>;
@@ -12,15 +13,28 @@ export type Fault =
   | { readonly kind: "crash"; readonly target: string; readonly forMs: number }
   /** `isolate`：整台节点断网，上面的大脑也一样，但都还活着。 */
   | { readonly kind: "power_off" | "isolate"; readonly node: string; readonly forMs: number }
-  | { readonly kind: "partition" | "cut"; readonly between: readonly [string, string]; readonly forMs: number };
+  | {
+      readonly kind: "partition" | "cut" | "blackhole";
+      readonly between: readonly [string, string];
+      readonly forMs: number;
+    }
+  /** `ntp_jump`：单进程墙钟突然前跳或回拨 `deltaMs`，单调时钟不受影响。 */
+  | {
+      readonly kind: "ntp_jump";
+      readonly target: string;
+      readonly deltaMs: number;
+      readonly forMs: number;
+    };
 
 export const makeFaultInjector = ({
+  time,
   timers,
   network,
   processes,
   nodes,
   vmia,
 }: {
+  readonly time: VirtualTime;
   readonly timers: Timers;
   readonly network: SimulatedNetwork;
   readonly processes: ReadonlyMap<string, AnyProcess>;
@@ -67,13 +81,22 @@ export const makeFaultInjector = ({
         return;
       }
       case "cut":
-      case "partition": {
+      case "partition":
+      case "blackhole": {
         const [a, b] = fault.between.map(resolve);
         if (!a || !b) return;
         if (fault.kind === "cut") return network.cut(a, b);
-        const heal = network.partition(a, b);
+        const heal = fault.kind === "blackhole" ? network.blackhole(a, b) : network.partition(a, b);
         await timers.sleep(fault.forMs);
         heal();
+        return;
+      }
+      case "ntp_jump": {
+        const target = resolve(fault.target);
+        if (!target) return;
+        const restore = time.shiftWallClock(target, fault.deltaMs);
+        await timers.sleep(fault.forMs);
+        restore();
       }
     }
   };

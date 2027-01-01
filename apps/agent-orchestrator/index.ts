@@ -160,7 +160,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
       Effect.sync(() => new DatabaseSync(opts.dbPath)),
       (it) => Effect.sync(() => it.close()),
     );
-    const store = new LaunchStore(db, timers.now());
+    const store = new LaunchStore(db, timers.monotonic());
 
     // -------------------------------------------------------------- 计划
 
@@ -186,7 +186,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
     };
 
     const plan = Effect.sync(() => {
-      const nowMs = timers.now();
+      const nowMs = timers.monotonic();
       try {
         if (!store.plan({ demands: demands(), imageDigest: opts.imageDigest, nowMs })) return;
       } catch (err) {
@@ -251,7 +251,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
 
     const sync = (nodeId: string, request: NodeSyncRequest) =>
       Effect.gen(function* () {
-        if (store.accept(nodeId, request, timers.now())) yield* plan;
+        if (store.accept(nodeId, request, timers.monotonic())) yield* plan;
         const current = (): NodeSyncResponse => ({ brains: store.desired(nodeId, request.term) });
         const untilActionNeeded = Effect.gen(function* () {
           for (;;) {
@@ -262,7 +262,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
         });
         yield* Effect.timeoutOption(untilActionNeeded, NODE_SYNC_WAIT_MS);
         const response = current();
-        store.touchNode(nodeId, timers.now());
+        store.touchNode(nodeId, timers.monotonic());
         return response;
       });
 
@@ -326,7 +326,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
         if (token === null || !isNodeToken(opts.nodeSecret, nodeId, token)) {
           return Effect.fail(refuse("UNAUTHENTICATED", "Node token is invalid"));
         }
-        if (at[2] === "open") return Effect.sync(() => ({ term: store.openNode(nodeId, timers.now()) }));
+        if (at[2] === "open") return Effect.sync(() => ({ term: store.openNode(nodeId, timers.monotonic()) }));
         if (at[3] !== undefined) return secretsFor(nodeId, at[3]);
         return Effect.flatMap(readBody(req), (body) => sync(nodeId, parseSync(body)));
       });
