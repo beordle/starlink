@@ -6,7 +6,13 @@
 /// 声明“旧实例已终止”时必须属实（launch.qnt 以此为前提），以及停下来时大脑的有无与需要相符。
 ///
 /// 未建模：多台 Agent 之间的容量竞争；各种限期的长短（失联可以在任意时刻被认定）。
-module orchestrator {
+module orchestratorProtocol {
+  /// 证明对任何取值成立；重放与穷举的规模见文件末尾。
+  const NODES: Set[str]
+  const LAUNCHES: int
+  const FLIPS: int
+  const FAULTS: int
+
   // ---------------------------------------------------------------- 类型
 
   /// state: "none" | "assigned" | "running" | "stopping" | "ended"；proof: "" | "exited" | "node_lost"
@@ -36,6 +42,8 @@ module orchestrator {
     // 编排方最近一次从网关读到的 needed。
     known: bool,
     launches: int -> Launch,
+    // 下一次启动的编号。编号依次使用，用完就不再启动。
+    next: int,
     lost: Set[str],
     nodes: str -> Node,
     // 已声明过“可能仍在运行”、网关会等它们租约到期的启动。只用于陈述性质。
@@ -59,14 +67,13 @@ module orchestrator {
   /// 该停的停下；没有在运行的而又需要，就在一个联系得上的节点上启动。
   pure def plan(s: State, node: str): State = {
     val live = liveLaunches(s)
-    val unused = s.launches.keys().filter(l => s.launches.get(l).state == "none")
     if (not(s.known))
       { ...s, launches: s.launches.keys().mapBy(l =>
           if (live.contains(l)) { ...s.launches.get(l), state: "stopping" } else s.launches.get(l)) }
-    else if (live == Set() and unused != Set() and not(s.lost.contains(node))) {
-      val chosen = unused.fold(99, (a, b) => if (a < b) a else b)
-      { ...s, launches: s.launches.set(chosen, { ...NO_LAUNCH, state: "assigned", node: node }) }
-    }
+    else if (live == Set() and s.launches.keys().contains(s.next) and not(s.lost.contains(node)))
+      { ...s,
+        next: s.next + 1,
+        launches: s.launches.set(s.next, { ...NO_LAUNCH, state: "assigned", node: node }) }
     else s
   }
 
@@ -104,8 +111,9 @@ module orchestrator {
     needed: false,
     known: false,
     launches: 1.to(launches).mapBy(_ => NO_LAUNCH),
+    next: 1,
     lost: Set(),
-    nodes: Set("n1", "n2").mapBy(_ => {
+    nodes: NODES.mapBy(_ => {
       cgroups: 1.to(launches).mapBy(_ => "absent"),
       gone: Set(), opened: false, report: Set(), stray: Set(), desired: Set(),
     }),
@@ -115,8 +123,7 @@ module orchestrator {
     faults: faults,
   }
 
-  action init = s' = initialState(6, 6, 6)
-  action initExhaustive = s' = initialState(4, 2, 2)
+  action init = s' = initialState(LAUNCHES, FLIPS, FAULTS)
 
   action NeedChanges = all {
     s.flips > 0,
@@ -171,27 +178,23 @@ module orchestrator {
     all { s.nodes.get(n).opened, s' = sendReport(s, n) }
   }
 
-  pure def answer(s: State, n: str): State =
-    s.nodes.get(n).report.fold(s, (_, report) => {
-      val accepted = accept(s, n, report)
-      { ...accepted, nodes: accepted.nodes.setBy(n, node =>
-        { ...node, report: Set(), desired: Set(desiredOf(accepted, n)) }) }
-    })
+  pure def answer(s: State, n: str, report: Report): State = {
+    val accepted = accept(s, n, report)
+    { ...accepted, nodes: accepted.nodes.setBy(n, node =>
+      { ...node, report: Set(), desired: Set(desiredOf(accepted, n)) }) }
+  }
 
   action Answer = {
     nondet n = s.nodes.keys().oneOf()
-    all { s.nodes.get(n).report != Set(), s' = answer(s, n) }
+    nondet report = s.nodes.get(n).report.oneOf()
+    s' = answer(s, n, report)
   }
 
   action AnswerStray = {
     nondet n = s.nodes.keys().oneOf()
-    all {
-      s.nodes.get(n).stray != Set(),
-      s' = s.nodes.get(n).stray.fold(s, (_, report) => {
-        val accepted = accept(s, n, report)
-        { ...accepted, nodes: accepted.nodes.setBy(n, node => { ...node, stray: Set() }) }
-      }),
-    }
+    nondet report = s.nodes.get(n).stray.oneOf()
+    val accepted = accept(s, n, report)
+    s' = { ...accepted, nodes: accepted.nodes.setBy(n, node => { ...node, stray: Set() }) }
   }
 
   /// 节点照应有列表办：新的启动，该停的停；不在列表里的先停下，没有进程了再删掉。停止要确认进程都没了，这里当作一步。
@@ -210,13 +213,10 @@ module orchestrator {
       }) }
   }
 
-  pure def applyDesired(s: State, n: str): State =
-    s.nodes.get(n).desired.fold(s, (_, desired) =>
-      { ...s, nodes: s.nodes.set(n, apply(s.nodes.get(n), desired)) })
-
   action ApplyDesired = {
     nondet n = s.nodes.keys().oneOf()
-    all { s.nodes.get(n).desired != Set(), s' = applyDesired(s, n) }
+    nondet desired = s.nodes.get(n).desired.oneOf()
+    s' = { ...s, nodes: s.nodes.setBy(n, node => apply(node, desired)) }
   }
 
   pure def isAliveSomewhere(s: State, l: int): bool =
@@ -316,7 +316,10 @@ module orchestrator {
     s.launches.get(l).proof == "exited" implies not(isAliveSomewhere(s, l)))
 
   /// 一个节点同步完整一轮之后的样子。
-  pure def synced(s: State, n: str): State = applyDesired(answer(sendReport(s, n), n), n)
+  pure def synced(s: State, n: str): State = {
+    val answered = answer(sendReport(s, n), n, observed(s.nodes.get(n)))
+    { ...answered, nodes: answered.nodes.setBy(n, node => apply(node, desiredOf(answered, n))) }
+  }
 
   /// 再怎样同步、计划也不会有变化时，大脑的有无与需要相符；用完了编号的情形除外。
   invariant settlesAsNeeded = {
@@ -337,4 +340,10 @@ module orchestrator {
     val up = s.launches.keys().filter(l => isAliveSomewhere(s, l)).size()
     settled implies up == (if (s.needed) 1 else 0)
   }
+}
+
+module orchestrator {
+  import orchestratorProtocol(NODES = Set("n1", "n2"), LAUNCHES = 6, FLIPS = 6, FAULTS = 6).*
+
+  action initExhaustive = s' = initialState(4, 2, 2)
 }

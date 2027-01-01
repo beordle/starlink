@@ -48,6 +48,13 @@ interface World {
   readonly settle?: () => void | Promise<void>;
 }
 
+/** 每个模型只有一个状态变量 `s`；带参数的模型由末尾的模块导入，变量名前会多出模块名。 */
+const stateOf = <Spec>(raw: unknown): Spec => {
+  const found = Object.entries(raw as Record<string, Spec>).find(([name]) => /(^|::)s$/.test(name));
+  assert.ok(found, "模型没有状态变量 s");
+  return found[1];
+};
+
 /** 一个动作：参数名，以及它在真实实现上对应的操作。 */
 export interface ModelAction<W> {
   readonly picks: readonly string[];
@@ -105,7 +112,7 @@ export async function replayModel<W extends World, Spec>(
       step: "walk",
       driver,
       stateCheck: stateCheck(
-        (raw) => opts.viewOfSpec((raw as { readonly s: Spec }).s),
+        (raw) => opts.viewOfSpec(stateOf<Spec>(raw)),
         isDeepStrictEqual,
       ),
     });
