@@ -28,6 +28,7 @@ jobs:
           - test:probes -- --shard=3/3
           - test:model
           - verify:model
+          - test:linux
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -41,4 +42,10 @@ jobs:
         with:
           path: ~/.quint
           key: quint-${{ startsWith(matrix.script, 'verify') && 'verify' || 'run' }}-${{ hashFiles('package-lock.json') }}
-      - run: npm run ${{ matrix.script }}
+      - if: matrix.script != 'test:linux'
+        run: npm run ${{ matrix.script }}
+      # 节点程序要用到 cgroup、系统用户和防火墙
+      - if: matrix.script == 'test:linux'
+        run: |
+          command -v nft || sudo apt-get install -y nftables
+          sudo env "PATH=$PATH" npm run test:linux

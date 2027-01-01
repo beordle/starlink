@@ -148,7 +148,11 @@ if (launchGrantFile) {
   });
   currentDaemon = cloud.current;
   drain = cloud.drain;
-  close = cloud.close;
+  // 节点只发 SIGTERM，所以先排空；不能等太久，限期由节点掌握（规范 §6.7 第 6 点）。
+  close = async () => {
+    if (cloud.current()) await cloud.drain().catch(() => {});
+    await cloud.close();
+  };
 } else {
   const daemon = await startAgentHostDaemon(daemonOptions);
   reportReady(daemon);

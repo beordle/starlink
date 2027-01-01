@@ -1,0 +1,6 @@
+*
+!package.json
+!package-lock.json
+!packages
+!apps
+**/node_modules
