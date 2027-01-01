@@ -1,4 +1,5 @@
-# 每晚用随机种子探索新的交错。合并门禁（ci.yml）使用固定种子，不会因此随机变红。
+# 每晚用随机种子探索新的交错，并运行全量任意规模 Lean 证明变异门禁（防空壳）。
+# 合并门禁（ci.yml）使用固定种子与快速/代码变异，不会因此随机变红或拖慢常规 PR。
 # 失败日志里的 seed 与 path 可在本地重放，见 README“属性测试”。
 name: Property explore
 
@@ -25,3 +26,22 @@ jobs:
         env:
           FC_SEED: random
           FC_RUNS_FACTOR: "50"
+
+  lean-mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - id: quint
+        run: echo "version=$(node -p "require('@informalsystems/quint/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-verify:proofs-${{ steps.quint.outputs.version }}
+          restore-keys: quint-verify:proofs-
+      - run: npm run test:mutations -- --all

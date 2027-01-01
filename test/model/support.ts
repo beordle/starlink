@@ -4,6 +4,7 @@
  * 失败时按输出的 seed 重跑：QUINT_SEED=0x… npm run test:model
  */
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
@@ -31,6 +32,57 @@ import {
 
 const SPECS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../specs");
 const TRACES = Number(process.env.QUINT_TRACES ?? 400);
+
+/**
+ * 从 `.qnt` 源码提取 `action step = any { ... }` 递归展开后的全部原子动作名，
+ * 用于断言模型重放驱动没有漏掉规格动作，也没有永远走不到的死分支。
+ */
+export function extractSpecStepActions(specPath: string): readonly string[] {
+  const source = fs.readFileSync(specPath, "utf8");
+  const defs = new Map<string, readonly string[]>();
+  for (const match of source.matchAll(/action\s+([A-Za-z0-9_]+)\s*=\s*any\s*\{([\s\S]*?)\}/g)) {
+    const body = match[2]!
+      .replace(/\/\/[^\n]*/g, "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    defs.set(match[1]!, body);
+  }
+  const expand = (name: string, seen = new Set<string>()): string[] => {
+    if (seen.has(name)) return [];
+    seen.add(name);
+    const children = defs.get(name);
+    return children ? children.flatMap((child) => expand(child, seen)) : [name];
+  };
+  assert.ok(defs.has("step"), `${path.basename(specPath)} 缺少 action step = any { ... }`);
+  return [...new Set(expand("step"))];
+}
+
+/** 校验重放驱动覆盖了规格 `step` 的每一个核心动作，且每条动作在重放轨迹里都真实执行过。 */
+export function assertSpecStepCoverage(
+  t: TestContext,
+  specPath: string,
+  registeredActions: readonly string[],
+  performedCounts: ReadonlyMap<string, number>,
+  unmodeledActions: readonly string[] = [],
+): void {
+  const specActions = extractSpecStepActions(specPath);
+  const registered = new Set(registeredActions);
+  const unmodeled = new Set(unmodeledActions);
+  const missingInDriver = specActions.filter((name) => !registered.has(name) && !unmodeled.has(name));
+  assert.deepEqual(
+    missingInDriver,
+    [],
+    `${path.basename(specPath)} 的 step 动作未在重放驱动中注册`,
+  );
+  const neverHit = registeredActions.filter((name) => (performedCounts.get(name) ?? 0) === 0);
+  t.diagnostic(
+    `[${path.basename(specPath)}] 动作覆盖 (${registeredActions.length - neverHit.length}/${registeredActions.length})：${JSON.stringify(
+      Object.fromEntries([...performedCounts.entries()].sort(([a], [b]) => (a < b ? -1 : 1))),
+    )}`,
+  );
+  assert.deepEqual(neverHit, [], `${path.basename(specPath)} 有动作从未被重放到（可能存在死分支）`);
+}
 
 export const mapValues = <A, B>(
   entries: Iterable<readonly [string, A]>,
@@ -70,14 +122,17 @@ export async function replayModel<W extends World, Spec>(
     readonly initPick?: string;
     readonly boot: (scenario: any) => W | Promise<W>;
     readonly actions: Record<string, ModelAction<W>>;
+    /** 明确声明不参与此驱动重放的规格 step 动作（默认空，即必须全覆盖）。 */
+    readonly unmodeledActions?: readonly string[];
     /** 与 `World.view` 投影成同一形状再比较。 */
     readonly viewOfSpec: (state: Spec) => unknown;
     readonly maxSteps?: number;
   },
 ): Promise<void> {
   const { initPick = "scenario" } = opts;
+  const specPath = path.join(SPECS, opts.spec);
   let history: string[] = [];
-  const performed = new Set<string>();
+  const performed = new Map<string, number>();
   let world: W | null = null;
   const define = (
     picks: readonly string[],
@@ -93,7 +148,7 @@ export async function replayModel<W extends World, Spec>(
       ...mapValues(Object.entries(opts.actions), (action, name) =>
         define(action.picks, async (picks) => {
           history.push(`${name} ${JSON.stringify(picks, (_, v) => (typeof v === "bigint" ? Number(v) : v))}`);
-          performed.add(name);
+          performed.set(name, (performed.get(name) ?? 0) + 1);
           await action.run(world!, picks);
           await world!.settle?.();
         }),
@@ -103,7 +158,7 @@ export async function replayModel<W extends World, Spec>(
   });
   try {
     const { tracesReplayed } = await replay({
-      spec: path.join(SPECS, opts.spec),
+      spec: specPath,
       backend: "rust",
       seed: process.env.QUINT_SEED ?? "0x5eed",
       nTraces: TRACES,
@@ -123,10 +178,12 @@ export async function replayModel<W extends World, Spec>(
   } finally {
     await (world as W | null)?.close();
   }
-  assert.deepEqual(
-    Object.keys(opts.actions).filter((name) => !performed.has(name)),
-    [],
-    "有动作从未被重放到",
+  assertSpecStepCoverage(
+    t,
+    specPath,
+    Object.keys(opts.actions),
+    performed,
+    opts.unmodeledActions ?? [],
   );
 }
 

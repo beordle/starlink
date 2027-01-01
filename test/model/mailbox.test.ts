@@ -39,7 +39,7 @@ import {
 } from "@starlink/gateway-contracts";
 import { connectTestAgent, registerTestAgent } from "@starlink/gateway-testkit";
 
-import { stateOf } from "./support.ts";
+import { assertSpecStepCoverage, stateOf } from "./support.ts";
 
 const SPEC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../specs/mailbox.qnt");
 const TRACES = Number(process.env.QUINT_TRACES ?? 400);
@@ -668,11 +668,11 @@ test("模型生成的操作序列在真实实现上逐步得到相同的状态",
     throw err;
   });
   assert.equal(tracesReplayed, TRACES);
-  t.diagnostic(`各动作的重放次数：${JSON.stringify(Object.fromEntries(performed))}`);
-  assert.deepEqual(
-    Object.keys(ACTIONS).filter((name) => name !== "init" && !performed.has(name)),
-    [],
-    "有动作从未被重放到",
+  assertSpecStepCoverage(
+    t,
+    SPEC,
+    Object.keys(ACTIONS).filter((name) => name !== "init"),
+    performed,
   );
   await openWorld?.close();
 });
