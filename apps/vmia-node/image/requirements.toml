@@ -1,0 +1,12 @@
+# 大脑里只运行我们打包的程序（规范 §6.7 第 2 点）：命令一律发往机器，
+# 会在本地启动程序的功能全部关闭。这是系统级约束，用户配置与代码仓库里的配置都不能覆盖。
+mcp_servers = {}
+
+[features]
+hooks = false
+plugins = false
+apps = false
+computer_use = false
+browser_use = false
+in_app_browser = false
+skill_mcp_dependency_install = false

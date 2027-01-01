@@ -1,0 +1,11 @@
+#!/bin/sh
+# 大脑的入口，由 vmia-node 以 `/brain --gateway URL` 启动。
+# /data 随大脑迁移；/run/starlink 只在内存里，随这次启动消失。
+set -e
+umask 077
+export CODEX_HOME=/data/codex
+mkdir -p "$CODEX_HOME" /data/work
+exec node --no-warnings /app/packages/agent-host-runtime/bin.ts "$@" \
+  --db /data/host.sqlite --workspace /data/work \
+  --launch-grant-file /run/starlink/grant --key-file /run/starlink/key.json \
+  --exec-on machine --acp-cmd codex-acp --codex /usr/local/bin/codex-native

@@ -6,6 +6,7 @@
   "scripts": {
     "typecheck": "tsc -p ./tsconfig.json --noEmit",
     "test": "node --no-warnings --test ./test/*.test.ts",
+    "test:linux": "node --no-warnings --test ./test/linux/*.test.ts",
     "test:properties": "node --no-warnings --test ./test/*.property.test.ts",
     "test:probes": "node --no-warnings ./test/stage0-adversarial-probes.mjs --check",
     "pretest:model": "quint run specs/machines.qnt --backend rust --max-samples 1 --max-steps 1",
