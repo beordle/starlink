@@ -90,19 +90,42 @@ export const toProtocolError = (err: unknown): ProtocolInvariantError =>
         false,
       );
 
-/** Host 不可信：校验形状与头的内容，防止借原始升级响应注入额外的头。 */
+const MAX_RESPONSE_HEADERS = 128;
+const MAX_RESPONSE_HEAD_BYTES = 16 * 1024;
+
+/** Host 不可信：校验形状、大小上限与头的内容，防止借响应头耗尽内存或注入额外的头。 */
 function parseResponseHead(raw: unknown, upgrade: boolean): EndpointResponseHead {
   const { status, headers } = (raw ?? {}) as { status?: unknown; headers?: unknown };
   const valid =
     Number.isInteger(status) &&
     ((status as number) === 101 ? upgrade : (status as number) >= 200 && (status as number) <= 599) &&
     typeof headers === "object" &&
-    headers !== null;
+    headers !== null &&
+    !Array.isArray(headers);
   if (!valid) throw new ProtocolInvariantError("PROTOCOL_ERROR", "Malformed response head", false);
-  for (const [name, value] of Object.entries(headers as object)) {
-    http.validateHeaderName(name);
-    for (const item of Array.isArray(value) ? value : [value]) {
-      http.validateHeaderValue(name, item as string);
+  let headerCount = 0;
+  let totalBytes = 0;
+  for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+    try {
+      http.validateHeaderName(name);
+    } catch {
+      throw new ProtocolInvariantError("PROTOCOL_ERROR", "Invalid response header name", false);
+    }
+    const items = Array.isArray(value) ? value : [value];
+    for (const item of items) {
+      if (typeof item !== "string") {
+        throw new ProtocolInvariantError("PROTOCOL_ERROR", "Response header value must be string", false);
+      }
+      headerCount += 1;
+      totalBytes += Buffer.byteLength(name, "utf8") + Buffer.byteLength(item, "utf8") + 4;
+      if (headerCount > MAX_RESPONSE_HEADERS || totalBytes > MAX_RESPONSE_HEAD_BYTES) {
+        throw new ProtocolInvariantError("PROTOCOL_ERROR", "Response head exceeds size limits", false);
+      }
+      try {
+        http.validateHeaderValue(name, item);
+      } catch {
+        throw new ProtocolInvariantError("PROTOCOL_ERROR", "Invalid response header value", false);
+      }
     }
   }
   return {
@@ -205,7 +228,11 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
       return yield* waitForEnd((done) => pipeline(stream, socket, done));
     }
 
-    if (/text\/html|application\/xhtml\+xml/i.test(String(headers["content-type"]))) {
+    const rawContentType = headers["content-type"];
+    const contentType = Array.isArray(rawContentType)
+      ? rawContentType.join(", ")
+      : String(rawContentType ?? "");
+    if (/text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml/i.test(contentType)) {
       const { "x-frame-options": _, ...blocked } = SECURITY_HEADERS;
       res.writeHead(406, { ...blocked, "content-type": "text/plain; charset=utf-8" });
       res.end("HTML_REQUIRES_PREVIEW_ORIGIN");

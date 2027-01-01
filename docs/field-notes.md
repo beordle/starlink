@@ -38,6 +38,10 @@
 - 用 Effect `Queue` 接管 WebSocket 握手再交接给 `makeWebSocketTunnel` 时，紧随 `DATA_WELCOME` / `MACHINE_WELCOME` 同批到达的二进制流帧可能已被握手监听器先收入 `Queue`；交接后必须先 `Queue.clear` 并把残留事件原样 `ws.emit("message", data, isBinary)` 重放给新监听器，否则首条流会静默挂死。
 - `ws.terminate()` 中止尚处于 `CONNECTING` 状态的连接时会同步触发 `"error"` 事件（`WebSocket was closed before the connection was established`）；`acquireRelease` 清理函数绝不能在调用 `ws.terminate()` 之前就 `ws.off("error")`，必须保留空兜底直到 `"close"` 触发。
 - `test/machines.test.ts` 关闭云端大脑前若 `s.phone` 尚未完成后台 `syncAgent`，在途的 `sync.getDifference` 撞上刚下线的 `AGENT_OFFLINE` + `hasNewerThan` 会合法触发 `requestWake`；测试里断言 `needed === false` 前须先 `await s.phone.syncAgent(agentId)`。
+- `Effect.tryPromise((signal) => ...)` 只要回调形参长度 `>= 1`，Effect v4 就会在运行期构造 `new AbortController()`；真实 QuickJS 宿主没有 Web `AbortController`，因此在零 Node 核心代码（如 `packages/gateway-client-runtime/driver.ts`）中必须按 `typeof AbortController === "function"` 条件使用，避免在 QuickJS 里抛出 `ReferenceError`（由 `test/quickjs-client-e2e.test.ts` 首次捕获）。
+- Node.js `httpServer.on("upgrade", (req, socket, head) => ...)` 会摘除服务器自带的默认 socket 错误监听器；在网关摘流拒绝或并发半开关闭时，对端复位连接会触发未捕获 `ECONNRESET` 直接崩溃网关进程（由多 Pod DST 首次捕获）。`upgrade` 入口第一行必须先挂 `socket.on("error", () => {})`。
+- `packages/tunnel-forward/localEndpoint.ts` 在 `upgrade`/`response` 回调与内部 `work` 纤程唤醒之间若触发外部 `Fiber.interrupt`，已脱离的 socket 可能遗漏销毁；须由外层 `acquireRelease` 统一跟踪并销毁 `activeUpgradeSocket` 与 `activeResponse`（由 `test/effect-interruption-leak.test.ts` 首次捕获）。
+- 仓库 `.npmrc` 禁用了原生 postinstall 脚本（如原生 `esbuild` 二进制）；测试/工具链打包请使用纯 WASM 零安装脚本的 `esbuild-wasm` 与 `quickjs-emscripten`。
 
 ## 全 mock 世界
 
@@ -50,6 +54,9 @@
 ## Quint 与 Lean
 
 - `run` 和 `next` 不能作变量名；TLC 的 `or` 不短路；`foldl` 要传 lambda；带参数的 action 不能作 `verify` 的 `init`。
+- TLC 活性（temporal）公式中不允许在 `eventually` / `always` 内对含状态变量的子表达式做 `exists` / `forall` 动作级量词展开；需按有限常量集合（如 `AGENTS.forall(...)`）写顶层无状态遍历，或拆成显式状态谓词。
+- 为 `specs/recovery.qnt` 补齐 Lean 证明时发现真实分叉多灾备缺陷：两个旧快照分支各自触发 DR 后，若仅按单调游标判断会放行分叉恢复；已在 `packages/agent-host-runtime/kernel/mailbox.ts` 根治并固化 `test/recovery-branched-dr.test.ts`。
+- 代码侧精化变异（`scripts/check-mutations.mjs` 的 `tier: "code"`）必须在临时目录中把 `node_modules/@starlink/*` 符号链接重建指向临时副本，否则 Node 会解析回源仓库代码导致假阴性；接入该门禁时直接暴露并补齐了 `test/tunnel-forward.test.ts` 中 `OnDemandForwardPool.reap` 空闲复用竞态的测试盲区。
 - 状态数很容易爆炸：`mailbox` 的 `lanes` 场景保持 3 条指令，时间用“距今几拍、过久不区分”表示。
 - 新增不变量后要故意改坏模型，确认能报出反例。随机重放可能走不到罕见情形，修缺陷时另补单元测试。
 - 要证明的模型须写成带参数的模块，再为穷举实例化一个固定规模。
@@ -58,8 +65,11 @@
 - 访问不了 `release.lean-lang.org` 时，从 GitHub 的发布页下载 Lean，解压到 `~/.quint/veil/elan/toolchains/leanprover--lean4---v4.35.0`。
 - `@firfi/quint-connect` 是个人维护的库，锁定精确版本，只放在 `devDependencies`。
 
-## 隧道转发
+## 隧道转发与安全边界
 
 - 数据连接的空闲关闭只归网关的 `OnDemandForwardPool`。曾经两端各自计时，关闭与开流相撞就返回 502，不要在宿主机再加计时器。
 - 帧格式或头的含义变化时递增 `ENDPOINT_STREAM_PROTOCOL`，两端必须一致。
 - 每条流按 288 KiB 预留内存，单个网关约容 1,800 条并发流；每条隧道 64 条。
+- ACP 工作区文件沙箱检查绝不能用 `fs.existsSync` 向上找最近存在的祖先：`existsSync` 会跟随软链并对**悬空软链**（目标尚不存在）返回 `false`，导致写入时直接沿悬空软链在工作区外创建文件！必须用 `fs.lstatSync` 逐跳识别并展开符号链接，再配合逐级安全 `mkdir` 与 `O_NOFOLLOW` 打开文件（见 `packages/agent-host-runtime/t3EffectAcpProvider.ts` 与 `test/redteam-acp-symlink.test.ts`）。
+- 网关 `forwardableHeaders` 过滤 `Connection` 点名的逐跳头时必须对键名做大小写无关遍历（宿主机 JSON 响应头可能发大写 `Connection`），且 `parseResponseHead` 必须同时限制响应头条数（128）与总字节（16 KiB）并在主域拒绝 `image/svg+xml` / `text/xml` / `application/xml`。
+- 机器直连 `machineDirectOrigin` 除检查 `pathname`/`search`/`username` 外，还必须拒绝 `password`/`hash`、云元数据（`169.254.0.0/16`、`fd00:ec2::254`、`metadata.google.internal`）、IPv4 映射 IPv6（`::ffff:...`）、未指定地址（`0.0.0.0`、`[::]`）并在非回环网关上禁止回环；大脑侧 `engineEndpoint.ts` 拨号前须二次校验且绝不跟随 HTTP 3xx 跳转。

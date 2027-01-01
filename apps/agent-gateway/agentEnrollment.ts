@@ -31,6 +31,7 @@ const USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ";
 const USER_CODE_RANDOM_LENGTH = 8;
 const MAX_WRONG_CODES_PER_ACCOUNT = 5;
 const MAX_ENROLLMENTS_PER_SOURCE = 20;
+const DEFAULT_MAX_PENDING_ENROLLMENTS = 4_096;
 const MAX_LABEL_LENGTH = 100;
 
 const HOST_MODE = { agent: "local_hosted", machine: "machine" } as const;
@@ -45,7 +46,7 @@ interface Enrollment {
   readonly displayName: string;
   readonly platform: string;
   readonly sourceAddress: string;
-  readonly expiresAtMs: number;
+  readonly expiresAtMonoMs: number;
   approvedBy: { readonly accountId: string; readonly label: string } | null;
   activated: EnrolledAgent | null;
 }
@@ -78,6 +79,7 @@ export class EnrollmentService {
   private readonly cellRoutingChar: string;
   private readonly now: () => number;
   private readonly monotonic: () => MonotonicMs;
+  private readonly maxPendingEnrollments: number;
   private readonly byId = new Map<string, Enrollment>();
   private readonly byCode = new Map<string, Enrollment>();
   private readonly creations = new SourceRateLimiter({
@@ -95,11 +97,18 @@ export class EnrollmentService {
     readonly cellRoutingChar?: string;
     readonly now: () => number;
     readonly monotonic?: () => MonotonicMs;
+    readonly maxPendingEnrollments?: number;
   }) {
     this.registry = opts.registry;
     this.cellRoutingChar = opts.cellRoutingChar ?? "B";
     this.now = opts.now;
     this.monotonic = opts.monotonic ?? (() => asMonotonicMs(opts.now()));
+    this.maxPendingEnrollments = opts.maxPendingEnrollments ?? DEFAULT_MAX_PENDING_ENROLLMENTS;
+  }
+
+  pendingCount(): number {
+    this.sweep(this.monotonic());
+    return this.byId.size;
   }
 
   /** 调用方须已验证请求由该公钥对应的私钥签名。 */
@@ -112,10 +121,13 @@ export class EnrollmentService {
     readonly platform: unknown;
     readonly sourceAddress: string;
   }): EnrollmentCreated {
-    const nowMs = this.now();
-    this.sweep(nowMs);
-    if (!this.creations.tryAcquire(input.sourceAddress, this.monotonic())) {
+    const monoMs = this.monotonic();
+    this.sweep(monoMs);
+    if (!this.creations.tryAcquire(input.sourceAddress, monoMs)) {
       throw enrollmentError("TOO_MANY_REQUESTS", "Too many enrollments from this address", true);
+    }
+    if (this.byId.size >= this.maxPendingEnrollments) {
+      throw enrollmentError("TOO_MANY_REQUESTS", "Pending enrollment table is full", true);
     }
     if (input.agentId !== undefined) assertRoutingIdentifierBounds("agentId", input.agentId);
     let userCode: string;
@@ -135,7 +147,7 @@ export class EnrollmentService {
       displayName: displayText(input.displayName, "未命名设备"),
       platform: displayText(input.platform, "unknown"),
       sourceAddress: input.sourceAddress,
-      expiresAtMs: nowMs + ENROLLMENT_TTL_MS,
+      expiresAtMonoMs: monoMs + ENROLLMENT_TTL_MS,
       approvedBy: null,
       activated: null,
     };
@@ -220,13 +232,12 @@ export class EnrollmentService {
 
   private requireById(enrollmentId: string): Enrollment {
     const e = this.byId.get(enrollmentId);
-    if (!e || this.now() >= e.expiresAtMs) throw notFound();
+    if (!e || this.monotonic() >= e.expiresAtMonoMs) throw notFound();
     return e;
   }
 
   /** 已被别的账号批准的码与不存在的码给出同样的回答，并计入输错次数。 */
   private requireByCode(principal: ClientPrincipal, userCode: string): Enrollment {
-    const nowMs = this.now();
     const monoMs = this.monotonic();
     const { accountId } = principal;
     if (!this.wrongCodes.allows(accountId, monoMs)) {
@@ -235,7 +246,7 @@ export class EnrollmentService {
     const e = this.byCode.get(userCode.toUpperCase().replace(/[^A-Z]/g, ""));
     if (
       !e ||
-      nowMs >= e.expiresAtMs ||
+      monoMs >= e.expiresAtMonoMs ||
       e.activated !== null ||
       (e.approvedBy !== null && e.approvedBy.accountId !== accountId)
     ) {
@@ -245,9 +256,9 @@ export class EnrollmentService {
     return e;
   }
 
-  private sweep(nowMs: number): void {
+  private sweep(monoMs: number): void {
     for (const e of this.byId.values()) {
-      if (nowMs < e.expiresAtMs) break; // 按创建顺序排列，有效期相同。
+      if (monoMs < e.expiresAtMonoMs) break; // 按创建顺序排列，有效期相同。
       this.byId.delete(e.enrollmentId);
       this.byCode.delete(e.userCode);
     }

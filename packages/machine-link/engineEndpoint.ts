@@ -26,7 +26,9 @@ import {
   ProtocolInvariantError,
   forwardableHeaders,
   gatewayAudience,
+  isLoopbackOrigin,
   machineConnectPath,
+  machineDirectOrigin,
   type EndpointHeaders,
   type MachineTicketGrant,
 } from "@starlink/gateway-contracts";
@@ -116,16 +118,26 @@ export async function startEngineEndpoint(opts: {
         lastRoute = route;
       };
       if (directUrl) {
-        const directExit = yield* Effect.exit(dialAt(directUrl, DIRECT_CONNECT_TIMEOUT_MS));
-        if (directExit._tag === "Success") {
-          connected("direct");
-          return directExit.value;
+        let safeDirectOrigin: string | null = null;
+        try {
+          safeDirectOrigin = machineDirectOrigin(directUrl, {
+            allowLoopback: isLoopbackOrigin(relay),
+          });
+        } catch (err) {
+          directFailure = err instanceof Error ? err.message : String(err);
         }
-        if (Cause.hasInterruptsOnly(directExit.cause)) {
-          return yield* Effect.failCause(directExit.cause);
+        if (safeDirectOrigin !== null) {
+          const directExit = yield* Effect.exit(dialAt(safeDirectOrigin, DIRECT_CONNECT_TIMEOUT_MS));
+          if (directExit._tag === "Success") {
+            connected("direct");
+            return directExit.value;
+          }
+          if (Cause.hasInterruptsOnly(directExit.cause)) {
+            return yield* Effect.failCause(directExit.cause);
+          }
+          const err = Cause.squash(directExit.cause);
+          directFailure = err instanceof Error ? err.message : String(err);
         }
-        const err = Cause.squash(directExit.cause);
-        directFailure = err instanceof Error ? err.message : String(err);
       }
       const upgraded = yield* dialAt(relay, RESPONSE_TIMEOUT_MS);
       connected("relay");

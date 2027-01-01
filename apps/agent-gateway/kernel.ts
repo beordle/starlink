@@ -1325,10 +1325,18 @@ export class StatelessAgentGateway {
 
   private static normalizeSubpath(rawSubpath: string): string | null {
     const pathOnly = rawSubpath.split("?")[0] ?? rawSubpath;
+    if (/[\x00-\x1f\x7f]/.test(pathOnly)) return null;
     let decoded: string;
     try {
       decoded = decodeURIComponent(pathOnly);
     } catch {
+      return null;
+    }
+    // 拒绝控制字符、空字节、反斜杠以及双重编码的路径分隔符/点段/CRLF。
+    if (
+      /[\x00-\x1f\x7f\\]/.test(decoded) ||
+      /%(?:00|0d|0a|2e|2f|5c)/i.test(decoded)
+    ) {
       return null;
     }
     const segments = decoded.split("/");
@@ -1779,6 +1787,15 @@ export class StatelessAgentGateway {
     }
   }
 
+  private recordDispatchedPushId(pushId: string): void {
+    const MAX_PUSH_DEDUPE_ENTRIES = 50_000;
+    this.dispatchedPushDedupe.add(pushId);
+    if (this.dispatchedPushDedupe.size > MAX_PUSH_DEDUPE_ENTRIES) {
+      const oldest = this.dispatchedPushDedupe.values().next().value;
+      if (oldest !== undefined) this.dispatchedPushDedupe.delete(oldest);
+    }
+  }
+
   private evaluateAndDispatchPush(signal: PushSignal): void {
     if (this.dispatchedPushDedupe.has(signal.pushId)) return;
     const focusKey = `${signal.agentId}:${signal.conversationId}`;
@@ -1790,7 +1807,7 @@ export class StatelessAgentGateway {
       (d) => d.foreground && d.focusedKey === focusKey,
     );
     if (anyDeviceActivelyViewingConversation) {
-      this.dispatchedPushDedupe.add(signal.pushId);
+      this.recordDispatchedPushId(signal.pushId);
       return;
     }
 
@@ -1827,7 +1844,7 @@ export class StatelessAgentGateway {
         coalescedTitle,
       });
     }
-    this.dispatchedPushDedupe.add(signal.pushId);
+    this.recordDispatchedPushId(signal.pushId);
   }
 }
 

@@ -67,13 +67,21 @@ export function forwardableHeaders(
   headers: Readonly<Record<string, string | readonly string[] | undefined>>,
   keep: (name: string) => boolean,
 ): EndpointHeaders {
-  const named = String(headers["connection"] ?? "")
-    .split(",")
-    .map((token) => token.trim().toLowerCase());
+  const named = new Set<string>();
+  for (const [rawName, value] of Object.entries(headers)) {
+    if (rawName.toLowerCase() !== "connection" || value === undefined) continue;
+    const values = Array.isArray(value) ? value : [value];
+    for (const item of values) {
+      for (const token of String(item).split(",")) {
+        const clean = token.trim().toLowerCase();
+        if (clean.length > 0) named.add(clean);
+      }
+    }
+  }
   const kept: Record<string, string | readonly string[]> = {};
   for (const [rawName, value] of Object.entries(headers)) {
     const name = rawName.toLowerCase();
-    if (value === undefined || HOP_BY_HOP.has(name) || named.includes(name) || !keep(name)) continue;
+    if (value === undefined || HOP_BY_HOP.has(name) || named.has(name) || !keep(name)) continue;
     kept[name] = value;
   }
   return kept;

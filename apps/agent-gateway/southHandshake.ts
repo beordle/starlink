@@ -95,13 +95,16 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
     readonly helloType: Hello["type"];
     readonly audience: string;
     readonly timers: Timers;
+    readonly timeoutMs?: number;
     /** 边缘层选路用的提示；不作为身份依据，但必须与签名一致。 */
     readonly routedAgentId: string | null;
     readonly onAccepted: (identity: SouthIdentity, hello: Hello, nonce: string) => Promise<void> | void;
     readonly onRejected: (reason: string) => void;
+    readonly onSettled?: () => void;
   },
 ): Fiber.Fiber<void, never> {
   const nonce = randomBytes(32).toString("base64url");
+  const timeoutMs = opts.timeoutMs ?? HANDSHAKE_TIMEOUT_MS;
   const reject = (err: unknown): void => opts.onRejected(closeSouthSocket(ws, err));
 
   // 握手阶段在独立 Scope 内运行：离开 Scope 时自动摘除全部 WS 监听器并中止早到帧守卫，
@@ -133,7 +136,7 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
       });
 
       const firstEvent = yield* Queue.take(events).pipe(
-        Effect.timeoutOption(`${HANDSHAKE_TIMEOUT_MS} millis`),
+        Effect.timeoutOption(`${timeoutMs} millis`),
       );
       if (firstEvent._tag === "None") {
         ws.close(1008, "HANDSHAKE_TIMEOUT");
@@ -195,6 +198,7 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
     });
   }).pipe(
     Effect.catch((err) => Effect.sync(() => reject(err))),
+    Effect.ensuring(Effect.sync(() => opts.onSettled?.())),
     Effect.provideService(Clock.Clock, opts.timers.clock),
   );
 

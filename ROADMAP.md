@@ -1,22 +1,22 @@
 # 路线图
 
-更新于 2027-01-01，对应 `main` 的 PR 30。做完一项就改这里；为什么这样设计写在 [docs/decisions.md](docs/decisions.md)，不写在这里。
+更新于 2027-01-01，对应 `main` 的 PR 47。做完一项就改这里；为什么这样设计写在 [docs/decisions.md](docs/decisions.md)，不写在这里。
 
 ## 现在到哪了
 
-协议、网关、宿主机、机器端、云端编排的代码都已写完并合并，全 mock 世界里能走通整条链路。**从没有部署过**：真实的服务器、云存储、模型账号和手机 App 都没有接过。
+协议、网关、宿主机、机器端、云端编排的代码都已写完并合并，全 mock 世界、真实多进程双 Pod 与真实 QuickJS 运行时里均能走通整条链路。**从没有部署过**：真实的服务器、云存储、模型账号和手机 App 都没有接过。
 
 | 部分 | 状态 | 验证到什么程度 |
 | --- | --- | --- |
-| 信箱、会话排队、停止、审批、崩溃恢复 | 已实现 | 模型穷举，核心性质有 Lean 证明，模型序列在真实代码上重放，另有端到端测试 |
-| 宿主机配对、密钥握手、吊销 | 已实现 | 同上；App 里的配对界面没有做 |
-| 客户端 SDK：离线发件箱、断线重连、同步、审批 | 已实现，核心已零 Node 依赖（仅含 Node 适配，不接 Expo，面向 QuickJS） | 驱动与审批交错属性测试、`specs/client.qnt` 7 条安全不变量 Lean 任意规模证明、TLC 穷举（含活性）与真实代码重放；尚未嵌入真实原生 App / QuickJS 宿主 |
-| 大脑操作另一台机器，经网关中转 | 已实现 | `specs/machines.qnt` 4 条安全不变量 Lean 任意规模证明与 TLC 活性检查、真实代码重放；真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
-| 同上，直连 | 已实现 | 只用 Codex 替身测过 |
-| 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | `specs/launch.qnt` / `orchestrator.qnt` / `deletion.qnt` Lean 任意规模证明与 TLC 活性检查；真实 vmia 与 Codex、假模型、模拟对象存储手工跑通，2027-01-01 在最新代码上重跑通过，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
-| 隧道流式转发（大文件、SSE、WebSocket） | 已实现 | `specs/tunnel.qnt` 5 条安全不变量 Lean 任意规模证明、TLC 活性检查与真实代码重放（`test/model/tunnel.test.ts`）+ 自动测试；浏览器还不能直接打开 Agent 上的网页 |
+| 信箱、会话排队、停止、审批、崩溃恢复、升级、唤醒 | 已实现 | 全部 11 份已上线模型均已完成任意规模 Lean 证明（11/11）与 TLC 弱公平活性检查（11/11）；模型序列在真实代码上重放且断言 100% 动作覆盖（127/127），并配有真实 TS 代码变异门禁；另有多 Pod 双活 DST 与真多进程双 Pod 滚动摘流 / `SIGKILL` 恢复 E2E |
+| 宿主机配对、密钥握手、吊销、认证与抗 DoS 边界 | 已实现 | 同上；另有红队安全测试覆盖 JWT 算法混淆 / JWKS 响应炸弹与超时 / 未认证慢握手并发上限 / 配对码暴力枚举与配对表容量上限 / 恶意宿主机 `pts` 伪造与输出洪泛租户隔离；App 里的配对界面没有做 |
+| 客户端 SDK：离线发件箱、断线重连、同步、审批 | 已实现，核心已零 Node 依赖（仅含 Node 适配，不接 Expo，面向 QuickJS） | `specs/client.qnt` 7 条安全不变量 Lean 任意规模证明 + TLC 活性 + 真实代码重放；已打包并在真实 QuickJS WASM 引擎（`quickjs-emscripten`，零 Node 全局变量）里跑通离线入队、断网撤回、重连同步与在线审批 E2E（`test/quickjs-client-e2e.test.ts`）；尚未嵌入真实原生移动 App |
+| 大脑操作另一台机器，经网关中转 | 已实现 | `specs/machines.qnt` Lean 任意规模证明与 TLC 活性、真实代码重放、真实多进程 E2E；真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
+| 同上，直连 | 已实现 | 自动测试用 Codex 替身测过；已补齐 `directUrl` SSRF 防御（云元数据、IPv4 映射 IPv6、未指定地址、非回环生产禁回环与 302 跳转零跟随红队测试） |
+| 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | `specs/launch.qnt` / `orchestrator.qnt` / `deletion.qnt` / `wake.qnt` / `upgrade.qnt` / `recovery.qnt` 全部 Lean 任意规模证明与 TLC 活性；真实 vmia 与 Codex、假模型、模拟对象存储手工跑通，2027-01-01 在最新代码上重跑通过，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
+| 隧道流式转发（大文件、SSE、WebSocket）与 ACP 工作区沙箱 | 已实现 | `specs/tunnel.qnt` Lean 任意规模证明、TLC 活性与真实代码重放 + Effect 混沌中断零泄漏审计 + 红队测试（路径穿越/双重编码/反斜杠/CRLF/Hop-by-hop/超大响应头/SVG·XML 主域 XSS/Slowloris，以及 ACP 悬空软链与 `O_NOFOLLOW` TOCTOU 沙箱）；浏览器还不能直接打开 Agent 上的网页 |
 | 系统推送（APNs / FCM） | **只有判断逻辑** | 网关算出该推给谁后只存进内存数组，没有登记推送设备的接口，也没有发送 |
-| 多 Cell 切换（规范 §6.4） | 只有规范和模型 | 代码没有实现 |
+| 多 Cell 切换（规范 §6.4） | 只有规范和模型 | 代码没有实现（`specs/cells.qnt` 待多集群启用时再补任意规模 Lean 证明） |
 
 ## 等项目所有者提供
 

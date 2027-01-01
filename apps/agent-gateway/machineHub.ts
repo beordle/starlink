@@ -52,6 +52,7 @@ export class MachineHub {
   private readonly signer: MachineTicketSigner;
   private readonly memory: PodMemoryBudget;
   private readonly timers: Timers;
+  private readonly allowLoopbackDirect: () => boolean;
   private readonly sessions = new Map<string, MachineSession>();
 
   constructor(deps: {
@@ -63,6 +64,8 @@ export class MachineHub {
     readonly signer: MachineTicketSigner;
     readonly memory: PodMemoryBudget;
     readonly timers: Timers;
+    /** 仅当网关本身运行在本机回环调试地址时才允许直连指向回环。 */
+    readonly allowLoopbackDirect?: () => boolean;
   }) {
     this.registry = deps.registry;
     this.bindings = deps.bindings;
@@ -71,6 +74,7 @@ export class MachineHub {
     this.signer = deps.signer;
     this.memory = deps.memory;
     this.timers = deps.timers;
+    this.allowLoopbackDirect = deps.allowLoopbackDirect ?? (() => true);
     this.bindings.setOnChanged(({ agentId, machineId }) => {
       this.syncAccess(machineId);
       this.onAgentUnblocked(agentId);
@@ -83,7 +87,9 @@ export class MachineHub {
       throw interrupted("ENDPOINT_PROTOCOL_MISMATCH", "Machine and gateway must be upgraded together");
     }
     const directUrl =
-      hello.directUrl === undefined ? undefined : machineDirectOrigin(hello.directUrl);
+      hello.directUrl === undefined
+        ? undefined
+        : machineDirectOrigin(hello.directUrl, { allowLoopback: this.allowLoopbackDirect() });
     const machineId = identity.agentId;
     const { connectionGeneration } = this.registry.openConnection(identity);
     this.presence.keepOnline([{ machineId, connectionGeneration }], this.timers.now());
