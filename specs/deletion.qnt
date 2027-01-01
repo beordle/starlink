@@ -6,7 +6,11 @@
 /// 失联节点上的大脑可能一直活着，随时上传或提交。
 ///
 /// 没有重放测试；真实的各步与失败重试见 test/brain-data.test.ts。
-module deletion {
+module deletionProtocol {
+  /// 对象编号可能的取值，以及最多出几次故障。证明对任何取值成立，穷举只用文件末尾那一组。
+  const OBJECTS: Set[int]
+  const FAULTS: int
+
   type State = {
     // 网关
     revoked: bool,
@@ -26,14 +30,12 @@ module deletion {
     faults: int,
   }
 
-  pure val OBJECTS = Set(1, 2)
-
   var s: State
 
   action init = s' = {
     revoked: false, unbound: false, expired: false,
     known: { revoked: false, due: false }, recorded: false,
-    brain: "none", ended: false, committed: Set(), objects: Set(), consented: false, faults: 3,
+    brain: "none", ended: false, committed: Set(), objects: Set(), consented: false, faults: FAULTS,
   }
   action initExhaustive = init
 
@@ -114,4 +116,8 @@ module deletion {
 
   /// 结束的会话不会再有新版本，所以对象删掉之后没有东西引用它们。
   invariant endedStaysEnded = s.ended implies s.committed == Set()
+}
+
+module deletion {
+  import deletionProtocol(OBJECTS = Set(1, 2), FAULTS = 3).*
 }

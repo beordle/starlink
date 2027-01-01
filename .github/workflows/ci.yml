@@ -16,7 +16,8 @@ jobs:
   verify:
     name: ${{ matrix.script }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 第一次构建 Lean 的依赖约一刻钟，之后取自缓存。
+    timeout-minutes: ${{ matrix.script == 'verify:proofs' && 60 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +29,7 @@ jobs:
           - test:probes -- --shard=3/3
           - test:model
           - verify:model
+          - verify:proofs
           - test:linux
     steps:
       - uses: actions/checkout@v6
@@ -36,12 +38,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # Quint 首次使用时下载的模拟器与模型检查器
-      - if: contains(matrix.script, 'model')
+      # Quint 首次使用时下载的模拟器、模型检查器与 Lean
+      - if: contains(matrix.script, 'model') || contains(matrix.script, 'proofs')
         uses: actions/cache@v4
         with:
           path: ~/.quint
-          key: quint-${{ startsWith(matrix.script, 'verify') && 'verify' || 'run' }}-${{ hashFiles('package-lock.json') }}
+          key: quint-${{ startsWith(matrix.script, 'verify') && matrix.script || 'run' }}-${{ hashFiles('package-lock.json') }}
       - if: matrix.script != 'test:linux'
         run: npm run ${{ matrix.script }}
       # 节点程序要用到 cgroup、系统用户和防火墙

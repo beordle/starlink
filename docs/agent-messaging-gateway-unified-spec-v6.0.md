@@ -1346,7 +1346,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
 4. **超期指令同样严格走两阶段 `claim → Agent 落盘回执 → Gateway 置 NULL`（`T39`、`T44`、`T52`）**：对 `command_expires_at_ms < gatewayClaimNowMs` 的超期指令，网关在 `claimBatch` 中同样分配 `claimId` 租约下发并标记 `ttlExpiredAtGateway: true`，**绝不在网关事务内跨网查 Agent 或提前抹掉 `command_json = NULL`**；Agent 本地先查 `command_receipts`（若此前曾执行成功仅丢 ACK 则回 `committed`，否则在本地 `EventSink` 落盘 `MAILBOX_COMMAND_TTL_EXPIRED` 提示后回 `expired`），网关收到合法 `claimId` 结算 ACK 后才原子置 `command_json = NULL`——即使中途断网重连也绝不丢失过期提示。
 5. **拒绝绝不静默吞单（`T20`）**：Agent 消费已领指令若遇到业务拒绝（如 `expectedRunAttemptId` 已切换或已结束，或目标任务已被撤回、过期而从未到达），目标会话仍存在则在本地 `EventSink` 追加 `command_rejected_notice` 未读提示项后置 `status = 'committed', command_json = NULL`；目标会话不存在或已删则先写入关闭回执，再置信箱行 `status = 'rejected'`（保留 48h 推回客户端标红提示）。先封口是因为会话可能随后才建立，此时旧连接上迟到的同一请求不得再执行。
 
-6. **可执行模型**：协议规则由 `specs/` 下的 Quint 模型描述，改动规则时先改模型。CI 做两件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查下列性质；`npm run test:model` 把模型生成的操作序列重放到真实实现上，逐步比对状态。
+6. **可执行模型**：协议规则由 `specs/` 下的 Quint 模型描述，改动规则时先改模型。CI 做三件事：`npm run verify:model` 在小规模场景里穷举所有交错，检查下列性质；`npm run verify:proofs` 检查其中一部分性质的证明；`npm run test:model` 把模型生成的操作序列重放到真实实现上，逐步比对状态。
 
    | 模型 | 范围 | 主要性质 | 重放 |
    | --- | --- | --- | --- |
@@ -1361,6 +1361,12 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    | `orchestrator.qnt` | 编排方与节点怎样启停大脑（§6.7 第 6 点） | 声明“旧实例已终止”时必属实；每台 Agent 至多一条未结束的启动；安定下来时大脑的有无与需要相符 | 是 |
    | `deletion.qnt` | 解绑满期限后删除大脑数据（§6.7 第 7 点） | 用户没有解绑或没满期限，数据必定还在；会话还能打开时，它引用的对象一个不少 | 否（各步由 `test/brain-data.test.ts` 检查） |
    | `cells.qnt` | Cell 切换与补投（§6.4） | 不重复执行；撤回过的任务不复活 | 否（代码未实现） |
+
+   **证明与穷举的区别。** 穷举只说明那几组规模里没有反例。下列性质另有 Lean 证明（`specs/proofs/`），对任意多个节点、启动、对象、故障和步数都成立，且只依赖 Lean 自带的三条标准公理：
+   - `deletion.qnt` 的全部性质；
+   - `orchestrator.qnt` 的“声明旧实例已终止时必属实”“至多一条未结束的启动”“记为已退出的启动确已没有进程，也不会再有”。“安定下来时与需要相符”仍只有穷举。
+
+   证明的对象就是同一份模型，不另写一份；模型与代码是否一致仍由重放检查，证明不覆盖这一点。其余模型只有穷举。
 
    客户端以同一 ID 重发（§7.4）在模型里是任何时候都可能发生、且不改变任何状态的动作；发件箱自身的断网、撤回与重启由 `test/client-outbox.property.test.ts` 随机交错覆盖。
 
