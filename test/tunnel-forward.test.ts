@@ -218,6 +218,36 @@ describe("Starlink-Forward Fault-Injection & Live Reverse-Tunnel Verification (V
     );
   });
 
+  it("隧道池：闲置计时期间若有新流复用，到原定闲置点绝不误关活跃隧道", async () => {
+    let closed = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const pool = new OnDemandForwardPool<{ readonly id: number }>({
+          backoff: new TunnelBackoffController({ rng: () => 0.5 }),
+          idleBaseMs: 60_000,
+          rng: () => 0.5,
+          dial: (id) => Effect.acquireRelease(Effect.succeed({ id }), () => Effect.sync(() => (closed += 1))),
+        });
+        // 第一条流结束，武装 60s 闲置回收纤程。
+        yield* Effect.scoped(pool.acquireStream({ budgetMs: 1_000 }));
+        yield* TestClock.adjust("10 seconds");
+        assert.equal(closed, 0);
+        // 第 10s 新流复用同一条隧道并持续 70s（跨过原定第 60s 闲置点）。
+        const secondScope = yield* Scope.make();
+        yield* pool.acquireStream({ budgetMs: 1_000 }).pipe(Scope.provide(secondScope));
+        yield* TestClock.adjust("70 seconds");
+        assert.equal(closed, 0, "新流活跃期间原定闲置回收纤程不得误关隧道");
+        assert.equal(pool.snapshot.activeStreams, 1);
+        // 关闭第二条流后重新计时 60s，到期才应关闭。
+        yield* Scope.close(secondScope, Exit.void);
+        yield* TestClock.adjust("59 seconds");
+        assert.equal(closed, 0);
+        yield* TestClock.adjust("1 seconds");
+        assert.equal(closed, 1);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
   it("VF2: 50,000-worker fleet reconnect storm N/R smoothing, 60s+2-Pong backoff reset rule, and 429/503 admission buckets", () => {
     // 1. 50,000 disconnected workers vs sustainable 1,000/s -> first-wave window = 50,000ms:
     const disconnected = 50_000;
