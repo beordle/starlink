@@ -1,5 +1,5 @@
 /**
- * 宿主机对信箱指令的处理：拒绝必须是终局，停止要认准时间线，无人接力的预约到期自行放弃。
+ * 宿主机对信箱指令的处理：拒绝必须是终局，停止要认准时间线，配额失败不阻塞队列，以及 411→412 迁移。
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -7,13 +7,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 
-import { startLiveGatewayServer } from "@starlink/agent-gateway";
-import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { AgentHostRuntime } from "@starlink/agent-host-runtime";
-import { PROTOCOL_LIMITS, type MailboxCommand } from "@starlink/gateway-contracts";
-import { createTestIdentityProvider, startEnrolledHost } from "@starlink/gateway-testkit";
+import { type MailboxCommand } from "@starlink/gateway-contracts";
 
 const ACCOUNT = "acc-1";
 
@@ -113,62 +109,160 @@ test("T169：灾备恢复后，从未同步过的客户端也能停掉自己刚�
   assert.equal(host.stepEffectWorker(undefined, 1_000), null);
 });
 
-test("T175：无人接力的预约到期后，运行中的宿主机自行放弃，并启动后面排队的任务", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-handoff-"));
+test("T175：配额耗尽（usage_limit）直接失败并立即启动后面排队的任务", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-usage-limit-"));
   const dbPath = path.join(dir, "host.sqlite");
-  const started: { readonly runId: string; readonly atMs: number }[] = [];
+  const started: string[] = [];
   const provider = {
-    startTurn: ({ runId }: { runId: string }) => void started.push({ runId, atMs: Date.now() }),
+    startTurn: ({ runId }: { runId: string }) => void started.push(runId),
     interruptTurn: () => {},
     applyDecision: () => {},
     abortStartingTurn: () => ({ outcome: "terminated" as const }),
     inspectTurnAfterCrash: () => ({ status: "unknown" as const }),
   };
   const db = new DatabaseSync(dbPath);
-  const before = new AgentHostRuntime({
+  const host = new AgentHostRuntime({
     agentId: "ag-1",
     accountId: ACCOUNT,
     db,
     provider,
     defaultProviderInstanceId: "inst_acp_local",
   });
-  // 再过 1 秒就满 30 分钟，留给宿主机启动。启动更慢时下面的断言仍然成立。
-  const expiresAtMs = Date.now() + 1_000;
-  const nowMs = expiresAtMs - PROTOCOL_LIMITS.HANDOFF_RESERVATION_TTL_MS;
+  const nowMs = Date.now();
   const by = (commandId: string) => ({ principalId: ACCOUNT, commandId, conversationId: "cv", nowMs });
-  before.createConversation({ ...by("create"), title: "cv" });
-  for (const runId of ["r1", "r2"]) {
-    before.submitTurn({ ...by(runId), runId, userItemId: `u-${runId}`, assistantItemId: `a-${runId}`, promptText: "hi" });
-  }
-  const { runAttemptId } = before.stepEffectWorker(undefined, nowMs)!;
-  before.reportFromProviderIfRunCurrent({
-    reportId: "quota",
-    conversationId: "cv",
-    runId: "r1",
-    runAttemptId,
-    mutation: { kind: "turn_finished", outcome: "failed", failureReason: "usage_limit", textPreview: "" },
-    nowMs,
-  });
-  db.close();
-
-  const gateway = await startLiveGatewayServer({
-    clientAuthenticator: makeJwtClientAuthenticator(await createTestIdentityProvider()),
-  });
-  const host = await startEnrolledHost(gateway, {
-    agentId: "ag-1",
-    accountId: ACCOUNT,
-    dbPath,
-    workspaceDir: dir,
-    customProvider: provider,
-  });
   try {
-    const deadline = Date.now() + 5_000;
-    while (started.length < 2 && Date.now() < deadline) await sleep(20);
-    assert.deepEqual(started.map(({ runId }) => runId), ["r1", "r2"]);
-    assert.ok(started[1]!.atMs >= expiresAtMs, "预约到期之前不得启动后面的任务");
+    host.createConversation({ ...by("create"), title: "cv" });
+    for (const runId of ["r1", "r2"]) {
+      host.submitTurn({ ...by(runId), runId, userItemId: `u-${runId}`, assistantItemId: `a-${runId}`, promptText: "hi" });
+    }
+    const first = host.stepEffectWorker(undefined, nowMs)!;
+    assert.deepEqual(started, ["r1"]);
+    host.reportFromProviderIfRunCurrent({
+      reportId: "quota",
+      conversationId: "cv",
+      runId: "r1",
+      runAttemptId: first.runAttemptId,
+      mutation: { kind: "turn_finished", outcome: "failed", failureReason: "usage_limit", textPreview: "" },
+      nowMs: nowMs + 10,
+    });
+    assert.equal(host.getRunStatus("r1"), "failed");
+    assert.equal(host.isConversationQueueHeld("cv"), false);
+    const second = host.stepEffectWorker(undefined, nowMs + 20);
+    assert.ok(second, "r1 失败后应立即提升并派发 r2");
+    assert.deepEqual(started, ["r1", "r2"]);
   } finally {
-    await host.close();
-    await gateway.close();
+    db.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Host SQLite 411 -> 412 迁移：移除 handoff 列并将遗留 awaiting_handoff 落回 delegated/failed", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    // 构造旧版 411 表结构与一条 awaiting_handoff 记录
+    db.exec(`
+      CREATE TABLE sync_state (
+        singleton_id               INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        event_log_id               TEXT NOT NULL,
+        log_rotation_count         INTEGER NOT NULL DEFAULT 0,
+        min_fenced_authority_epoch INTEGER NOT NULL DEFAULT 0,
+        disaster_recovery_hold     INTEGER NOT NULL DEFAULT 0,
+        receipt_history_floor_ms   INTEGER NOT NULL DEFAULT 0,
+        last_pts                   INTEGER NOT NULL,
+        min_retained_pts           INTEGER NOT NULL,
+        published_pts              INTEGER NOT NULL
+      );
+      CREATE TABLE host_identity (
+        singleton_id           INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        agent_id               TEXT NOT NULL,
+        account_id             TEXT NOT NULL,
+        needs_disaster_recovery INTEGER NOT NULL DEFAULT 0,
+        host_mode              TEXT NOT NULL DEFAULT 'local_hosted'
+      );
+      CREATE TABLE provider_instances (
+        provider_instance_id TEXT PRIMARY KEY,
+        provider_kind        TEXT NOT NULL,
+        capabilities_json    TEXT NOT NULL
+      );
+      CREATE TABLE runs (
+        run_id                       TEXT PRIMARY KEY,
+        conversation_id              TEXT NOT NULL,
+        ordinal                      INTEGER NOT NULL,
+        queue_state                  TEXT NOT NULL,
+        latest_attempt_id            TEXT,
+        handoff_generation           INTEGER NOT NULL DEFAULT 0,
+        handoff_reserved_attempt_id  TEXT,
+        handoff_expires_at_ms        INTEGER,
+        crash_recovery_count         INTEGER NOT NULL DEFAULT 0,
+        held_incident_resolved_at_ms INTEGER,
+        prompt_text                  TEXT NOT NULL,
+        assistant_item_id            TEXT NOT NULL,
+        created_at_ms                INTEGER NOT NULL,
+        UNIQUE (conversation_id, ordinal)
+      );
+      CREATE TABLE run_attempts (
+        attempt_id                   TEXT PRIMARY KEY,
+        run_id                       TEXT NOT NULL,
+        attempt_no                   INTEGER NOT NULL,
+        provider_instance_id         TEXT NOT NULL,
+        provider_kind                TEXT NOT NULL,
+        native_thread_ref            TEXT NOT NULL,
+        execution_key                TEXT NOT NULL UNIQUE,
+        status                       TEXT NOT NULL,
+        failure_reason               TEXT,
+        side_effect_may_have_started INTEGER NOT NULL DEFAULT 0,
+        provider_turn_started        INTEGER NOT NULL DEFAULT 0,
+        stop_requested_at_ms         INTEGER,
+        pending_interrupt            INTEGER NOT NULL DEFAULT 0,
+        pending_interrupt_at_ms      INTEGER,
+        reconciling_marked           INTEGER NOT NULL DEFAULT 0,
+        reconciliation_attempt_count INTEGER NOT NULL DEFAULT 0,
+        incident_resolved_at_ms      INTEGER,
+        created_at_ms                INTEGER NOT NULL,
+        settled_at_ms                INTEGER
+      );
+      INSERT INTO sync_state (singleton_id, event_log_id, last_pts, min_retained_pts, published_pts)
+      VALUES (1, 'elog-old', 1, 1, 1);
+      INSERT INTO runs (
+        run_id, conversation_id, ordinal, queue_state, latest_attempt_id,
+        handoff_generation, handoff_reserved_attempt_id, handoff_expires_at_ms,
+        prompt_text, assistant_item_id, created_at_ms
+      ) VALUES (
+        'r-legacy', 'cv-1', 1, 'awaiting_handoff', 'r-legacy:att1',
+        2, 'r-legacy:att1', 999999,
+        'hello', 'a-legacy', 1000
+      );
+      INSERT INTO run_attempts (
+        attempt_id, run_id, attempt_no, provider_instance_id, provider_kind,
+        native_thread_ref, execution_key, status, failure_reason, created_at_ms, settled_at_ms
+      ) VALUES (
+        'r-legacy:att1', 'r-legacy', 1, 'inst_acp_default', 'acp_native',
+        'ref-1', 'exec-1', 'failed', 'usage_limit', 1000, 1001
+      );
+      PRAGMA user_version = 411;
+    `);
+    const host = new AgentHostRuntime({
+      agentId: "ag-1",
+      accountId: ACCOUNT,
+      db,
+      provider: {
+        startTurn: () => {},
+        interruptTurn: () => {},
+        applyDecision: () => {},
+        abortStartingTurn: () => ({ outcome: "terminated" }),
+        inspectTurnAfterCrash: () => ({ status: "unknown" }),
+      },
+    });
+    const ver = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    assert.equal(Number(ver), 412);
+    const cols = (
+      db.prepare("SELECT name FROM pragma_table_info('runs')").all() as { name: string }[]
+    ).map((c) => c.name);
+    assert.equal(cols.includes("handoff_generation"), false);
+    assert.equal(cols.includes("handoff_reserved_attempt_id"), false);
+    assert.equal(cols.includes("handoff_expires_at_ms"), false);
+    assert.equal(host.getRunStatus("r-legacy"), "failed");
+  } finally {
+    db.close();
   }
 });

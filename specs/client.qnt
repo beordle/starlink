@@ -16,7 +16,7 @@ module client {
   type OutboxRow = {
     status: str,
     attempted: bool,
-    enqueuedBoot: int,
+    enqueuedTick: int,
     seq: int,
   }
 
@@ -34,6 +34,8 @@ module client {
     approval: ApprovalRow,
     // 客户端运行期状态（重启清零）
     boot: int,
+    // 逻辑大时钟：每次 AdvancePastStopTtl 递增，表示已经超过 15 分钟停止有效期（但未超 7 天任务有效期）。
+    clockTick: int,
     connected: bool,
     inFlight: Set[str],
     // 网络中滞留的请求（断线后仍可能迟到网关）
@@ -51,6 +53,7 @@ module client {
     // 规模限制
     restartsLeft: int,
     lossesLeft: int,
+    ttlAdvancesLeft: int,
   }
 
   pure val OUTBOX_CMDS = Set("t1", "s1")
@@ -71,10 +74,11 @@ module client {
   pure def approvalBlockedByOutbox(s: State): bool =
     OUTBOX_CMDS.exists(c => s.outbox.get(c).status == "queued")
 
-  /// `s1` 是短效停止：跨重启且从未发出过时，本地直接判定过期；发出过的仍须带着超限耗时问网关。
+  /// `s1` 是短效停止（15 分钟）：重启后若仍在 15 分钟内依然有效；仅超过 15 分钟且从未发出过时，
+  /// 本地直接判定过期；发出过的仍须带着超限耗时问网关。
   pure def isLocallyExpiredStop(s: State, c: str): bool = {
     val row = s.outbox.get(c)
-    c == "s1" and row.status == "queued" and row.enqueuedBoot != s.boot and not(row.attempted)
+    c == "s1" and row.status == "queued" and row.enqueuedTick != s.clockTick and not(row.attempted)
   }
 
   pure def expireLocal(s: State): State =
@@ -114,7 +118,7 @@ module client {
 
   pure def removeOutbox(s: State, c: str): State =
     { ...s,
-      outbox: s.outbox.set(c, { status: "absent", attempted: false, enqueuedBoot: 0, seq: 0 }),
+      outbox: s.outbox.set(c, { status: "absent", attempted: false, enqueuedTick: 0, seq: 0 }),
       inFlight: s.inFlight.exclude(Set(c)) }
 
   pure def indexIn(xs: List[str], target: str): int =
@@ -124,11 +128,12 @@ module client {
 
   var s: State
 
-  pure def initialState(restarts: int, losses: int): State = {
-    outbox: OUTBOX_CMDS.mapBy(_ => { status: "absent", attempted: false, enqueuedBoot: 0, seq: 0 }),
+  pure def initialState(restarts: int, losses: int, ttlAdvances: int): State = {
+    outbox: OUTBOX_CMDS.mapBy(_ => { status: "absent", attempted: false, enqueuedTick: 0, seq: 0 }),
     nextSeq: 1,
     approval: { status: "none", originEpoch: 0 },
     boot: 1,
+    clockTick: 1,
     connected: true,
     inFlight: Set(),
     stragglers: Set(),
@@ -141,14 +146,15 @@ module client {
     t1PrecededS1: false,
     restartsLeft: restarts,
     lossesLeft: losses,
+    ttlAdvancesLeft: ttlAdvances,
   }
 
   action init = {
     nondet scenario = Set("default").oneOf()
-    s' = initialState(3, 4)
+    s' = initialState(3, 4, 2)
   }
 
-  action initExhaustive = s' = initialState(1, 2)
+  action initExhaustive = s' = initialState(1, 1, 1)
 
   /// 客户端把允许离线的指令落盘到发件箱，并立即触发一次 pump。
   action EnqueueOutbox = {
@@ -160,7 +166,7 @@ module client {
       s.gwLedger.get(c) == "absent",
       not(s.stragglers.contains(c)),
       val queued = { ...s,
-        outbox: s.outbox.set(c, { status: "queued", attempted: false, enqueuedBoot: s.boot, seq: s.nextSeq }),
+        outbox: s.outbox.set(c, { status: "queued", attempted: false, enqueuedTick: s.clockTick, seq: s.nextSeq }),
         nextSeq: s.nextSeq + 1,
         t1PrecededS1: s.t1PrecededS1 or (c == "s1" and s.outbox.get("t1").status == "queued") }
       s' = pump(queued),
@@ -288,6 +294,7 @@ module client {
   }
 
   /// 客户端重启：换新 boot，丢弃内存中的 inFlight，保留磁盘上的 outbox 与 approval。
+  /// 未超 15 分钟有效期的停止在重启后依然有效。
   action Restart = all {
     s.restartsLeft > 0,
     s' = { ...s,
@@ -296,6 +303,15 @@ module client {
       inFlight: Set(),
       stragglers: s.stragglers.union(s.inFlight),
       restartsLeft: s.restartsLeft - 1 },
+  }
+
+  /// 时间流逝超过 15 分钟（仅离线时推进，避免同时干扰重试定时器）：此前入队且未发出的停止过期。
+  action AdvancePastStopTtl = all {
+    not(s.connected),
+    s.ttlAdvancesLeft > 0,
+    s' = { ...s,
+      clockTick: s.clockTick + 1,
+      ttlAdvancesLeft: s.ttlAdvancesLeft - 1 },
   }
 
   action step = any {
@@ -308,6 +324,7 @@ module client {
     RotateCard,
     Reconnect,
     Restart,
+    AdvancePastStopTtl,
   }
 
   action progress = any { GatewayAccept, Reconnect, ApproveAttempt }

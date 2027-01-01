@@ -412,6 +412,7 @@ test("T168：宿主机不支持当前流协议时只拒绝开流", async () => {
   const claims = { agentId, workerBootId: "boot-old" };
   control.send({
     type: "SOUTH_HELLO",
+    protocolVersion: 3,
     proof: await control.sign(key, claims),
     eventLogId: "elog-old",
     headPts: 0,

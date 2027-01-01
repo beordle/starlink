@@ -117,6 +117,31 @@ test("T173：协议版本：支持当前与上一个版本；太旧的要求升�
     hasPendingApprovals: false,
   });
   assert.deepEqual(await south.closed, { code: 1013, reason: "PROTOCOL_VERSION_TOO_NEW" });
+
+  // 控制协议 v3 移除了 ExpectedRecoveryScope.handoffReservations，但兼容 v2 客户端传入空数组与五字段摘要。
+  const { computeCommandPayloadSha256, computeRecoveryScopeDigest, validateCompleteExpectedRecoveryScope } =
+    await import("@starlink/gateway-contracts");
+  const base = { log: "log-1", ids: ["r1"], blockingAttemptIds: ["a1"] };
+  const v2Digest = computeCommandPayloadSha256({
+    kind: "conversation.recoveryScope",
+    ...base,
+    handoffReservations: [],
+  });
+  const normalized = validateCompleteExpectedRecoveryScope({
+    ...base,
+    handoffReservations: [],
+    scopeDigest: v2Digest,
+  });
+  assert.deepEqual(normalized, { ...base, scopeDigest: computeRecoveryScopeDigest(base) });
+  assert.throws(
+    () =>
+      validateCompleteExpectedRecoveryScope({
+        ...base,
+        handoffReservations: [{ runId: "r1", attemptId: "a1", handoffGeneration: 1 }],
+        scopeDigest: v2Digest,
+      }),
+    { code: "RESUME_SCOPE_CHANGED" },
+  );
 });
 
 test("T172：排空：不启动新任务，等正在执行的结束；期间照常收指令，留给接替的进程", async (t) => {

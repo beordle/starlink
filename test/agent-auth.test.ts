@@ -27,7 +27,7 @@ import {
   type EnrollmentPrompt,
   type HostKeyStore,
 } from "@starlink/agent-host-runtime";
-import type { MailboxCommand } from "@starlink/gateway-contracts";
+import { CONTROL_PROTOCOL_VERSION, type MailboxCommand } from "@starlink/gateway-contracts";
 import {
   createTestIdentityProvider,
   makeMemoryHostKeyStore,
@@ -39,7 +39,13 @@ import {
 } from "@starlink/gateway-testkit";
 
 const ACCOUNT = "acc-1";
-const HELLO = { type: "SOUTH_HELLO", eventLogId: "log", headPts: 0, hasPendingApprovals: false };
+const HELLO = {
+  type: "SOUTH_HELLO",
+  protocolVersion: CONTROL_PROTOCOL_VERSION,
+  eventLogId: "log",
+  headPts: 0,
+  hasPendingApprovals: false,
+};
 const provider = {
   startTurn: () => {},
   interruptTurn: () => {},
@@ -212,7 +218,7 @@ test("T148：向不存在的 agentId 提交指令不会占用它", async () => {
     await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
       method: "POST",
       headers: { Authorization: `Bearer ${await identity.issue("acc-evil")}` },
-      body: JSON.stringify({ deviceId: "d", platform: "ios" }),
+      body: JSON.stringify({ deviceId: "d", platform: "ios", protocolVersion: CONTROL_PROTOCOL_VERSION }),
     })
   ).json()) as { ticket: string };
   const ws = new WebSocket(`${gw.wsBaseUrl}/northbound?ticket=${encodeURIComponent(ticket)}`);

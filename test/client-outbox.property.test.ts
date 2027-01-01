@@ -251,7 +251,6 @@ test("发件箱属性：断网、丢答复、请求迟到、撤回与重启任�
               const submitted: MailboxCommand[] = [];
               const receipts = new Map<number, string>();
               const withdrawn = new Set<number>();
-              let restarted = false;
 
               const request = <A>(
                 effect: Effect.Effect<A, ProtocolInvariantError>,
@@ -309,7 +308,6 @@ test("发件箱属性：断网、丢答复、请求迟到、撤回与重启任�
                       case "wait":
                         return interleaving.advanceClock(600);
                       case "restart":
-                        restarted = true;
                         await run(Scope.close(app.scope, Exit.void));
                         app = await run(startApp(gateway, dbDir));
                         return;
@@ -346,11 +344,8 @@ test("发件箱属性：断网、丢答复、请求迟到、撤回与重启任�
                 if (withdrawn.has(i)) {
                   assert.ok(!status || status === "cancelled", `${id} 已答复撤回，却仍被执行`);
                   assert.ok(!left.has(id));
-                } else if (left.has(id)) {
-                  // 只有重启前没来得及发出的停止会作废，而且要留下提示。
-                  assert.equal(left.get(id), "rejected:MAILBOX_COMMAND_TTL_EXPIRED");
-                  assert.ok(restarted && command.kind === "turn.interrupt" && !status, id);
                 } else {
+                  assert.ok(!left.has(id), `${id} 在 15 分钟有效期内重连后不应滞留在本机发件箱: ${left.get(id)}`);
                   assert.ok(status, `${id} 丢失了`);
                 }
                 submitted.slice(0, i).forEach((earlier, j) => {

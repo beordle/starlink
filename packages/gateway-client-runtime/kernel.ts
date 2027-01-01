@@ -1586,8 +1586,8 @@ export class GatewayClientRuntime {
   }
 
   /**
-   * v5.0 Complete Render-Time Recovery Scope Binding (`Probe A`):
-   * Freezes `(log, ids, blockingAttemptIds, handoffReservations, scopeDigest)` when displaying the recovery confirmation dialog
+   * Complete Render-Time Recovery Scope Binding:
+   * Freezes `(log, ids, blockingAttemptIds, scopeDigest)` when displaying the recovery confirmation dialog
    * and verifies digest integrity locally before handing the immutable scope token to UI.
    */
   bindRenderedRecoveryScope(

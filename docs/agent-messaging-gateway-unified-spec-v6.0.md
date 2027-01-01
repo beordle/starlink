@@ -175,9 +175,9 @@ flowchart TB
 核心建模铁律（六条 SSOT、终态单调性与操作资格不变量）：
 1. **唯一权威来源**：每一个领域事实在全系统内只有一个唯一权威真源（SSOT），其余层只能引用、投影或消费它，严禁双处独立维护同一状态机；
 2. **投递权与提交资格分治、逐条发送前派发证据 CAS、三代次职责解耦与终态不可逆（Per-Entry Pre-Send Dispatch Evidence, Three-Epoch Separation & Three-Valued Historical Evidence，`T72, T78, T81, T85, T90, T107, T110, T116`）**：**严格区分三类日志代次事实——`submitted_event_log_id` 表达用户操作时所见历史，`dispatched_event_log_id` 表达命令真正交给传输层首次派发时的 Host 历史证据（`claimMailboxBatch` 批量认领仅分配租约不预盖戳，逐条发送前由 `beginClaimedMailboxEntryDispatch` 凭活跃租约 CAS 写入 `COALESCE` 永久保留，避免队首断连牵连未发送队尾），`expectedHostEventLogId` 仅校验当前单次投递尝试是否撞上领取与接收之间的瞬时换代**；灾备恢复后重连排空旧 `dispatched_unconfirmed` 持久指令时，未超期的 `turn.submit` 自动生成 `<= 4,096B` 预览气泡与风险提示挂入 `needs_user_confirmation_in_queue`（`0` 次重复启动且不阻塞后序指令），已超期或无会话项写入 `indeterminate_closed` 结算为 `indeterminate`；
-3. **统一渲染期冻结授权模型（审批 `RenderedApprovalTarget` + 队列恢复 `ExpectedRecoveryScope`）、全文核对与旧库事务迁移（Unified Render-Time Frozen Authorization, Canonical Full-Prompt Audit & Versioned Schema Migration，`T66, T89, T91, T93, T95–T98, T101, T102, T104–T106, T108, T109, T113–T115, T117`）**：**所有用户确认类操作均必须在界面渲染展示时冻结目标身份——审批点击由 `bindRenderedApprovalTarget` 冻结单卡身份（换代后及旧库升级游标 `epoch_rotation_seen = 1` 强制要求令牌）；整队灾备恢复由 `bindRenderedRecoveryScope` 冻结 `ExpectedRecoveryScope(log, ids, blockingAttemptIds, handoffReservations, scopeDigest)`（纳入命令 `payloadSha256`，写事务内核验不匹配即回滚抛 `RESUME_SCOPE_CHANGED`，并支持 `inspectRunFullPrompt` 逐字核对超 `4KiB` 截断提问全文及 `queue_recovery_operations` `<= 24KiB` 带屏障可恢复分批解冻）**；客户端 SQLite 首读前执行 `PRAGMA user_version = 409` 原地事务迁移，无损保留 `local_approval_commands` 与 `local_pending_commands`；
+3. **统一渲染期冻结授权模型（审批 `RenderedApprovalTarget` + 队列恢复 `ExpectedRecoveryScope`）、全文核对与旧库事务迁移（Unified Render-Time Frozen Authorization, Canonical Full-Prompt Audit & Versioned Schema Migration，`T66, T89, T91, T93, T95–T98, T101, T102, T104–T106, T108, T109, T113–T115, T117`）**：**所有用户确认类操作均必须在界面渲染展示时冻结目标身份——审批点击由 `bindRenderedApprovalTarget` 冻结单卡身份（换代后及旧库升级游标 `epoch_rotation_seen = 1` 强制要求令牌）；整队灾备恢复由 `bindRenderedRecoveryScope` 冻结 `ExpectedRecoveryScope(log, ids, blockingAttemptIds, scopeDigest)`（纳入命令 `payloadSha256`，写事务内核验不匹配即回滚抛 `RESUME_SCOPE_CHANGED`，并支持 `inspectRunFullPrompt` 逐字核对超 `4KiB` 截断提问全文及 `queue_recovery_operations` `<= 24KiB` 带屏障可恢复分批解冻）**；客户端 SQLite 首读前执行 `PRAGMA user_version` 原地事务迁移，无损保留 `local_approval_commands` 与 `local_pending_commands`；
 4. **显式权限决策语义与宿主分配请求身份（`PermissionDecision` & Scoped RPC Binding，`T67, T71, T80`）**：**严禁按 `optionId` 字符串猜测放行或拒绝，严禁直接使用外部 `params.interactionId` 充当回包关联键**！协议适配层独立分配绑定 `(providerInstanceId, connectionEpoch, sessionId, typedRpcId)` 的宿主请求标识（保留 JSON-RPC `number | string` 原始 ID 类型），并将原生语义映射为 `'grant' | 'deny' | 'unknown'`；仅可验证的 `'deny'` 免除审批副作用风险；
-5. **持久停止意图、实例级不可伪造启动标识与全路径同集时间证据（Ephemeral Boot Continuity & Identical Candidate Evidence Set，`T73, T79, T82, T83, T86, T87, T92, T94, T99, T100, T103, T111, T112`）**：**客户端省略 `bootId` 时禁止从 `deviceId` 派生固定常量，每次实例化分配唯一临时启动标识（无法证明单调时钟连续时一律按跨启动处理：立即淘汰短效 `runAttempt` 停止指令，长效草稿回到可比较墙钟/服务端时间证据）；显式传入与省略 `gatewayReceivedAtMs` 仅替换服务端当前时刻样本，严格在完全相同的候选证据集合上执行 `Math.max` 与 `maxClockUncertaintyMs` 跨界暂停判断；预约代次 `expectedHandoffGeneration` 强制与 `targetAttemptId` 成对绑定**；
+5. **持久停止意图、实例级不可伪造启动标识与全路径同集时间证据（Ephemeral Boot Continuity & Identical Candidate Evidence Set，`T73, T79, T82, T83, T86, T87, T92, T94, T99, T100, T103, T111, T112`）**：**客户端省略 `bootId` 时禁止从 `deviceId` 派生固定常量，每次实例化分配唯一临时启动标识（无法证明单调时钟连续时一律按跨启动处理：离线草稿与离线停止均回到可比较墙钟/服务端时间证据核验有效期）；显式传入与省略 `gatewayReceivedAtMs` 仅替换服务端当前时刻样本，严格在完全相同的候选证据集合上执行 `Math.max` 与 `maxClockUncertaintyMs` 跨界暂停判断**；
 6. **规范化语义摘要全覆盖 + 四字段穷举门禁的可执行状态转移表（Universal Canonical Digest & 4-Field Guarded Transition Table，`T68, T77, T84, T88`）**：**`EventSink` 强制所有用户主体命令校验规范化 `payloadSha256`；`MAILBOX_SETTLEMENT_TRANSITIONS` 通过 `resolveMailboxTransitionRule` 直接驱动网关运行时，并由 `T88` 对每条规则的 `fromStatuses`、`pathGuard`、`to`、`commandJsonRule` 四字段及非法来源/错误策略拒绝码执行穷举矩阵校验（放宽任意来源或路径条件均即刻红灯拦截）**。
 
 ```mermaid
@@ -206,9 +206,9 @@ flowchart LR
 | **哪台 Agent 可以使用哪台机器** | **网关 `machine_bindings`（§6.7）** | 由用户授权；机器凭网关签名的票据验证，直连与中转相同 |
 | **云端 Agent 的哪次启动在哪个 vmia 节点上** | **编排方 `launches`（§6.7）** | 每台 Agent 至多一条未结束的启动；只有节点确认进程全部退出才算已停止 |
 | **本机已注册引擎实例的驱动类型与能力声明** | **`provider_instances(provider_instance_id, provider_kind, capabilities_json)`** | 按实例归一化存储，避免同一实例下数千条会话冗余拷贝且不一致的 `capabilities_json` |
-| **会话“下一轮新执行”默认发往哪个引擎与会话** | **`conversations(default_provider_instance_id, default_native_thread_ref)`** | 可在跨引擎接力或对话回滚重开 session 时原子换绑，**绝不用于反查历史执行的归属** |
+| **会话“下一轮新执行”默认发往哪个引擎与会话** | **`conversations(default_provider_instance_id, default_native_thread_ref)`** | 仅决定下一轮新 Attempt 的默认绑定，**绝不用于反查历史执行的归属** |
 | **会话后续排队是否因异常事故暂停（`queueHeld`）** | **纯因果推导 `isConversationQueueHeld(convId)`** | **`conversations` 表无 `queue_held` 列**！`isConversationQueueHeld` 与 `resumeConversationQueue` 共用**同一条阻塞事故 SQL 谓词**（`incident_resolved_at_ms IS NULL AND (status IN ('unknown','needs_user_confirmation') OR (status='failed' AND (failure_reason='CRASH_LOOP_ABORTED' OR side_effect_may_have_started=1)))`）；无活跃事故时调用恢复为严格空操作，绝不提前豁免未来崩溃（`T48`） |
-| **用户想执行什么任务、排队序与跨引擎接力预约** | **`runs(run_id, ordinal, queue_state, latest_attempt_id, handoff_generation, handoff_reserved_attempt_id, handoff_expires_at_ms)`** | **无 `status` 列**，双 SQL `CHECK` 约束；无副作用配额/鉴权失败写入显式 `HandoffReservation`，显式停止、超时或放弃即刻清空预约并推进 `handoff_generation`，物理拦截停止后迟到接力（`T48, T73`） |
+| **用户想执行什么任务与排队序** | **`runs(run_id, ordinal, queue_state, latest_attempt_id)`** | **无 `status` 列**，SQL `CHECK` 约束；配额/鉴权失败直接落 `failed` 并继续后续排队（`T48, T175`） |
 | **某次执行尝试到底由谁执行、当前处于什么执行态** | **`run_attempts(attempt_id, ...)`** | `(provider_instance_id, provider_kind, native_thread_ref, execution_key)` 创建后**严格不可变**；仅新建会话未显式指定实例时允许选默认实例，**已绑定 `Attempt` 的派发与崩溃对账必须精确匹配 `provider_instance_id`**，冷启动目标实例未就绪时保持待发/待对账挂起，严禁回退调用默认实例（`T47`） |
 | **交互/审批卡全局身份、选项成员与冻结决策语义** | **`interactions(interaction_uid, interaction_id, attempt_id, selected_option_id, selected_decision_effect, ...)`** | Host 分配自增主键 `interaction_uid` 并以 `UNIQUE(attempt_id, interaction_id)` 隔离不同连接/会话复用的原生 RPC ID（`T74`）；点击时校验选项成员并冻结 `'grant' \| 'deny' \| 'unknown'`（`T71`），卡片展示态由纯函数 `deriveInteractionCardState` 唯一派生 |
 | **启动 / 审批回复 / 中断是否已取得外部派发权** | **`effect_outbox(effect_id, effect_key, run_attempt_id, status, claimed_at_ms)`** | **严格分离“派发前撤销”与“派发后结果未知”**：仅从 `'queued'`（`claimed_at_ms IS NULL`）原子撤销才置 `'cancelled_before_dispatch'`（投影为 `'cancelled'`）；一旦 Worker 认领置 `'started'`（写入不可变 `claimed_at_ms`），崩溃后只能置 `'retired'`（投影为 **`'decision_uncertain'`** 保留批准事实提示待核对，严禁伪报已取消或自动重发，`T46`） |
@@ -285,7 +285,6 @@ export const PROTOCOL_LIMITS = {
   ACP_STARTUP_HANDSHAKE_TIMEOUT_MS: 90_000,
   MAX_CRASH_RECOVERIES_PER_RUN: 3,
   MAX_RECONCILIATION_ATTEMPTS_PER_RUN: 3,
-  HANDOFF_RESERVATION_TTL_MS: 30 * 60_000,
   TERMINAL_PUSH_FRESHNESS_MS: 2 * 60_000,
   PUBLISH_SHED_SLOW_MS: 3_000,
   PUBLISH_SHED_CONSECUTIVE_SLOW: 3,
@@ -434,7 +433,6 @@ export interface ProviderCapabilities {
   readonly supportsSteeringByInterruptRestart: boolean;
   readonly appCanCheckpointFilesystem: boolean;
   readonly providerCanRollbackConversation: boolean;
-  readonly supportsProviderSwitchingViaHandoff: boolean;
   readonly supportsNativeInspectionAfterCrash: boolean;
   readonly approvalCallbacksAreLiveOnly: boolean;
   readonly supportedApprovalModes: readonly ("supervised" | "auto-edit" | "full-access")[];
@@ -446,7 +444,6 @@ export const DEFAULT_PROVIDER_CAPABILITIES: ProviderCapabilities = {
   supportsSteeringByInterruptRestart: true,
   appCanCheckpointFilesystem: true,
   providerCanRollbackConversation: false,
-  supportsProviderSwitchingViaHandoff: true,
   supportsNativeInspectionAfterCrash: false,
   approvalCallbacksAreLiveOnly: true,
   supportedApprovalModes: ["supervised", "full-access"],
@@ -475,13 +472,11 @@ export type AttemptStatus =
 export type RunQueueState =
   | "queued"
   | "delegated"
-  | "awaiting_handoff"
   | "cancelled_in_queue"
   | "needs_user_confirmation_in_queue";
 
 export type RunStatus =
   | "queued"
-  | "awaiting_handoff"
   | Exclude<AttemptStatus, "pending_dispatch">;
 
 export function deriveRunStatus(
@@ -495,8 +490,6 @@ export function deriveRunStatus(
       return "interrupted";
     case "needs_user_confirmation_in_queue":
       return "needs_user_confirmation";
-    case "awaiting_handoff":
-      return "awaiting_handoff";
     case "delegated":
       if (!latestAttemptStatus) {
         throw new ProtocolInvariantError(
@@ -552,18 +545,6 @@ export function doesDecisionImplySideEffectRisk(
   effect: PermissionOptionEffect | null | undefined,
 ): boolean {
   return effect !== "deny";
-}
-
-/**
- * v3.9 SSOT #5 (`HandoffReservation`):
- * Explicit head-of-line handoff reservation owned by `runs` (`queue_state = 'awaiting_handoff'`).
- * Invalidated atomically upon explicit Stop (`interruptTurn`), TTL expiry, queue resume, disaster recovery, or consumption.
- */
-export interface HandoffReservation {
-  readonly runId: string;
-  readonly attemptId: string;
-  readonly handoffGeneration: number;
-  readonly expiresAtMs: number;
 }
 
 export type OutboxEffectStatus =
@@ -737,23 +718,15 @@ export interface TimelineItemView {
 }
 
 /**
- * v5.0 Complete Render-Time Queue Recovery Authorization Scope (`ExpectedRecoveryScope`):
+ * Complete Render-Time Queue Recovery Authorization Scope (`ExpectedRecoveryScope`):
  * Frozen when the user inspects a held conversation queue before clicking Resume.
- * Public Client & Gateway entrypoints require ALL five fields (`log`, `ids`, `blockingAttemptIds`,
- * `handoffReservations`, `scopeDigest`) so omitted categories can NEVER silently authorize newly
- * arrived blocking incidents or handoff reservations (`v4.9` Probe A).
+ * Public Client & Gateway entrypoints require all four fields (`log`, `ids`, `blockingAttemptIds`,
+ * `scopeDigest`) so omitted categories can NEVER silently authorize newly arrived blocking incidents.
  */
-export interface HandoffRecoveryTarget {
-  readonly runId: string;
-  readonly attemptId: string;
-  readonly handoffGeneration: number;
-}
-
 export interface ExpectedRecoveryScope {
   readonly log: string;
   readonly ids: readonly string[];
   readonly blockingAttemptIds: readonly string[];
-  readonly handoffReservations: readonly HandoffRecoveryTarget[];
   readonly scopeDigest: string;
 }
 
@@ -761,7 +734,6 @@ export interface LegacyPartialRecoveryScope {
   readonly log: string;
   readonly ids: readonly string[];
   readonly blockingAttemptIds?: readonly string[];
-  readonly handoffReservations?: readonly HandoffRecoveryTarget[];
   readonly scopeDigest?: string;
 }
 
@@ -862,9 +834,6 @@ CREATE TABLE IF NOT EXISTS runs (
   ordinal                      INTEGER NOT NULL,
   queue_state                  TEXT NOT NULL,
   latest_attempt_id            TEXT,
-  handoff_generation           INTEGER NOT NULL DEFAULT 0,
-  handoff_reserved_attempt_id  TEXT,
-  handoff_expires_at_ms        INTEGER,
   crash_recovery_count         INTEGER NOT NULL DEFAULT 0,
   held_incident_resolved_at_ms INTEGER,
   prompt_text                  TEXT NOT NULL,
@@ -873,11 +842,7 @@ CREATE TABLE IF NOT EXISTS runs (
   UNIQUE (conversation_id, ordinal),
   CHECK (
     (queue_state IN ('queued', 'cancelled_in_queue', 'needs_user_confirmation_in_queue') AND latest_attempt_id IS NULL)
-    OR (queue_state IN ('delegated', 'awaiting_handoff') AND latest_attempt_id IS NOT NULL)
-  ),
-  CHECK (
-    (queue_state = 'awaiting_handoff' AND handoff_reserved_attempt_id IS NOT NULL AND handoff_reserved_attempt_id = latest_attempt_id AND handoff_expires_at_ms IS NOT NULL)
-    OR (queue_state != 'awaiting_handoff' AND handoff_reserved_attempt_id IS NULL AND handoff_expires_at_ms IS NULL)
+    OR (queue_state = 'delegated' AND latest_attempt_id IS NOT NULL)
   )
 );
 
@@ -1010,18 +975,18 @@ CREATE INDEX IF NOT EXISTS idx_queue_recovery_conv_status
 ```
 <!-- GENERATED:AGENT_HOST_SCHEMA_SQL:END -->
 
-### 5.2 单事务 `EventSink`、审批/取消派发权 SSOT 裁决、跨引擎接力与 `Early Stop`
+### 5.2 单事务 `EventSink`、审批/取消派发权 SSOT 裁决与 `Early Stop`
 1. **单写者提交序分配 `pts` 与 `deriveRunStatus` 唯一推导（`T01`、`T15`）**：
    - 在 `BEGIN IMMEDIATE` 事务内原子检查 `command_receipts`、递增 `last_pts + 1`、更新物化表、校验整批 `byteSize <= 32KiB` 写入 `pts_batches`、写入 `effect_outbox / push_outbox`，`COMMIT` 后按序发布；
-   - `runs` 与 `run_attempts` 严禁双写执行态：`queue_state = 'queued'` 映射为 `"queued"`，`queue_state = 'cancelled_in_queue'` 映射为 `"interrupted"`，`queue_state = 'needs_user_confirmation_in_queue'` 映射为 `"needs_user_confirmation"`，`queue_state = 'awaiting_handoff'` 映射为 `"awaiting_handoff"`；`queue_state = 'delegated'` 时，若 `latestAttempt.status === 'pending_dispatch'` 则对外投影为 `"queued"`，其余状态均严格等于 `latestAttempt.status`。
-2. **串行单槽位准入、精确实例匹配、`awaiting_handoff` 占槽与副作用前置冻结（`T16`、`T36`、`T45`、`T47`、`T48`）**：
+   - `runs` 与 `run_attempts` 严禁双写执行态：`queue_state = 'queued'` 映射为 `"queued"`，`queue_state = 'cancelled_in_queue'` 映射为 `"interrupted"`，`queue_state = 'needs_user_confirmation_in_queue'` 映射为 `"needs_user_confirmation"`；`queue_state = 'delegated'` 时，若 `latestAttempt.status === 'pending_dispatch'` 则对外投影为 `"queued"`，其余状态均严格等于 `latestAttempt.status`。
+2. **串行单槽位准入、精确实例匹配与副作用前置冻结（`T16`、`T36`、`T45`、`T47`、`T48`）**：
    - 会话空闲且 `isConversationQueueHeld(convId) === false` 时，创建 `run_attempts(attempt_no = 1, status = 'pending_dispatch')`（对外经 `deriveRunStatus` 投影为 `"queued"`）、置 `runs.queue_state = 'delegated'` 并写入启动指令 `provider.turn.start`。`EffectWorker` 领取成功的事务原子写入 `effect_outbox(status = 'started', claimed_at_ms)` 并将会话尝试跃迁为 `run_attempts.status = 'starting'`（启动窗口崩溃可由恢复器完整接管，`T36`）；
    - **严格 `providerInstanceId` 身份匹配（`T47`）**：仅新建会话且未指定实例时允许使用默认实例。已绑定的 `RunAttempt` 无论是冷启动派发还是崩溃后对账，**必须精确匹配已注册就绪的 `provider_instance_id`**；目标实例尚未注册就绪时保留 `pending_dispatch` 或待对账状态挂起，**严禁回退交给默认实例跨账号执行或对账**；
    - **取消尚未生成 Attempt 的排队 `Run B`（含离线取消，`T16`、`T51`）**：会话忙或冻结时入队的 `Run` 不预造幽灵 `runAttemptId`（返回 `runAttemptId: null`，`runs.latest_attempt_id IS NULL`）；在线或离线 `turn.interrupt(expectedRunAttemptId: null)` 精确匹配排队中的 `Run` 并置 `queue_state = 'cancelled_in_queue'`（对外推导为 `interrupted`），不触碰活跃 `Run A`；
-   - **串行单槽位调度、无副作用 `awaiting_handoff` 占槽与双释放出口、有副作用前置冻结（`T45`、`T48`、`T54`）**：
-     - 当 `Attempt 1` 因 `usage_limit / auth_required` 失败且 `side_effect_may_have_started = 0`（且实例支持 `supportsProviderSwitchingViaHandoff`）时，在失败事务内直接置 `runs.queue_state = 'awaiting_handoff'` **保留串行头位占槽**（防止后序排队任务 `S` 抢先提升导致接力时同会话出现两个并发 `starting` Attempt）；普通提升、跨引擎接力与未知重试共用同一单活跃槽位准入检查 `hasOtherActiveOrReservedSlot`；若用户不换引擎直接点“继续队列”（`resumeConversationQueue`）或超过 `HANDOFF_RESERVATION_TTL_MS = 30min` 未接力，自动释放 `awaiting_handoff` 落回 `failed` 并立即提升后序 `S`（`T54`）；
-     - 一旦 `side_effect_may_have_started = 1` 后发生任何失败或落入 `unknown`，**阻塞条件先于队列提升生效**：`isConversationQueueHeld` 立即推导为 `true` 冻结后序任务 `S` 且禁止自动接力；
-     - `isConversationQueueHeld` 与 `resumeConversationQueue` 共用唯一阻塞事故谓词，恢复操作仅标记当前已存在且未解决的阻塞事故记录（支持指定 `targetAttemptId`），无活跃事故（且无 `awaiting_handoff` 待释放）时为严格空操作，**绝不能提前豁免未来发生的崩溃事故**。
+   - **串行单槽位调度、配额失败直接收口与有副作用前置冻结（`T45`、`T48`、`T175`）**：
+     - 产品不做引擎切换；当 `Attempt` 因 `usage_limit / auth_required` 失败且 `side_effect_may_have_started = 0` 时，直接落为 `failed`（附 `errorCode`）并立即提升后序排队任务，不再占槽等待接力；普通提升与未知重试共用同一单活跃槽位准入检查 `hasOtherActiveOrReservedSlot`；
+     - 一旦 `side_effect_may_have_started = 1` 后发生任何失败或落入 `unknown`，**阻塞条件先于队列提升生效**：`isConversationQueueHeld` 立即推导为 `true` 冻结后序任务 `S`；
+     - `isConversationQueueHeld` 与 `resumeConversationQueue` 共用唯一阻塞事故谓词，恢复操作仅标记当前已存在且未解决的阻塞事故记录（支持指定 `targetAttemptId`），无活跃事故时为严格空操作，**绝不能提前豁免未来发生的崩溃事故**。
 3. **审批、取消、派发后崩溃与归档收口：`EffectOutbox` 事实不灭失裁决（`T42`、`T46`、`T55`）**：
    - 只有从 `status = 'queued'`（`claimed_at_ms IS NULL`）原子撤销才能置为 **`'cancelled_before_dispatch'`**，证明 0 次外部派发：
      - **停止先赢**：`interruptTurn` 事务内执行 `UPDATE effect_outbox SET status = 'cancelled_before_dispatch' WHERE run_attempt_id = ? AND effect_type = 'provider.interaction.respond' AND status = 'queued'`，命中的交互卡投影为 `'cancelled'`，并将 `cancelledInteractionIds` 传给 ACP 适配器先回 `{ outcome: { outcome: "cancelled" } }` 再发 `session/cancel`；
@@ -1038,9 +1003,9 @@ CREATE INDEX IF NOT EXISTS idx_queue_recovery_conv_status
    - **第 2 步（全生命周期通用 `<= 24KiB` UTF-8 字节动态拆批，`T40`、`T58`）**：按单批序列化事件总字节 `<= 24KiB`（`RECOVERY_CHUNK_MAX_BYTES`）动态拆分重投影所有状态发生跃迁的交互卡（不仅覆盖崩溃恢复中的 `'cancelled'` 与 `'decision_uncertain'` 卡片，同时统一复用于在线 **`interruptTurn`**、**`turn_finished`**、**`retryUnknownRun` / `resumeConversationQueue`（`'decision_superseded'`）** 及 **灾备恢复引导 `bootstrapFromAsyncDisasterBackup`**），且同一 `attempt_id` 存在多条 `started` 副作用时仅对账 1 次即短路退役剩余行，彻底消灭任何多卡片场景冲破 `32KiB` 的死锁；
    - **第 3 步（收尾防倒退守卫，`T62`）**：在**单个原子 `EventSink` 事务**内同时提交 `run_attempts` 终态；引擎收尾期迟到的 `interaction_applied` 仅校验已批准且未取消的卡片，若当前 Attempt 已处于 `'cancelling'` 或尚有其余未决审批卡，**绝不将状态倒退覆写回 `'running'`**（且若前次中断 Effect 已完结后用户再次点停止，自动分配新控制 Effect 键再次下发中断）。
 2. **异步灾备快照恢复（`RPO > 0`）全量冻结、全文核对、渲染期冻结 `ExpectedRecoveryScope` 与 `<= 24KiB` 带屏障分批解冻（`T12`、`T27`、`T63`、`T113`–`T115`）**：
-   - 灾备恢复引导事务原子执行：① 旋转全新 `eventLogId`；② 置 `disaster_recovery_hold = 1` 并中止所有跨代遗留 `queue_recovery_operations(status = 'draining' → 'aborted_by_dr')`；③ **将快照内全部旧代次未终态 `process_bound` Effects（含 `queued | started | reconciling`）一律置为 `'retired'`**；④ 将全部旧未终态 `runs / run_attempts`（含 `awaiting_handoff`）置为 `needs_user_confirmation` 并**同步重投影所有未决审批卡**；
+   - 灾备恢复引导事务原子执行：① 旋转全新 `eventLogId`；② 置 `disaster_recovery_hold = 1` 并中止所有跨代遗留 `queue_recovery_operations(status = 'draining' → 'aborted_by_dr')`；③ **将快照内全部旧代次未终态 `process_bound` Effects（含 `queued | started | reconciling`）一律置为 `'retired'`**；④ 将全部旧未终态 `runs / run_attempts` 置为 `needs_user_confirmation` 并**同步重投影所有未决审批卡**；
    - **原始提问真源与 `<= 4,096B` 内联预览投影分离（`T113`）**：`runs.prompt_text` 完整无损保存 `<= 16KiB` 信箱命令提问全文（供引擎真实执行与灾备确认前 `getRunPromptDetail / inspectRunFullPrompt` 逐字核对 SHA-256 及末尾参数差异），而普通提交与灾备挂起写入 `timeline_items` 的 `user_message` 统一计入 JSON 转义与省略号 UTF-8 字节开销按 Unicode 码点截取至 `<= 4,096B` 并附带 `fullTextBlob(agent-local, sha256, sizeBytes)`，彻底消除 `4,097B~16KiB` 合法信箱消息因内联超限反复阻塞重连；
-   - **五字段必填恢复范围契约、基于 SQLite `SAVEPOINT` 的精确拆批、最小原子事件联合字节预算、无碰撞 `attemptId / interactionId` 编码与全入口标识门禁（`T114`、`T115`、`T118`、`T119`、`T124`、`T125`、`T127`、`T129`、`T131`、`T133`）**：公共客户端/网关恢复入口在类型与运行时强制要求完整五字段 `ExpectedRecoveryScope(log, ids, blockingAttemptIds, handoffReservations, scopeDigest)` 并核验 `scopeDigest` 自洽性（缺任一字段抛 `RESUME_SCOPE_REQUIRED`；低层直调兼容路径对未提供类别亦按 `[]` 零授权比较）。展示读取与写事务核验共用单一有序查询 `readConversationRecoveryTargetsInternal`；校验通过后固化 `queue_recovery_operations(status = 'draining', next_chunk_index)`，首批与续批共用 `packExactFrozenRecoveryChunkInternal`。为保证**单条最小不可拆分事件叠加会话摘要**在极端标识下亦绝不越界或死锁，协议在网关在线/离线入口、Host 全部命令与 Provider 回报入口、以及客户端本地离线发件箱入队处**早于 `ensureAgentRegistered` 与任何写库操作**实施确定性字节上限与入箱前置校验（`MAX_ROUTING_ID_BYTES = 512B`、`MAX_RUN_ID_BYTES = 3,900B`、`MAX_MAILBOX_COMMAND_BYTES = 16KiB`，被拒请求零写入残留；`runId` 采用三段互斥无碰撞 `deriveBoundedAttemptId`；`AcpLifecycleNormalizer` 对 `> 256B` 的组合权限关联键自动切换为 `acp_perm_h_<64hex>_e<epoch>_k<seq>~` 有界单射键，Host 缺省 `interactionId` 对超长 `agentId` 自动回退至 `ix_h_<64hex>:<pts>~`，确保任意合法长标识生成的审批卡均 `<= 512B` 可被网关与客户端闭环批准；跨不同 `commandId` 重复提交已存在 `runId / itemId` 时在信箱消费层转为时间线拒绝通知，绝不队头阻塞后续合法消息）；Host SQLite 无损保存原始 `conversations.default_native_thread_ref / title`（供 `ProviderAdapter` 原样执行），线上摘要对 `> 256B` 的 `nativeThreadRef` 映射为 `75B` `ref:sha256:<64-hex>` 句柄，并在单条原子事件组超预算时由 `fitEventsConvSummariesToByteBudget` 按剩余 UTF-8 字节二分裁剪展示字段。
+   - **四字段必填恢复范围契约、基于 SQLite `SAVEPOINT` 的精确拆批、最小原子事件联合字节预算、无碰撞 `attemptId / interactionId` 编码与全入口标识门禁（`T114`、`T115`、`T118`、`T119`、`T124`、`T125`、`T127`、`T129`、`T131`、`T133`）**：公共客户端/网关恢复入口在类型与运行时强制要求完整四字段 `ExpectedRecoveryScope(log, ids, blockingAttemptIds, scopeDigest)` 并核验 `scopeDigest` 自洽性（缺任一字段抛 `RESUME_SCOPE_REQUIRED`；兼容控制协议 v2 客户端传入空 `handoffReservations: []`；低层直调兼容路径对未提供类别亦按 `[]` 零授权比较）。展示读取与写事务核验共用单一有序查询 `readConversationRecoveryTargetsInternal`；校验通过后固化 `queue_recovery_operations(status = 'draining', next_chunk_index)`，首批与续批共用 `packExactFrozenRecoveryChunkInternal`。为保证**单条最小不可拆分事件叠加会话摘要**在极端标识下亦绝不越界或死锁，协议在网关在线/离线入口、Host 全部命令与 Provider 回报入口、以及客户端本地离线发件箱入队处**早于 `ensureAgentRegistered` 与任何写库操作**实施确定性字节上限与入箱前置校验（`MAX_ROUTING_ID_BYTES = 512B`、`MAX_RUN_ID_BYTES = 3,900B`、`MAX_MAILBOX_COMMAND_BYTES = 16KiB`，被拒请求零写入残留；`runId` 采用三段互斥无碰撞 `deriveBoundedAttemptId`；`AcpLifecycleNormalizer` 对 `> 256B` 的组合权限关联键自动切换为 `acp_perm_h_<64hex>_e<epoch>_k<seq>~` 有界单射键，Host 缺省 `interactionId` 对超长 `agentId` 自动回退至 `ix_h_<64hex>:<pts>~`，确保任意合法长标识生成的审批卡均 `<= 512B` 可被网关与客户端闭环批准；跨不同 `commandId` 重复提交已存在 `runId / itemId` 时在信箱消费层转为时间线拒绝通知，绝不队头阻塞后续合法消息）；Host SQLite 无损保存原始 `conversations.default_native_thread_ref / title`（供 `ProviderAdapter` 原样执行），线上摘要对 `> 256B` 的 `nativeThreadRef` 映射为 `75B` `ref:sha256:<64-hex>` 句柄，并在单条原子事件组超预算时由 `fitEventsConvSummariesToByteBudget` 按剩余 UTF-8 字节二分裁剪展示字段。
    - **客户端写事务读代次复核、全文复算、Schema `410` 零推断来源迁移与三端单调 `user_version` 防回写守卫（`T120`、`T121`、`T122`、`T126`、`T128`）**：客户端 `revalidateTimelineRange`、`paginateOlderUnifiedChatList` 与 `syncWithAgent -> applyDifference / applyDeltaBatches` 均在 `BEGIN IMMEDIATE` 写事务内重新读取持久游标（核对 `requestedLog !== null && current === requestedLog === replyLog`，未知 `compatibility.critical = true` 顶层事件亦必须在该写事务游标核验通过后才允许提交 `upgrade_required = 1`，迟到旧代次关键事件仅报 `STALE_EVENT_LOG_RELOAD_REQUIRED` 绝不污染新代次升级标记）；Client 副本库版本号升至 `410`（Host / Gateway 保持 `409`），凡从 `< 410` 升级的库一律不从当前游标推断回填旧行来源，而是保留草稿/游标并将存量行重置为 `(synced_event_log_id = '', stale = 1, synced_revision = 0)`，同时安装 `BEFORE INSERT / BEFORE UPDATE` 双向触发器 `CLIENT_ROW_SOURCE_REQUIRED` 阻止任何在途旧句柄写入无来源有效行；三端 SQLite 初始化在事务首句读取 `PRAGMA user_version`，高于自身支持版本时立即回滚报错（`CLIENT_SCHEMA_NEWER / HOST_SCHEMA_NEWER / GATEWAY_SCHEMA_NEWER`）。
 3. **Launcher 自升级（Launcher 本身收敛至 P2 独立专项设计）**：升级快照前必须先排空并停写旧进程（禁止在旧进程继续接单产生外部副作用的情况下回滚旧 SQLite 快照），排空见 §5.5。
 4. **幂等回执 GC 寿命公式（`T24`）**：
@@ -1337,7 +1302,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    - **并发窗口与预留名额**：`ordered` 车道每台 Agent 最多 `MAILBOX_ORDERED_INFLIGHT_MAX` 条在途，且每个会话至多 1 条；`control` 车道另有 `MAILBOX_CONTROL_INFLIGHT_RESERVED` 条**专用**名额，`ordered` 不得占用。即使所有 `ordered` 名额都被卡住，停止与审批仍能立即发出。就绪指令多于名额时，各车道内按 `mailbox_seq` 选取；
    - **只认领就绪指令**：`claimMailboxBatch` 在一个写事务内计算就绪集并认领名额以内的行，未就绪的行保持 `pending`、不分配租约。每次结算、超时、断连或租约到期后重新计算：结果未知的指令立即让出名额，自己则等到租约到期再对账。认领和 `mailbox_seq` 分配必须在事务内互斥，Pod 内存中的锁只能作为优化，不能作为正确性依据；
    - **旧死连接即时接管（`T60`）**：Agent 以更高 `(mailboxEpoch, connectionGeneration)`（或更高 `authorityEpoch`）重连时，**无需干等 30s 租约超时**，立即接管旧连接尚未结算的 `claimed` 指令；接管后同样按上表定序，同会话的前序先对账、后序再派发；
-   - **在线提交走同一条路径**：在线提交先登记信箱行，就绪则直接派发；未就绪且 `offlineAllowed = true` 时以 `pending` 入箱并返回 `accepted_by_mailbox`，不占住调用方。`offlineAllowed = false` 的指令（审批、恢复队列、切换引擎）未就绪时不入箱、不留正文，返回可重试的 `MAILBOX_PREDECESSOR_PENDING`，由用户当面重试；
+   - **在线提交走同一条路径**：在线提交先登记信箱行，就绪则直接派发；未就绪且 `offlineAllowed = true` 时以 `pending` 入箱并返回 `accepted_by_mailbox`，不占住调用方。`offlineAllowed = false` 的指令（审批、恢复队列）未就绪时不入箱、不留正文，返回可重试的 `MAILBOX_PREDECESSOR_PENDING`，由用户当面重试；
    - **Host 侧要求**：Host 必须能同时接收多条 `consumeMailboxCommand`，并逐条独立应答，不得等待前一条应答后才读取下一条。落盘仍由单写者 `EventSink` 串行提交并分配 `pts`，因此跨会话到达顺序变化不影响客户端看到的全局顺序；
    - **停止的等待上界**：目标提交已结清或本就不在信箱中时，停止的排队等待为 `0`。目标提交已派发但未结清时，停止只等这一条，最坏等到它的租约（`30s`）与对账结束。目标提交**从未派发**（仍为 `pending`，例如同会话前一条卡住）时，客户端应直接用 `mailbox.cancel` 撤回它，立即生效且不经过 Host；撤回返回 `MAILBOX_ALREADY_CLAIMED`，或提交仍在本机而结果未知（`OUTBOX_DELIVERY_UNKNOWN`，§7.4）时，改发停止。Host 完全失联时任何规则都无法送达停止，界面应显示“停止等待送达”，不得显示为已停止；
    - **相对剩余预算与服务端授时隔离（`T44`、`T60`）**：网关随每条指令下发 `claimNowMs` 与相对值 `remainingBudgetMs`，Agent `EventSink` 与 `Early Stop` 3s 计时器一律采用受控服务端/本机单调时钟，**彻底免疫客户端 `+1h` 伪造 `command.nowMs` 时钟偏移**；
@@ -1354,7 +1319,6 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    | `network.qnt` | 多客户端 × 多网关副本 × 多 Agent：迁移、吊销、重新配对、网关滚动升级 | 一条指令至多执行一次；只有当前连接能领到指令；作废的凭证连不进来；吊销只影响被吊销的 Agent；被取代的副本不再写入 | 是 |
    | `launch.qnt` | 云端实例的启动授权与写者租约（§6.6） | 两个实例不会同时认领副作用；旧备份必按灾备方式启动 | 是 |
    | `recovery.qnt` | 灾备恢复换代（§5.3） | 旧时间线的任务不自动重跑；先提交后停止在换代后仍成立 | 是 |
-   | `handoff.qnt` | 引擎接力（§5.2），多个客户端各持新旧画面 | 同一会话不并行；放弃过的任务不复活；动过手的任务不接力 | 是（换引擎目前只有内核接口，没有客户端入口） |
    | `upgrade.qnt` | 宿主机换进程与协议版本并存（§5.5） | 排空过的升级不打断任务；一份数据只有一个使用者 | 是 |
    | `machines.qnt` | 大脑、机器与网关之间的绑定、票据与代次（§6.7） | 旧大脑不能再操作机器；解绑后机器上不留执行进程 | 是 |
    | `wake.qnt` | 云端大脑何时必须运行（§6.7 第 5 点） | 大脑里还有任务时必不会被当作空闲；没有事情时不会卡在“忙” | 是 |
@@ -1883,7 +1847,7 @@ CREATE TABLE IF NOT EXISTS local_approval_commands (
 2. **与网关同一套依赖规则**：发送时使用 §6.2 的 `mailboxPredecessors`，不另设整台 Agent 的 FIFO。有依赖的后序，要等前序得到网关的持久受理或终态答复后才发送；这样即使中途换连接，停止也不会先于它的目标提交取得 `mailbox_seq`。无依赖的指令不互相等待；
 3. **由连接状态驱动，不另设重连**：提交时若没有连接，向 Supervisor 请求一次；请求失败即答复提交者“已保存在本机”，此后何时重连由 §7.3 决定，后台省电规则不因发件箱非空而改变。连上后立即发送全部可发送的指令；网关可重试的拒绝按 `500ms` 到 `30s` 退避重试，只拖住同会话依赖它的后序；
 4. **答复丢失即结果未知**：发出之前先记下“已尝试”。没有得到答复的指令显示为 `unconfirmed`，联网后以同一 `clientCommandId` 重发，由网关去重并给出真实结果，不会重复执行。发出过的指令即使已超过时限，也不由本地宣布过期，而是带着超限的 `clientElapsedMs` 再问一次；
-5. **不静默丢弃**：从未发出就过期的指令（含重启后作废的停止），以及提交者已不在等待时被网关拒绝的指令，保留为 `rejected` 并附原因，直到用户清除或重新提交；
+5. **不静默丢弃**：从未发出就过期的指令（含跨 App 重启后超过 15 分钟有效期的停止；未超时且可自证的停止在重启后仍继续发送），以及提交者已不在等待时被网关拒绝的指令，保留为 `rejected` 并附原因，直到用户清除或重新提交；
 6. **只撤回做得到的**：能否撤回取决于指令此刻在哪里，SDK 不承诺做不到的撤回：
    - **从未发出**（`queued`）：在本机直接撤回，离线也立即生效，保证不执行；
    - **发出过、结果未知**（`sending` / `unconfirmed`）：可能已送达，不能撤回，返回 `OUTBOX_DELIVERY_UNKNOWN`；用户只能停止（`turn.interrupt`）。网关查无记录也不能证明它不会执行，因为旧连接上的请求可能迟到。界面显示“可能已送达”，联网后按第 4 条核对；
@@ -2345,7 +2309,7 @@ it.effect("T42/T46: 审批派发挂起期间并发点取消或进程崩溃", () 
 | **T172** | **有任务在执行时请求排空，期间又收到新任务；旧进程未退出就启动新进程** | 新任务只入队；执行中的任务结束后才报告排空；第二个进程以 `HOST_DATA_IN_USE` 退出；接替的进程启动排队任务 |
 | **T173** | **宿主机或客户端的协议版本低于上一版本，或高于网关** | 分别为不可重试的 `PROTOCOL_VERSION_TOO_OLD` 与可重试的 `PROTOCOL_VERSION_TOO_NEW` |
 | **T174** | **客户端因未知关键事件锁定后，升级到认识该事件的版本** | 重新打开即解锁并从原游标续读；仍不认识则保持锁定 |
-| **T175** | **接力预约满 30 分钟无人处理，宿主机一直在线** | 自动放弃预约，后面排队的任务随即启动 |
+| **T175** | **配额耗尽（`usage_limit`）失败时后续仍有排队任务** | 直接以 `failed` 结束不占槽，后面排队的任务随即启动 |
 | **T176** | **大脑休眠时收到指令，绑定的机器在线** | 大脑启动并执行一次；期间编排方重启也不漏 |
 | **T177** | **绑定的机器离线时提交任务，之后机器上线** | 上线前任务留在信箱、可撤回，大脑不启动；上线后自动开始 |
 | **T178** | **休眠过程中到达新指令（仍在信箱，或已进本地队列）** | 停止后立即再次启动，指令不滞留、不重复 |

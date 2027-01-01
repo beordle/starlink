@@ -252,7 +252,7 @@ test("配对的类型不能混用：机器不能当作 Agent 连接，Agent 的�
 
   const south = await openSouthConnection(gateway, "control");
   const key = machineKeyStore(path.join(dir, "box")).load().active!;
-  south.send({ type: "SOUTH_HELLO", proof: await south.sign(key, { agentId: machineId }) });
+  south.send({ type: "SOUTH_HELLO", protocolVersion: 3, proof: await south.sign(key, { agentId: machineId }) });
   assert.equal((await south.closed).reason, "AGENT_PROOF_INVALID");
 
   await startBrain("ag-a");

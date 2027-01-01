@@ -188,10 +188,9 @@ export class OutboxStore {
     if (!policy.offlineAllowed) return { kind: "expired" };
     const sameBoot = entry.enqueuedBootId === this.clock.bootId;
     const elapsedMs = sameBoot ? this.elapsedThisBootMs(entry) : this.elapsedAcrossBootsMs(entry);
-    // 重启后无法证明短效的停止还在时限内，一律按过期处理。
+    // 跨重启后停止与任务共用同一套墙钟/服务端时间证据：仍在 15 分钟有效期内则继续送达，超期才作废。
     const lapsed =
-      (!sameBoot && policy.scope === "runAttempt") ||
-      (elapsedMs !== null && computeCommandExecutionBudget(policy, 0, elapsedMs).isExpired);
+      elapsedMs !== null && computeCommandExecutionBudget(policy, 0, elapsedMs).isExpired;
     if (lapsed) {
       // 发出过的不能由本地宣布“没有执行”。带着超限的耗时再问一次：网关收到过就给出真实结果，否则答复已过期。
       return entry.attempted

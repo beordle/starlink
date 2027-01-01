@@ -30,7 +30,6 @@ export const PROTOCOL_LIMITS = {
   ACP_STARTUP_HANDSHAKE_TIMEOUT_MS: 90_000,
   MAX_CRASH_RECOVERIES_PER_RUN: 3,
   MAX_RECONCILIATION_ATTEMPTS_PER_RUN: 3,
-  HANDOFF_RESERVATION_TTL_MS: 30 * 60_000,
   TERMINAL_PUSH_FRESHNESS_MS: 2 * 60_000,
   PUBLISH_SHED_SLOW_MS: 3_000,
   PUBLISH_SHED_CONSECUTIVE_SLOW: 3,
@@ -179,7 +178,6 @@ export interface ProviderCapabilities {
   readonly supportsSteeringByInterruptRestart: boolean;
   readonly appCanCheckpointFilesystem: boolean;
   readonly providerCanRollbackConversation: boolean;
-  readonly supportsProviderSwitchingViaHandoff: boolean;
   readonly supportsNativeInspectionAfterCrash: boolean;
   readonly approvalCallbacksAreLiveOnly: boolean;
   readonly supportedApprovalModes: readonly ("supervised" | "auto-edit" | "full-access")[];
@@ -191,7 +189,6 @@ export const DEFAULT_PROVIDER_CAPABILITIES: ProviderCapabilities = {
   supportsSteeringByInterruptRestart: true,
   appCanCheckpointFilesystem: true,
   providerCanRollbackConversation: false,
-  supportsProviderSwitchingViaHandoff: true,
   supportsNativeInspectionAfterCrash: false,
   approvalCallbacksAreLiveOnly: true,
   supportedApprovalModes: ["supervised", "full-access"],
@@ -220,13 +217,11 @@ export type AttemptStatus =
 export type RunQueueState =
   | "queued"
   | "delegated"
-  | "awaiting_handoff"
   | "cancelled_in_queue"
   | "needs_user_confirmation_in_queue";
 
 export type RunStatus =
   | "queued"
-  | "awaiting_handoff"
   | Exclude<AttemptStatus, "pending_dispatch">;
 
 export function deriveRunStatus(
@@ -240,8 +235,6 @@ export function deriveRunStatus(
       return "interrupted";
     case "needs_user_confirmation_in_queue":
       return "needs_user_confirmation";
-    case "awaiting_handoff":
-      return "awaiting_handoff";
     case "delegated":
       if (!latestAttemptStatus) {
         throw new ProtocolInvariantError(
@@ -297,18 +290,6 @@ export function doesDecisionImplySideEffectRisk(
   effect: PermissionOptionEffect | null | undefined,
 ): boolean {
   return effect !== "deny";
-}
-
-/**
- * v3.9 SSOT #5 (`HandoffReservation`):
- * Explicit head-of-line handoff reservation owned by `runs` (`queue_state = 'awaiting_handoff'`).
- * Invalidated atomically upon explicit Stop (`interruptTurn`), TTL expiry, queue resume, disaster recovery, or consumption.
- */
-export interface HandoffReservation {
-  readonly runId: string;
-  readonly attemptId: string;
-  readonly handoffGeneration: number;
-  readonly expiresAtMs: number;
 }
 
 export type OutboxEffectStatus =
@@ -482,23 +463,15 @@ export interface TimelineItemView {
 }
 
 /**
- * v5.0 Complete Render-Time Queue Recovery Authorization Scope (`ExpectedRecoveryScope`):
+ * Complete Render-Time Queue Recovery Authorization Scope (`ExpectedRecoveryScope`):
  * Frozen when the user inspects a held conversation queue before clicking Resume.
- * Public Client & Gateway entrypoints require ALL five fields (`log`, `ids`, `blockingAttemptIds`,
- * `handoffReservations`, `scopeDigest`) so omitted categories can NEVER silently authorize newly
- * arrived blocking incidents or handoff reservations (`v4.9` Probe A).
+ * Public Client & Gateway entrypoints require all four fields (`log`, `ids`, `blockingAttemptIds`,
+ * `scopeDigest`) so omitted categories can NEVER silently authorize newly arrived blocking incidents.
  */
-export interface HandoffRecoveryTarget {
-  readonly runId: string;
-  readonly attemptId: string;
-  readonly handoffGeneration: number;
-}
-
 export interface ExpectedRecoveryScope {
   readonly log: string;
   readonly ids: readonly string[];
   readonly blockingAttemptIds: readonly string[];
-  readonly handoffReservations: readonly HandoffRecoveryTarget[];
   readonly scopeDigest: string;
 }
 
@@ -506,7 +479,6 @@ export interface LegacyPartialRecoveryScope {
   readonly log: string;
   readonly ids: readonly string[];
   readonly blockingAttemptIds?: readonly string[];
-  readonly handoffReservations?: readonly HandoffRecoveryTarget[];
   readonly scopeDigest?: string;
 }
 
@@ -1104,18 +1076,26 @@ export function computeRecoveryScopeDigest(scope: {
   readonly log: string;
   readonly ids: readonly string[];
   readonly blockingAttemptIds: readonly string[];
-  readonly handoffReservations: readonly HandoffRecoveryTarget[];
 }): string {
   return computeCommandPayloadSha256({
     kind: "conversation.recoveryScope",
     log: scope.log,
     ids: [...scope.ids],
     blockingAttemptIds: [...scope.blockingAttemptIds],
-    handoffReservations: scope.handoffReservations.map((h) => ({
-      runId: h.runId,
-      attemptId: h.attemptId,
-      handoffGeneration: h.handoffGeneration,
-    })),
+  });
+}
+
+function computeLegacyV2EmptyHandoffScopeDigest(scope: {
+  readonly log: string;
+  readonly ids: readonly string[];
+  readonly blockingAttemptIds: readonly string[];
+}): string {
+  return computeCommandPayloadSha256({
+    kind: "conversation.recoveryScope",
+    log: scope.log,
+    ids: [...scope.ids],
+    blockingAttemptIds: [...scope.blockingAttemptIds],
+    handoffReservations: [],
   });
 }
 
@@ -1131,7 +1111,7 @@ export function validateCompleteExpectedRecoveryScope(raw: unknown): ExpectedRec
   const log = candidate.log;
   const ids = candidate.ids;
   const blockingAttemptIds = candidate.blockingAttemptIds;
-  const handoffReservations = candidate.handoffReservations;
+  const legacyHandoffs = candidate.handoffReservations;
   const scopeDigest = candidate.scopeDigest;
   if (
     typeof log !== "string" ||
@@ -1140,43 +1120,55 @@ export function validateCompleteExpectedRecoveryScope(raw: unknown): ExpectedRec
     !ids.every((x) => typeof x === "string") ||
     !Array.isArray(blockingAttemptIds) ||
     !blockingAttemptIds.every((x) => typeof x === "string") ||
-    !Array.isArray(handoffReservations) ||
-    !handoffReservations.every(
-      (h) =>
-        h !== null &&
-        typeof h === "object" &&
-        typeof (h as Record<string, unknown>).runId === "string" &&
-        typeof (h as Record<string, unknown>).attemptId === "string" &&
-        Number.isInteger((h as Record<string, unknown>).handoffGeneration),
-    ) ||
     typeof scopeDigest !== "string" ||
     scopeDigest.length === 0
   ) {
     throw new ProtocolInvariantError(
       "RESUME_SCOPE_REQUIRED",
-      "Whole-queue recovery requires complete ExpectedRecoveryScope (log, ids, blockingAttemptIds, handoffReservations, scopeDigest)",
+      "Whole-queue recovery requires complete ExpectedRecoveryScope (log, ids, blockingAttemptIds, scopeDigest)",
       false,
     );
   }
-  const normalized: ExpectedRecoveryScope = {
+  const base = {
     log,
     ids: [...(ids as string[])],
     blockingAttemptIds: [...(blockingAttemptIds as string[])],
-    handoffReservations: (handoffReservations as HandoffRecoveryTarget[]).map((h) => ({
-      runId: h.runId,
-      attemptId: h.attemptId,
-      handoffGeneration: h.handoffGeneration,
-    })),
-    scopeDigest,
   };
-  if (computeRecoveryScopeDigest(normalized) !== normalized.scopeDigest) {
+  const v3Digest = computeRecoveryScopeDigest(base);
+  // 兼容控制协议 v2 客户端：旧客户端会附带 handoffReservations 字段并用五字段计算摘要。
+  if (legacyHandoffs !== undefined) {
+    if (!Array.isArray(legacyHandoffs)) {
+      throw new ProtocolInvariantError(
+        "RESUME_SCOPE_REQUIRED",
+        "Whole-queue recovery requires complete ExpectedRecoveryScope (log, ids, blockingAttemptIds, scopeDigest)",
+        false,
+      );
+    }
+    if (legacyHandoffs.length > 0) {
+      throw new ProtocolInvariantError(
+        "RESUME_SCOPE_CHANGED",
+        "Handoff reservations are no longer supported; refresh and confirm again",
+        false,
+      );
+    }
+    const matchesLegacyV2 = scopeDigest === computeLegacyV2EmptyHandoffScopeDigest(base);
+    if (!matchesLegacyV2 && scopeDigest !== v3Digest) {
+      throw new ProtocolInvariantError(
+        "RESUME_SCOPE_CHANGED",
+        "ExpectedRecoveryScope digest is inconsistent with its declared targets; refresh and confirm again",
+        false,
+      );
+    }
+    return { ...base, scopeDigest: v3Digest };
+  }
+  if (v3Digest !== scopeDigest) {
     throw new ProtocolInvariantError(
       "RESUME_SCOPE_CHANGED",
       "ExpectedRecoveryScope digest is inconsistent with its declared targets; refresh and confirm again",
       false,
     );
   }
-  return normalized;
+  return { ...base, scopeDigest };
 }
 
 export type MailboxTurnSubmitCommand = Extract<MailboxCommand, { readonly kind: "turn.submit" }>;

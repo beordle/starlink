@@ -719,7 +719,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         });
       } else if (resp.error != null) {
         // B22 Fix: ACP v2 `state_update: idle` with `error` MUST report `failed` (with `usage_limit`
-        // handoff classification when quota/rate-limit is indicated), NEVER `completed`!
+        // failureReason when quota/rate-limit is indicated), NEVER `completed`!
         const errSummary = `${String(resp.error.code ?? "")} ${resp.error.message ?? ""} ${JSON.stringify(resp.error.data ?? "")}`;
         this.onReport({
           reportId: this.nextReportId(),

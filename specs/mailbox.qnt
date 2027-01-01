@@ -6,7 +6,7 @@
 ///
 /// 时间只保留协议关心的先后：租约长 LEASE_TICKS 拍，一次调用在租约到期的前一拍超时。
 /// `specs/proofs/mailbox.lean` 证明下列安全性质对任意多的指令、会话、名额和步数成立，并另外证明停止最终必有结果。
-/// 灾备恢复见 recovery.qnt，多副本与吊销见 network.qnt，引擎切换见 handoff.qnt，换进程见 upgrade.qnt。
+/// 灾备恢复见 recovery.qnt，多副本与吊销见 network.qnt，换进程见 upgrade.qnt。
 module mailboxProtocol {
   /// 有哪些指令、会话与名额。证明对任何取值成立；重放与穷举用到的几组见文件末尾。
   const SCENARIOS: Set[Scenario]

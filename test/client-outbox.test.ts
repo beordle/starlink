@@ -109,17 +109,27 @@ test("时限按单调时钟计：恰好等于时限仍可发送，超过才过�
   assert.deepEqual(store.age(entry), { kind: "unprovable" });
 });
 
-test("重启后：停止作废；任务取墙钟与服务端证据中较大的年龄，没有证据就暂停", () => {
+test("重启后：停止在 15 分钟内仍有效、超时才作废；任务与停止共用墙钟与服务端证据，没有证据就暂停", () => {
   const { clock, boot } = phone();
   clock.server = 100 * DAY;
   const before = boot();
   const halt = put(before, "s1", stop("cv", "r1"));
   const draft = put(before, "t1", submitTurn("cv", "r1"));
-  const after = boot();
+  const after = boot(2 * MINUTE);
   clock.server = null;
+
+  clock.wall += 5 * MINUTE;
+  assert.deepEqual(after.age(halt), { kind: "sendable", clientElapsedMs: 5 * MINUTE });
+
+  // 误差（2 分钟）跨越 15 分钟停止时限且无服务端锚点时，暂停等待证据而非放行。
+  clock.wall += 9 * MINUTE; // 共 14 分钟，14 + 2 > 15
+  assert.deepEqual(after.age(halt), { kind: "unprovable" });
+
+  // 超过 15 分钟后本地判定过期。
+  clock.wall += 2 * MINUTE; // 共 16 分钟
   assert.deepEqual(after.age(halt), { kind: "expired" });
 
-  clock.wall += DAY;
+  clock.wall = 100 * DAY + DAY;
   assert.deepEqual(after.age(draft), { kind: "sendable", clientElapsedMs: DAY });
   clock.wall -= 2 * DAY; // 设备时钟被拨回入队之前
   assert.deepEqual(after.age(draft), { kind: "unprovable" });
@@ -142,11 +152,11 @@ test("发出过的指令不由本地宣布过期，而是带着超限的耗时�
   const before = boot();
   const halt = put(before, "s1", stop("cv", "r1"));
   before.markAttempted(halt.seq);
-  clock.monotonic = 5;
+  clock.wall += 16 * MINUTE;
   const store = boot();
   assert.deepEqual(store.age(store.find("s1")!), {
     kind: "sendable",
-    clientElapsedMs: 15 * MINUTE + 1,
+    clientElapsedMs: 16 * MINUTE,
   });
 });
 

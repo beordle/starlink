@@ -249,6 +249,7 @@ test("S0-3: Real 3-Process Steel Thread + kill -9 SIGKILL Recovery & session/res
       body: JSON.stringify({
         deviceId: "probe-ticket-dev",
         platform: "ios",
+        protocolVersion: 3,
       }),
     });
     const { ticket } = (await ticketRes.json()) as IssueWsTicketResponse;
