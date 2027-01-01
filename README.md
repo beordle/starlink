@@ -224,13 +224,14 @@ npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 
 npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界与平台接口 (3/3) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (4/4) + 数据删除 (4/4) + 镜像打包 (1/1) + 全 mock 整链路 (4/4，另有随机故障 1 项) -> 169/169 PASS
 sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、系统用户与防火墙，vmia 用替身 (4/4)
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
-npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对
+npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器、宿主机内核与隧道池上重放并逐步比对
+npm run test:mutations # 防空壳变异门禁：在临时副本中破坏关键协议守卫，确认 TLC/Lean 必报错（加 -- --all 含全部 Lean 变异）
 npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
-npm run verify:liveness # 用 TLC 检查关键模型的活性（weak fairness / eventually / leadsTo），证明不会活锁或永久卡在队列/排空
-npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的证明（7 个模型）；首次要构建 Lean 的依赖，约一刻钟、5 GB
+npm run verify:liveness # 用 TLC 检查关键模型的活性（weak fairness / eventually / leadsTo），证明不会活锁或永久卡在队列/排空/隧道占用
+npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的证明（8 个模型）；首次要构建 Lean 的依赖，约一刻钟、5 GB
 ```
 
-`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 与 `verify:liveness` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，目前覆盖数据删除、编排、信箱、网络、机器绑定、云端启动授权与客户端离线发件箱七个模型。改了这七个模型的规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 与 `verify:liveness` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，目前覆盖数据删除、编排、信箱、网络、机器绑定、云端启动授权、客户端离线发件箱与按需隧道转发八个模型。改了这八个模型的规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
 
 ### 全 mock 世界
 

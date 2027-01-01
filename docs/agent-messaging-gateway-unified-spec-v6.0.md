@@ -1325,6 +1325,7 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    | `orchestrator.qnt` | 编排方与节点怎样启停大脑（§6.7 第 6 点） | 声明“旧实例已终止”时必属实；每台 Agent 至多一条未结束的启动；安定下来时大脑的有无与需要相符 | 是 |
    | `deletion.qnt` | 解绑满期限后删除大脑数据（§6.7 第 7 点） | 用户没有解绑或没满期限，数据必定还在；会话还能打开时，它引用的对象一个不少 | 否（各步由 `test/brain-data.test.ts` 检查） |
    | `client.qnt` | 客户端本地发件箱、跨重启过期与审批冻结（§7.4、B4、B11） | 本机撤回的指令不到达网关；滞留/已送达的指令重启后不丢 `attempted`；停止不越过目标提交；审批至多执行一次且不误批换代新卡 | 是 |
+   | `tunnel.qnt` | 按需隧道池与 HTTP 101 升级/闲置回收/解绑切断（§9.6、`OnDemandForwardPool` + `tunnelRelay.ts`） | 101 分离后绝不向 `res` 写错误响应；闲置回收绝不切断活跃流；解绑/停机必关全部流与已分离 socket | 是 |
    | `cells.qnt` | Cell 切换与补投（§6.4） | 不重复执行；撤回过的任务不复活 | 否（代码未实现） |
 
    **证明与穷举的区别。** 穷举只说明那几组规模里没有反例。下列性质另有 Lean 证明（`specs/proofs/`），对任意多个节点、启动、对象、故障和步数都成立，且只依赖 Lean 自带的三条标准公理：
@@ -1334,9 +1335,10 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_commands_ordering
    - `mailbox.qnt` 的“每次尝试至多启动一次”“停止生效后不再启动、不再放行审批”“账本终态与 Host 事实一致”。“停止生效”这一条以任务编号只用于一次提交为前提：编号由客户端随机生成，重复使用时说不清停止针对哪一次。其余关于名额与同会话串行的性质仍只有穷举；
    - `machines.qnt` 的全部安全性质（`olderBrainNeverReturns`、`processMatchesKnownBinding`、`connectionsNeedProcess`、`floorCoversProcess`）：任意多次绑定与代次演进下，旧大脑永不能回到机器上，解绑后同步即清进程；
    - `launch.qnt` 的全部安全性质（`atMostOneInstanceClaims`、`staleVolumeIsRecovered`、`endedInstanceStopsInTime`）：任意数量实例与启动授权下，任一时刻至多一个实例可认领副作用，旧备份必按灾备启动，作废凭证必在租约传播上界内停止认领；
-   - `client.qnt` 的全部安全性质（`withdrawnNeverReachesGateway`、`attemptedNeverForgotten`、`stopNeverOvertakesTarget`、`stopWaitsForQueuedTarget`、`approvalAtMostOnce`、`approvalNeverHitsWrongEpoch`、`approvalCommittedIsTrue`）：任意多次重启、断网与时间推进下，撤回指令不入网关、在途/已达指令不丢 `attempted`、停止不越过目标提交、审批至多执行一次且不跨代误批。
+   - `client.qnt` 的全部安全性质（`withdrawnNeverReachesGateway`、`attemptedNeverForgotten`、`stopNeverOvertakesTarget`、`stopWaitsForQueuedTarget`、`approvalAtMostOnce`、`approvalNeverHitsWrongEpoch`、`approvalCommittedIsTrue`）：任意多次重启、断网与时间推进下，撤回指令不入网关、在途/已达指令不丢 `attempted`、停止不越过目标提交、审批至多执行一次且不跨代误批；
+   - `tunnel.qnt` 的全部安全性质（`neverWritesDetachedRes`、`idleNeverCutsActiveStream`、`teardownClosesAllStreams`、`detachedClosedDestroysSocket`、`activeStreamsMatchReadyTunnel`）：任意数量并发流与隧道重建下，101 分离后绝不向 `res` 写错误响应、闲置回收绝不切断活跃流、解绑/停机立即清理全部流与已分离 socket。
 
-   **TLC 活性检查（`npm run verify:liveness`）。** 除 `mailbox.qnt` 的任意规模活性证明外，`machines.qnt`（解绑后机器进程最终清理）、`launch.qnt`（解绑后所有实例最终永久停止认领）、`client.qnt`（断线重连后发件箱队列最终排空）、`upgrade.qnt`（排空进程最终退出、不卡死在 `draining`）与 `wake.qnt`（机器在线时排队任务与唤醒指令最终结清并回到可休眠）均在有界状态空间上经 TLC 时序逻辑（weak fairness）穷举验证无活锁。
+   **TLC 活性检查（`npm run verify:liveness`）与防空壳变异门禁（`npm run test:mutations`）。** 除 `mailbox.qnt` 的任意规模活性证明外，`machines.qnt`（解绑后机器进程最终清理）、`launch.qnt`（解绑后所有实例最终永久停止认领）、`client.qnt`（断线重连后发件箱队列最终排空）、`upgrade.qnt`（排空进程最终退出、不卡死在 `draining`）、`wake.qnt`（机器在线时排队任务与唤醒指令最终结清并回到可休眠）与 `tunnel.qnt`（已关闭的流最终完全释放名额与空闲隧道）均在有界状态空间上经 TLC 时序逻辑（weak fairness）穷举验证无活锁；CI 另运行 `npm run test:mutations` 在临时副本中破坏关键守卫，确认模型检查与证明必定报错。
 
    **停止必定生效。** 上面都是“坏事不会发生”，网络再差、进程随时崩溃也成立；“停止最终生效”则必须对网络有所要求，否则机器永远不上线就是反例。前提（证明里的 `Calm`）是：从某个时刻起，Host 一直连着网关，网关发出的请求都在放弃等待之前得到应答，时钟在走，每条车道至少有一个名额。在此前提下已证明，对任意规模：
    - 每条没结清的指令最终都会结清，不论前面排着多少条；

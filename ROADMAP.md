@@ -14,7 +14,7 @@
 | 大脑操作另一台机器，经网关中转 | 已实现 | `specs/machines.qnt` 4 条安全不变量 Lean 任意规模证明与 TLC 活性检查、真实代码重放；真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
 | 同上，直连 | 已实现 | 只用 Codex 替身测过 |
 | 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | `specs/launch.qnt` / `orchestrator.qnt` / `deletion.qnt` Lean 任意规模证明与 TLC 活性检查；真实 vmia 与 Codex、假模型、模拟对象存储手工跑通，2027-01-01 在最新代码上重跑通过，方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
-| 隧道流式转发（大文件、SSE、WebSocket） | 已实现 | 自动测试；浏览器还不能直接打开 Agent 上的网页 |
+| 隧道流式转发（大文件、SSE、WebSocket） | 已实现 | `specs/tunnel.qnt` 5 条安全不变量 Lean 任意规模证明、TLC 活性检查与真实代码重放（`test/model/tunnel.test.ts`）+ 自动测试；浏览器还不能直接打开 Agent 上的网页 |
 | 系统推送（APNs / FCM） | **只有判断逻辑** | 网关算出该推给谁后只存进内存数组，没有登记推送设备的接口，也没有发送 |
 | 多 Cell 切换（规范 §6.4） | 只有规范和模型 | 代码没有实现 |
 
