@@ -77,6 +77,12 @@ import {
 } from "./hostIdentity.ts";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import {
+  hostCommandsConsumedTotal,
+  hostTurnsStartedTotal,
+  incrementCounter,
+} from "@starlink/platform/observability";
+import { exponentialBackoffSchedule, makeBackoffStepper } from "@starlink/platform/schedules";
+import {
   decodeSouthboundControlGatewayToHostFrame,
   decodeSouthboundDataFrame,
 } from "@starlink/platform/wireSchemas";
@@ -697,7 +703,7 @@ export async function startAgentHostDaemon(opts: {
       let progressed = true;
       while (progressed && !isStopping()) {
         progressed = yield* hostLock.withPermits(1)(
-          Effect.sync(() => {
+          Effect.gen(function* () {
             const nowMs = timers.now();
             const settled = kernel.settleDeadlines(nowMs, opts.earlyStopGraceMs);
             const eff = canClaimEffects()
@@ -705,13 +711,14 @@ export async function startAgentHostDaemon(opts: {
               : null;
             if (draining && !kernel.hasTurnInProgress()) drained.resolve();
             if (eff !== null) {
+              yield* incrementCounter(hostTurnsStartedTotal);
               // Pre-warm on-demand Forward/Data tunnel as soon as an active Run dispatches to Provider
               // (99% idle Agents keep 0 Data WSS; active Runs stream chunks with 0ms cold-dial race,
               // and Gateway auto-closes idle Data WSS back to 0!):
               void ensureDataTunnel().catch(() => {});
             }
             return settled > 0 || eff !== null;
-          }),
+          }).pipe(Effect.withSpan("acp.turn")),
         );
       }
       if (isStopping()) break;
@@ -853,7 +860,16 @@ export async function startAgentHostDaemon(opts: {
         }
         reportHostState();
         return { hostEventLogId: kernel.syncMeta.eventLogId, result };
-      }),
+      }).pipe(
+        Effect.tap(() =>
+          frame.method === "host.consumeMailboxCommand"
+            ? incrementCounter(hostCommandsConsumedTotal)
+            : Effect.void,
+        ),
+        Effect.withSpan(
+          frame.method === "host.consumeMailboxCommand" ? "host.consumeCommand" : `host.rpc.${frame.method}`,
+        ),
+      ),
     );
 
     const respond = (
@@ -1159,6 +1175,9 @@ export async function startAgentHostDaemon(opts: {
    * 轮换可能在任意时刻中断，先试新密钥、再试旧密钥、必要时再试一次新密钥；都被拒绝才算凭证失效。
    */
   const controlSupervisorLoop: Effect.Effect<void> = Effect.gen(function* () {
+    const reconnectBackoff = yield* makeBackoffStepper(
+      exponentialBackoffSchedule({ baseMs: Math.max(20, reconnectDelayMs), maxMs: 2_000 }),
+    );
     let initialAttempt = true;
     while (!isStopping() && !isIdentityEnded()) {
       const { active, pendingRotation } = keyStore.load();
@@ -1184,6 +1203,7 @@ export async function startAgentHostDaemon(opts: {
           }
         });
         if (exit.kind === "post_welcome_closed") {
+          yield* reconnectBackoff.reset;
           sessionClosed = { code: exit.code, reason: exit.reason };
           break;
         }
@@ -1229,9 +1249,10 @@ export async function startAgentHostDaemon(opts: {
       }
 
       controlBackoff.onRetryableFailure(timers.monotonic());
+      const scheduleDelayMs = yield* reconnectBackoff.nextDelayMs;
       const waitMs = Math.max(
         reconnectDelayMs,
-        Math.min(2_000, controlBackoff.remainingCooldownMs(timers.monotonic())),
+        Math.min(2_000, Math.max(scheduleDelayMs, controlBackoff.remainingCooldownMs(timers.monotonic()))),
       );
       yield* Effect.sleep(`${waitMs} millis`);
     }

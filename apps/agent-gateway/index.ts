@@ -25,9 +25,12 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import {
   AGENT_JWS_TYPE,
@@ -75,6 +78,22 @@ import {
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import {
+  gatewayActiveNorthSessions,
+  gatewayActiveSouthSessions,
+  gatewayRpcErrorsTotal,
+  gatewayRpcLatencyMs,
+  gatewayRpcRequestsTotal,
+  gatewaySouthHandshakesTotal,
+  incrementCounter,
+  makeInMemorySpanRecorder,
+  recordHistogram,
+  renderPrometheusMetricsEffect,
+  setGauge,
+  snapshotMetricsEffect,
+  type InMemorySpanRecorder,
+} from "@starlink/platform/observability";
+import { pollSchedule } from "@starlink/platform/schedules";
 import {
   decodeNorthboundRpcRequest,
   decodeSouthboundControlHostToGatewayFrame,
@@ -170,6 +189,7 @@ export interface LiveGatewayServerHandle {
   readonly directory: MultiClusterDirectory;
   readonly securityGate: ByomSecurityGate;
   readonly podDrain: PodDrainStateMachine;
+  readonly spanRecorder: InMemorySpanRecorder;
   readonly initiatePodDrain: (nowMs?: number) => ReturnType<PodDrainStateMachine["initiateDrain"]>;
   readonly revokeAgent: (
     accountId: string,
@@ -238,8 +258,16 @@ export async function startLiveGatewayServer(opts: {
   readonly platform?: PlatformLayer;
 }): Promise<LiveGatewayServerHandle> {
   const platform = opts.platform ?? platformLive;
-  const runtime = ManagedRuntime.make(platform);
+  const spanRecorder = makeInMemorySpanRecorder();
+  const runtime = ManagedRuntime.make(Layer.provideMerge(spanRecorder.layer)(platform));
   const { timers, network, random } = await runtime.runPromise(openPlatform);
+  const cloudStatePubSub = Effect.runSync(PubSub.sliding<string>(256));
+  const notifyCloudState = (reason: string): void => {
+    PubSub.publishUnsafe(cloudStatePubSub, reason);
+  };
+  const northboundEventsPubSub = Effect.runSync(
+    PubSub.sliding<{ readonly ws: WebSocket; readonly frame: NorthboundDownlinkFrame }>(1024),
+  );
   const onlineLeaseMs = opts.onlineLeaseMs ?? 30_000;
   const clusterId = opts.clusterId ?? "cell-local-1";
   const gatewayId = opts.gatewayId ?? "gw-1";
@@ -537,8 +565,20 @@ export async function startLiveGatewayServer(opts: {
   const recheckIntervalMs = opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS;
   await runtime.runPromise(
     Effect.forkIn(
-      Effect.forever(
-        Effect.andThen(Effect.sleep(`${recheckIntervalMs} millis`), Effect.sync(recheckConnections)),
+      Effect.repeat(Effect.sync(recheckConnections), pollSchedule(recheckIntervalMs)),
+      serverScope,
+    ),
+  );
+  await runtime.runPromise(
+    Effect.forkIn(
+      Stream.fromPubSub(northboundEventsPubSub).pipe(
+        Stream.runForEach(({ ws, frame }) =>
+          Effect.sync(() => {
+            if (!blackholedNorthboundSockets.has(ws) && ws.readyState === ws.OPEN) {
+              sendJson(ws, frame);
+            }
+          }),
+        ),
       ),
       serverScope,
     ),
@@ -606,7 +646,10 @@ export async function startLiveGatewayServer(opts: {
   /** 用户主动读取大脑里的内容。云端大脑若在休眠，这次仍返回离线，但会被唤醒；在运行则不急着休眠。 */
   const readFromHost: typeof callRemoteHostRpc = (agentId, accountId, method, params) =>
     Effect.suspend(() => {
-      if (accountId !== null) kernel.cloudAgents.requestWake(accountId, agentId, timers.now());
+      if (accountId !== null) {
+        kernel.cloudAgents.requestWake(accountId, agentId, timers.now());
+        notifyCloudState(`wake:${agentId}`);
+      }
       return callRemoteHostRpc(agentId, accountId, method, params);
     });
 
@@ -821,10 +864,14 @@ export async function startLiveGatewayServer(opts: {
         )),
     registry: kernel.registry,
     cloudAgents: kernel.cloudAgents,
+    cloudStatePubSub,
     stopping: stopping.signal,
     timers,
     machineBindings: kernel.machineBindings,
-    unbindAgent: (accountId, agentId) => void kernel.revokeAgentCredential(accountId, agentId),
+    unbindAgent: (accountId, agentId) => {
+      kernel.revokeAgentCredential(accountId, agentId);
+      notifyCloudState(`unbind:${agentId}`);
+    },
     onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
       kernel.onPushSignals([
         {
@@ -851,6 +898,45 @@ export async function startLiveGatewayServer(opts: {
       }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, draining: false, nowMs: timers.now() }));
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl.pathname === "/metrics") {
+      const wantsJson =
+        reqUrl.searchParams.get("format") === "json" ||
+        String(req.headers.accept ?? "").includes("application/json");
+      if (wantsJson) {
+        void runtime
+          .runPromise(snapshotMetricsEffect())
+          .then((metrics) => {
+            if (res.destroyed) return;
+            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+            res.end(JSON.stringify({ metrics, spans: spanRecorder.snapshot(), nowMs: timers.now() }));
+          })
+          .catch(() => {
+            if (!res.destroyed && !res.headersSent) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "METRICS_UNAVAILABLE" }));
+            }
+          });
+      } else {
+        void runtime
+          .runPromise(renderPrometheusMetricsEffect())
+          .then((text) => {
+            if (res.destroyed) return;
+            res.writeHead(200, {
+              "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+              "Cache-Control": "no-store",
+            });
+            res.end(text);
+          })
+          .catch(() => {
+            if (!res.destroyed && !res.headersSent) {
+              res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+              res.end("# metrics unavailable\n");
+            }
+          });
+      }
       return;
     }
 
@@ -1119,6 +1205,7 @@ export async function startLiveGatewayServer(opts: {
       if (frame.type === "SOUTH_HOST_STATE") {
         try {
           kernel.cloudAgents.recordHostState(session.handle, frame, timers.now());
+          notifyCloudState(`host_state:${agentId}`);
         } catch (err) {
           // 没有记下就不能处理之后的应答，否则网关会以为大脑空闲。断开后宿主机重连时会再报告。
           if (controlSessions.get(agentId) !== session) return;
@@ -1253,6 +1340,8 @@ export async function startLiveGatewayServer(opts: {
         controlSessions.delete(agentId);
       }
       kernel.disconnectAgent(agentId, handle.connectionGeneration);
+      runtime.runFork(setGauge(gatewayActiveSouthSessions, controlSessions.size));
+      notifyCloudState(`south_disconnect:${agentId}`);
     });
 
     const welcome: SouthboundControlGatewayToHostFrame = {
@@ -1265,6 +1354,17 @@ export async function startLiveGatewayServer(opts: {
       connId,
     };
     sendJson(ws, welcome);
+    runtime.runFork(
+      Effect.gen(function* () {
+        yield* incrementCounter(gatewaySouthHandshakesTotal);
+        yield* setGauge(gatewayActiveSouthSessions, controlSessions.size);
+      }).pipe(
+        Effect.withSpan("south.handshake", {
+          attributes: { agentId, connectionGeneration: handle.connectionGeneration },
+        }),
+      ),
+    );
+    notifyCloudState(`south_connect:${agentId}`);
 
     dispatchReady(agentId);
   };
@@ -1455,15 +1555,13 @@ export async function startLiveGatewayServer(opts: {
           onFrame: (frame) => {
             if (!clientWsRef) return;
             const nowMs = timers.now();
-            if (frame.type === "NOTIFY_DATA") {
+            if (
+              frame.type === "NOTIFY_DATA" ||
+              frame.type === "NOTIFY_HINT" ||
+              frame.type === "MAILBOX_UPDATED"
+            ) {
               const wire: NorthboundDownlinkFrame = { ...frame, serverNowMs: nowMs };
-              sendJson(clientWsRef, wire);
-            } else if (frame.type === "NOTIFY_HINT") {
-              const wire: NorthboundDownlinkFrame = { ...frame, serverNowMs: nowMs };
-              sendJson(clientWsRef, wire);
-            } else if (frame.type === "MAILBOX_UPDATED") {
-              const wire: NorthboundDownlinkFrame = { ...frame, serverNowMs: nowMs };
-              sendJson(clientWsRef, wire);
+              PubSub.publishUnsafe(northboundEventsPubSub, { ws: clientWsRef, frame: wire });
             }
           },
         });
@@ -1482,6 +1580,7 @@ export async function startLiveGatewayServer(opts: {
           northboundSocketsByAccount.set(session.accountId, accSet);
         }
         accSet.add(ws);
+        runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
         const clientOutputRelay = new BoundedOutputRelay<OutputStreamFrame>({
           clock: timers.clock,
           keyOf: (frame) => `${frame.agentId}\0${frame.conversationId}\0${frame.runId}`,
@@ -1526,6 +1625,7 @@ export async function startLiveGatewayServer(opts: {
           accSet?.delete(ws);
           clientOutputRelay.close();
           runtime.runFork(FiberHandle.clear(expiryFiber));
+          runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
           // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
           kernel.disconnectDevice(session);
         });
@@ -1747,7 +1847,7 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "command.submit": {
-                return yield* dispatcher.submit({
+                const res = yield* dispatcher.submit({
                   accountId: session.accountId,
                   agentId: msg.params.agentId,
                   clientCommandId: msg.params.clientCommandId,
@@ -1755,6 +1855,8 @@ export async function startLiveGatewayServer(opts: {
                   clientElapsedMs: msg.params.clientElapsedMs,
                   command: msg.params.command,
                 });
+                notifyCloudState(`submit:${msg.params.agentId}`);
+                return res;
               }
 
               case "mailbox.listPending": {
@@ -1767,6 +1869,7 @@ export async function startLiveGatewayServer(opts: {
                   msg.params.agentId,
                   msg.params.clientCommandId,
                 );
+                notifyCloudState(`cancel:${msg.params.agentId}`);
                 // 撤回可能让同会话的后序就绪。
                 yield* dispatcher.dispatchReady(msg.params.agentId);
                 return { cancelled };
@@ -1783,8 +1886,25 @@ export async function startLiveGatewayServer(opts: {
             }
           });
 
+          const rpcStartedAtMs = timers.monotonic();
+          const spanName = msg.method === "command.submit" ? "rpc.submit" : `rpc.${msg.method}`;
+          const instrumentedReq = Effect.gen(function* () {
+            yield* incrementCounter(gatewayRpcRequestsTotal);
+            return yield* handleReq;
+          }).pipe(
+            Effect.tapError(() => incrementCounter(gatewayRpcErrorsTotal)),
+            Effect.ensuring(
+              Effect.suspend(() =>
+                recordHistogram(gatewayRpcLatencyMs, Math.max(0, timers.monotonic() - rpcStartedAtMs)),
+              ),
+            ),
+            Effect.withSpan(spanName, {
+              attributes: { method: msg.method, accountId: session.accountId },
+            }),
+          );
+
           void runtime
-            .runPromise(Effect.exit(handleReq))
+            .runPromise(Effect.exit(instrumentedReq))
             .then((exit) => {
               if (blackholedNorthboundSockets.has(ws)) {
                 return;
@@ -1957,8 +2077,13 @@ export async function startLiveGatewayServer(opts: {
     directory,
     securityGate,
     podDrain,
+    spanRecorder,
     initiatePodDrain,
-    revokeAgent: (accountId, agentId) => kernel.revokeAgentCredential(accountId, agentId),
+    revokeAgent: (accountId, agentId) => {
+      const res = kernel.revokeAgentCredential(accountId, agentId);
+      notifyCloudState(`revoke:${agentId}`);
+      return res;
+    },
     terminateNorthboundSocketsForAccountForTest: (accountId) => {
       const set = northboundSocketsByAccount.get(accountId);
       if (!set) return 0;

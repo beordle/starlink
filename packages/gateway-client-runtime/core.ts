@@ -12,6 +12,8 @@ import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import {
   COMMAND_POLICIES,
@@ -150,6 +152,7 @@ export class AmgClientService extends Context.Service<
     ) => Effect.Effect<RunPromptDetailView, ProtocolInvariantError>;
     readonly getSnapshotSync: () => AmgClientUiSnapshot;
     readonly subscribeSnapshot: (listener: () => void) => () => void;
+    readonly snapshotChanges: Stream.Stream<AmgClientUiSnapshot>;
   }
 >()("@starlink/gateway-client-runtime/AmgClientService") {
   static makeLayer(opts: {
@@ -230,9 +233,13 @@ export class AmgClientService extends Context.Service<
         });
 
         let disposed = false;
+        let snapshotRef: SubscriptionRef.SubscriptionRef<AmgClientUiSnapshot> | null = null;
         const emitSnapshot = () => {
           if (disposed) return;
           cachedSnapshot = buildSnapshot(connection.state());
+          if (snapshotRef !== null) {
+            Effect.runSync(SubscriptionRef.set(snapshotRef, cachedSnapshot));
+          }
           for (const fn of listeners) fn();
         };
 
@@ -296,6 +303,7 @@ export class AmgClientService extends Context.Service<
           onChange: () => emitSnapshot(),
         });
         let cachedSnapshot = buildSnapshot(connection.state());
+        snapshotRef = yield* SubscriptionRef.make(cachedSnapshot);
 
         // 推送触发的同步由本服务持有：服务关闭时先中断它们，再关连接，最后关数据库。
         const runBackground = yield* FiberSet.makeRuntime<never, void, never>();
@@ -673,7 +681,14 @@ export class AmgClientService extends Context.Service<
               ),
               Effect.map(({ result }) => result),
             );
-          });
+          }).pipe(
+            Effect.withSpan("client.submitCommand", {
+              attributes: {
+                agentId: input.agentId,
+                commandKind: input.command.kind,
+              },
+            }),
+          );
 
         const listPendingMailbox = (agentId: string) =>
           Effect.gen(function* () {
@@ -1192,6 +1207,7 @@ export class AmgClientService extends Context.Service<
               listeners.delete(listener);
             };
           },
+          snapshotChanges: SubscriptionRef.changes(snapshotRef),
         });
       }),
     );

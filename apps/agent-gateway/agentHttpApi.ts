@@ -5,6 +5,10 @@
 import { createHash } from "node:crypto";
 import type * as http from "node:http";
 
+import * as Effect from "effect/Effect";
+import * as PubSub from "effect/PubSub";
+import * as Scope from "effect/Scope";
+
 import {
   AGENT_JWS_TYPE,
   ProtocolInvariantError,
@@ -138,6 +142,9 @@ export function makeAgentHttpApi(deps: {
   ) => void;
   readonly registry: AgentRegistry;
   readonly cloudAgents: CloudAgents;
+  /** 本 Pod 云端大脑状态变化广播通道；用于让编排方长轮询立即唤醒，同时保留跨 Pod 兜底间隔。 */
+  readonly cloudStatePubSub?: PubSub.PubSub<string>;
+  readonly notifyCloudStateChanged?: (reason: string) => void;
   /** 网关停止服务时触发，让等待中的请求立即返回。 */
   readonly stopping: AbortSignal;
   readonly timers: Timers;
@@ -152,6 +159,12 @@ export function makeAgentHttpApi(deps: {
   readonly audit: (line: string) => void;
 }): (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean {
   const { enrollments, registry, cloudAgents, machineBindings, audit, timers } = deps;
+  const notifyCloudState = (reason: string): void => {
+    deps.notifyCloudStateChanged?.(reason);
+    if (deps.cloudStatePubSub) {
+      PubSub.publishUnsafe(deps.cloudStatePubSub, reason);
+    }
+  };
 
   const run = (res: http.ServerResponse, operation: string, work: () => unknown): void => {
     void (async () => work())().then(
@@ -229,6 +242,7 @@ export function makeAgentHttpApi(deps: {
       },
       timers.now(),
     );
+    notifyCloudState(`create:${agentId}`);
     audit(`ACCEPT cloud_agent_create agent=${agentId} by=${principal.orchestratorId}`);
     return { agentId };
   };
@@ -240,13 +254,14 @@ export function makeAgentHttpApi(deps: {
   ) => {
     const request = parseLaunchRequest(await readJsonBody(req));
     const created = registry.createLaunch(agentId, request, timers.now());
+    notifyCloudState(`launch:${agentId}`);
     audit(
       `ACCEPT launch agent=${agentId} previous=${request.previousInstance} data=${request.dataOrigin} by=${principal.orchestratorId}`,
     );
     return created;
   };
 
-  /** 编排方手里的 `since` 仍是最新状态时，等到有变化、超时或任意一方离开。 */
+  /** 编排方手里的 `since` 仍是最新状态时，订阅 `cloudStatePubSub` 立即唤醒，并保留跨 Pod 兜底间隔。 */
   const cloudAgentStates = async (
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -257,10 +272,46 @@ export function makeAgentHttpApi(deps: {
     res.once("close", () => abandoned.abort());
     const signal = AbortSignal.any([abandoned.signal, deps.stopping]);
     const giveUpAtMs = timers.monotonic() + CLOUD_STATE_MAX_WAIT_MS;
+
+    const waitOneCycle = async (waitMs: number): Promise<void> => {
+      if (!deps.cloudStatePubSub) {
+        await timers.sleep(waitMs, signal).catch(() => {});
+        return;
+      }
+      const pubsub = deps.cloudStatePubSub;
+      const waitEffect = Effect.scoped(
+        Effect.gen(function* () {
+          const sub = yield* PubSub.subscribe(pubsub);
+          // 订阅建立后再二次核对版本，避免“先查版本后订阅”之间的竞态漏唤醒。
+          if (cloudAgents.list(orchestratorId, timers.now()).version !== since || signal.aborted) {
+            return;
+          }
+          const abortEffect = Effect.callback<void>((resume) => {
+            if (signal.aborted) {
+              resume(Effect.void);
+              return;
+            }
+            const onAbort = () => resume(Effect.void);
+            signal.addEventListener("abort", onAbort, { once: true });
+            return Effect.sync(() => signal.removeEventListener("abort", onAbort));
+          });
+          yield* Effect.raceFirst(
+            Effect.asVoid(PubSub.take(sub)),
+            Effect.raceFirst(
+              abortEffect,
+              Effect.promise(() => timers.sleep(waitMs, signal).catch(() => {})),
+            ),
+          );
+        }),
+      );
+      await Effect.runPromise(waitEffect);
+    };
+
     for (;;) {
       const states = cloudAgents.list(orchestratorId, timers.now());
       if (states.version !== since || signal.aborted || timers.monotonic() >= giveUpAtMs) return states;
-      await timers.sleep(CLOUD_STATE_POLL_MS, signal).catch(() => {});
+      const remainingMs = Math.max(1, Math.min(CLOUD_STATE_POLL_MS, giveUpAtMs - timers.monotonic()));
+      await waitOneCycle(remainingMs);
     }
   };
 
@@ -399,6 +450,7 @@ export function makeAgentHttpApi(deps: {
       deps.withPrincipal(req, res, "agent.manage", (principal) =>
         run(res, "unbind", () => {
           deps.unbindAgent(principal.accountId, agentId);
+          notifyCloudState(`unbind:${agentId}`);
           audit(`ACCEPT unbind agent=${agentId} account=${principal.accountId}`);
         }),
       );
