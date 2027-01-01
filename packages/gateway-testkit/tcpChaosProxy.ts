@@ -118,7 +118,7 @@ export async function startTcpChaosProxy(opts: {
     src: net.Socket,
     dst: net.Socket,
     direction: "upstream" | "downstream",
-  ): void => {
+  ): { readonly pendingCount: () => number } => {
     // 严格 FIFO 队列保证即使在延迟/拆包/限速下也不破坏 TCP 字节序，同时通过 src.pause/resume 传递反压。
     const queue: Buffer[] = [];
     let draining = false;
@@ -246,6 +246,8 @@ export async function startTcpChaosProxy(opts: {
         dst.end();
       }
     });
+    const pendingCount = (): number => queue.length + (draining ? 1 : 0);
+    return { pendingCount };
   };
 
   const server = net.createServer((client) => {
@@ -272,15 +274,20 @@ export async function startTcpChaosProxy(opts: {
     };
     pairs.add(pair);
 
-    attachPipe(pair, client, upstream, "upstream");
-    attachPipe(pair, upstream, client, "downstream");
+    const upPipe = attachPipe(pair, client, upstream, "upstream");
+    const downPipe = attachPipe(pair, upstream, client, "downstream");
 
-    const onError = (): void => cleanupPair(pair);
-    const onClose = (): void => cleanupPair(pair);
-    client.on("error", onError);
-    upstream.on("error", onError);
-    client.on("close", onClose);
-    upstream.on("close", onClose);
+    const onClientTear = (): void => cleanupPair(pair);
+    const onUpstreamTear = (): void => {
+      // 上游正常发完响应并关闭时，若下行限速/拆包队列尚有未排空字节，留给 downPipe 写完并自行 client.end()
+      if (downPipe.pendingCount() === 0) cleanupPair(pair);
+    };
+    const onUpstreamError = (): void => cleanupPair(pair);
+    client.on("error", onClientTear);
+    client.on("close", onClientTear);
+    upstream.on("error", onUpstreamError);
+    upstream.on("close", onUpstreamTear);
+    void upPipe;
   });
 
   await new Promise<void>((resolve, reject) => {
