@@ -65,6 +65,10 @@ import {
   PodMemoryBudget,
   TunnelBackoffController,
 } from "@starlink/tunnel-forward";
+import {
+  BoundedOutputRelay,
+  type OutputRelayStats,
+} from "@starlink/tunnel-forward/outputRelay";
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
@@ -170,6 +174,7 @@ export interface LiveGatewayServerHandle {
   /** 让该 Agent 当前这条控制连接半开：宿主机发来的帧全部丢失、心跳得不到应答，直到被判死。新连接不受影响。 */
   readonly blackholeSouthControlSocketForAgentForTest: (agentId: string) => void;
   readonly sendRawCorruptFrameToAccountForTest: (accountId: string, rawText: string) => number;
+  readonly northboundOutputStatsForAccountForTest: (accountId: string) => readonly OutputRelayStats[];
   readonly debugSouthControlClients: () => ReadonlySet<WebSocket>;
   readonly debugSouthDataClients: () => ReadonlySet<WebSocket>;
   readonly close: () => Promise<void>;
@@ -200,6 +205,9 @@ export async function startLiveGatewayServer(opts: {
   readonly endpointDialBudgetMs?: number;
   readonly endpointResponseHeadTimeoutMs?: number;
   readonly endpointMaxLifetimeMs?: number;
+  readonly northboundOutputHighWaterBytes?: number;
+  readonly northboundOutputMaxTotalBytes?: number;
+  readonly northboundOutputMaxRunTailBytes?: number;
   readonly platform?: PlatformLayer;
 }): Promise<LiveGatewayServerHandle> {
   const platform = opts.platform ?? platformLive;
@@ -255,7 +263,9 @@ export async function startLiveGatewayServer(opts: {
     Map<WebSocket, { credentialId: string; readonly connection: TunnelConnection }>
   >();
   const forwardPoolsByAgent = new Map<string, OnDemandForwardPool<ForwardTunnel>>();
+  type OutputStreamFrame = Extract<NorthboundDownlinkFrame, { readonly type: "OUTPUT_STREAM_FRAME" }>;
   const northboundSocketsByAccount = new Map<string, Set<WebSocket>>();
+  const northboundOutputRelays = new WeakMap<WebSocket, BoundedOutputRelay<OutputStreamFrame>>();
   const blackholedNorthboundSockets = new WeakSet<WebSocket>();
   const blackholedSouthControlSockets = new WeakSet<WebSocket>();
   let nextSouthRpcSeq = 1;
@@ -1134,7 +1144,7 @@ export async function startLiveGatewayServer(opts: {
       pool.noteTraffic(tunnel, timers.monotonic());
       const targets = northboundSocketsByAccount.get(accountId);
       if (!targets) return;
-      const outFrame: NorthboundDownlinkFrame = {
+      const outFrame: OutputStreamFrame = {
         type: "OUTPUT_STREAM_FRAME",
         agentId,
         conversationId: frame.conversationId,
@@ -1144,7 +1154,7 @@ export async function startLiveGatewayServer(opts: {
       };
       for (const clientWs of targets) {
         if (!blackholedNorthboundSockets.has(clientWs)) {
-          sendJson(clientWs, outFrame);
+          northboundOutputRelays.get(clientWs)?.enqueue(outFrame);
         }
       }
     };
@@ -1325,6 +1335,18 @@ export async function startLiveGatewayServer(opts: {
           northboundSocketsByAccount.set(session.accountId, accSet);
         }
         accSet.add(ws);
+        const clientOutputRelay = new BoundedOutputRelay<OutputStreamFrame>({
+          clock: timers.clock,
+          keyOf: (frame) => `${frame.agentId}\0${frame.conversationId}\0${frame.runId}`,
+          withPayload: (frame, mode, chunk) => ({ ...frame, mode, chunk }),
+          isReady: () => ws.readyState === ws.OPEN && !blackholedNorthboundSockets.has(ws),
+          bufferedAmount: () => ws.bufferedAmount,
+          send: (frame) => sendJson(ws, frame),
+          highWaterBytes: opts.northboundOutputHighWaterBytes,
+          maxTotalBytes: opts.northboundOutputMaxTotalBytes,
+          maxRunTailBytes: opts.northboundOutputMaxRunTailBytes,
+        });
+        northboundOutputRelays.set(ws, clientOutputRelay);
 
         /** 授权到期即断开；续期后重新计时。 */
         let cancelExpiry = (): void => {};
@@ -1342,6 +1364,7 @@ export async function startLiveGatewayServer(opts: {
 
         ws.on("close", () => {
           accSet?.delete(ws);
+          clientOutputRelay.close();
           cancelExpiry();
           // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
           kernel.disconnectDevice(session);
@@ -1781,6 +1804,16 @@ export async function startLiveGatewayServer(opts: {
       }
       return count;
     },
+    northboundOutputStatsForAccountForTest: (accountId) => {
+      const set = northboundSocketsByAccount.get(accountId);
+      if (!set) return [];
+      const stats: OutputRelayStats[] = [];
+      for (const ws of set) {
+        const relay = northboundOutputRelays.get(ws);
+        if (relay) stats.push(relay.stats);
+      }
+      return stats;
+    },
     debugSouthControlClients: () => wssSouthControl.clients,
     debugSouthDataClients: () => wssSouthData.clients,
     close: async () => {
@@ -1790,7 +1823,10 @@ export async function startLiveGatewayServer(opts: {
       for (const pool of forwardPoolsByAgent.values()) {
         await runtime.runPromise(pool.shutdown()).catch(() => {});
       }
-      for (const ws of wssNorthbound.clients) ws.terminate();
+      for (const ws of wssNorthbound.clients) {
+        northboundOutputRelays.get(ws)?.close();
+        ws.terminate();
+      }
       for (const ws of wssSouthControl.clients) ws.terminate();
       for (const ws of wssSouthData.clients) ws.terminate();
       for (const ws of wssSouthMachine.clients) ws.terminate();

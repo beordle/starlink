@@ -48,6 +48,10 @@ import {
   TunnelBackoffController,
   WorkerActiveConnectionFence,
 } from "@starlink/tunnel-forward";
+import {
+  BoundedOutputRelay,
+  type OutputRelayStats,
+} from "@starlink/tunnel-forward/outputRelay";
 import type { InboundTunnelStream, TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import {
@@ -156,6 +160,7 @@ export interface AgentHostDaemonHandle {
   readonly workerFence: WorkerActiveConnectionFence;
   readonly isDataTunnelConnected: () => boolean;
   readonly getDataDialCount: () => number;
+  readonly outputRelayStats: () => OutputRelayStats;
   readonly emitBulkDataStreamForTest: (input: {
     readonly conversationId: string;
     readonly runId: string;
@@ -195,6 +200,8 @@ export async function startAgentHostDaemon(opts: {
   readonly executeOnMachine?: { readonly codexPath: string };
   /** `/a/{agentId}/*` 转发到的本机 HTTP 服务，例如 `http://127.0.0.1:3000`；缺省不提供。 */
   readonly endpointOrigin?: string;
+  readonly outputHighWaterBytes?: number;
+  readonly outputMaxTotalBytes?: number;
   readonly platform?: PlatformLayer;
 }): Promise<AgentHostDaemonHandle> {
   const platform = opts.platform ?? platformLive;
@@ -272,7 +279,19 @@ export async function startAgentHostDaemon(opts: {
   let dataTunnel: TunnelConnection | null = null;
   let dataDialCount = 0;
 
-  const pendingDataFrames: SouthboundDataFrame[] = [];
+  type DataOutputChunkFrame = Extract<SouthboundDataFrame, { readonly type: "DATA_OUTPUT_CHUNK" }>;
+  const outputRelay = new BoundedOutputRelay<DataOutputChunkFrame>({
+    clock: timers.clock,
+    keyOf: (frame) => `${frame.conversationId}\0${frame.runId}`,
+    withPayload: (frame, mode, chunk) => ({ ...frame, mode, chunk }),
+    isReady: () => dataTunnel?.isOpen === true,
+    bufferedAmount: () => dataTunnel?.bufferedAmount ?? 0,
+    send: (frame) => {
+      if (dataTunnel?.isOpen) dataTunnel.sendMessage(JSON.stringify(frame));
+    },
+    highWaterBytes: opts.outputHighWaterBytes,
+    maxTotalBytes: opts.outputMaxTotalBytes,
+  });
 
   /** 所有尚未关闭的南向连接，包括正在拨号的；它们的回调都会用到数据库。 */
   const openSockets = new Set<WebSocket>();
@@ -317,7 +336,7 @@ export async function startAgentHostDaemon(opts: {
   const stopForRejectedCredential = (reason: string): void => {
     if (credentialRejected) return;
     credentialRejected = true;
-    pendingDataFrames.length = 0;
+    outputRelay.clear();
     opts.onNotice?.({
       code: reason,
       message: "Gateway no longer accepts this machine's credential; pair it again to continue",
@@ -381,7 +400,7 @@ export async function startAgentHostDaemon(opts: {
     });
     workerFence.activateNewConnectionSync(connId);
     dataTunnel = connection;
-    for (const frame of pendingDataFrames.splice(0)) connection.sendMessage(JSON.stringify(frame));
+    outputRelay.triggerDrain();
   };
 
   type DataHandshakeEvent =
@@ -500,14 +519,16 @@ export async function startAgentHostDaemon(opts: {
 
   const sendDataFrame = (frame: SouthboundDataFrame): void => {
     if (isStopping() || isIdentityEnded()) return;
-    if (dataTunnel?.isOpen) {
-      dataTunnel.sendMessage(JSON.stringify(frame));
+    if (frame.type === "DATA_OUTPUT_CHUNK") {
+      outputRelay.enqueue(frame);
+      if (!dataTunnel?.isOpen) {
+        void ensureDataTunnel().catch(() => {});
+      }
       return;
     }
-    if (pendingDataFrames.length < 256) {
-      pendingDataFrames.push(frame);
+    if (dataTunnel?.isOpen) {
+      dataTunnel.sendMessage(JSON.stringify(frame));
     }
-    void ensureDataTunnel().catch(() => {});
   };
 
   /** 等待网关答复的领票请求。连接断开即失败，由引擎重连时再领。 */
@@ -1221,6 +1242,7 @@ export async function startAgentHostDaemon(opts: {
 
   const close = async (): Promise<void> => {
     Deferred.doneUnsafe(shutdownSignal, Exit.void);
+    outputRelay.close();
     Queue.offerUnsafe(workerWakeQueue, false);
     await runtime.runPromise(Scope.close(lifecycleScope, Exit.void));
     if (acpProvider) {
@@ -1273,7 +1295,7 @@ export async function startAgentHostDaemon(opts: {
         ),
       );
       sessionKey = null;
-      pendingDataFrames.length = 0;
+      outputRelay.clear();
       keyStore.update(NO_KEYS);
       await runtime.runPromise(FiberHandle.clear(controlSupervisor));
       for (const ws of openSockets) ws.terminate();
@@ -1284,6 +1306,7 @@ export async function startAgentHostDaemon(opts: {
     workerFence,
     isDataTunnelConnected: () => dataTunnel?.isOpen === true,
     getDataDialCount: () => dataDialCount,
+    outputRelayStats: () => outputRelay.stats,
     emitBulkDataStreamForTest: ({ conversationId, runId, chunkCount, chunkBytes }) => {
       const payload = "D".repeat(chunkBytes);
       for (let i = 0; i < chunkCount; i++) {

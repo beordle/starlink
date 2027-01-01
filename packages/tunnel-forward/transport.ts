@@ -25,6 +25,8 @@ export interface InboundTunnelStream extends Duplex {
 export interface TunnelConnection {
   readonly isOpen: boolean;
   readonly activeStreams: number;
+  /** 底层尚未写出内核的待发字节数；不支持该指标的实现可省略。 */
+  readonly bufferedAmount?: number;
   /** 配额不足时抛出 `QUOTA_EXCEEDED`；连接已断开时抛出 `STREAM_INTERRUPTED`。 */
   openStream(head: object, mode: ForwardStreamMode): OutboundTunnelStream;
   /** 按序送达的短消息，不参与流控；连接已断开时丢弃。 */

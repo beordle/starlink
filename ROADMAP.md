@@ -84,7 +84,6 @@
 - 机器（`machine-connector`）的密钥不自动轮换；宿主机的会。
 - 私钥只存成 0600 文件，没有接系统钥匙串；配对没有二维码。
 - 机器不在 Linux 上时，用 `setsid` 脱离的后台命令在解绑后可能残留。
-- 实时输出（`DATA_OUTPUT_CHUNK`）走短消息，没有流控。
 - 网关摘流满 75 秒的强制切断（`advanceDrainClock`）没有接到实时网关。
 - `resolveRoute`、`LayeredGatewayAdmissionGate` 只有测试在用：它们属于多集群设计，还没有接入。
 - 访问令牌没有绑定设备密钥（DPoP）。
