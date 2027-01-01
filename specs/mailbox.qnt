@@ -380,7 +380,11 @@ module mailboxProtocol {
 
   action init = {
     nondet scenario = SCENARIOS.oneOf()
-    s' = initialState(scenario)
+    all {
+      scenario.orderedSlots >= 0,
+      scenario.controlSlots >= 0,
+      s' = initialState(scenario),
+    }
   }
 
   action Submit = {
@@ -573,6 +577,14 @@ module mailboxProtocol {
     active.size() <= 1 and
       (here.exists(r => s.runs.get(r).status == "unknown") implies active == Set())
   })
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要宿主机处理请求与网关接收应答保持弱公平（网络与租约恢复稳定、不再持续超时重传），在途调用最终必全部清空。
+  temporal inFlightEventuallyClears =
+    (HostHandles.weakFair(s) and GatewayReceives.weakFair(s)) implies
+      (s.calls.keys().exists(c => s.calls.get(c).op != "none") leadsTo
+        s.calls.keys().forall(c => s.calls.get(c).op == "none"))
 }
 
 module mailbox {
@@ -649,5 +661,21 @@ module mailbox {
   action initExhaustive = {
     nondet scenario = NAMED.keys().exclude(Set("busy")).map(name => NAMED.get(name)).oneOf()
     s' = initialState(scenario)
+  }
+
+  /// 活性检查用（TLC 时序检验聚焦提交 + 停止单会话双车道场景）。
+  action initLiveness = s' = initialState({
+    commands: Map(
+      "submit1" -> cmd("submit", "cv1", "r1"),
+      "stop1" -> cmd("stop", "cv1", "r1")
+    ),
+    convs: Set("cv1"), orderedSlots: 1, controlSlots: 1, attempts: 1,
+  })
+
+  /// 活性步进：网络与宿主机恢复响应后（不含无限次断链重连与持续租约超时），所有正常推进与撤回均可发生。
+  action stepLiveness = any {
+    Submit, Cancel, HostHandles, HostHandlesLate, GatewayReceives,
+    Work, TurnStarted, AskApproval, TurnFinished, EarlyStopTimeout, Retry,
+    all { not(s.online), Connect },
   }
 }

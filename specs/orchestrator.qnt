@@ -123,7 +123,10 @@ module orchestratorProtocol {
     faults: faults,
   }
 
-  action init = s' = initialState(LAUNCHES, FLIPS, FAULTS)
+  action init = all {
+    NODES != Set(),
+    s' = initialState(LAUNCHES, FLIPS, FAULTS),
+  }
 
   action NeedChanges = all {
     s.flips > 0,
@@ -340,10 +343,24 @@ module orchestratorProtocol {
     val up = s.launches.keys().filter(l => isAliveSomewhere(s, l)).size()
     settled implies up == (if (s.needed) 1 else 0)
   }
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 在编排方与节点正常推进同步、计划、授权与启停下，故障与需求变化停止后，运行中的大脑数量最终必与 needed 一致。
+  temporal orchestratorEventuallySettles =
+    (ReadGateway.weakFair(s) and Plan.weakFair(s) and Open.weakFair(s) and SendReport.weakFair(s)
+      and Answer.weakFair(s) and ApplyDesired.weakFair(s) and Grant.weakFair(s) and BrainStarts.weakFair(s)) implies
+      eventually(and {
+        s.known == s.needed,
+        s.launches.keys().filter(l => isAliveSomewhere(s, l)).size() == (if (s.needed) 1 else 0),
+      })
 }
 
 module orchestrator {
   import orchestratorProtocol(NODES = Set("n1", "n2"), LAUNCHES = 6, FLIPS = 6, FAULTS = 6).*
 
   action initExhaustive = s' = initialState(4, 2, 2)
+
+  /// 活性检查用（TLC 时序检验聚焦 2 次启动 + 1 次需求变化 + 1 次故障）。
+  action initLiveness = s' = initialState(2, 1, 1)
 }

@@ -7,13 +7,24 @@
 /// 每条指令各在一个会话里，互不等待；定序与名额见 mailbox.qnt，连接迁移见 network.qnt。
 /// 未建模：空闲多久才休眠、用户读取历史时的临时唤醒，这两项只与时间有关。用户在恢复页继续队列时大脑恰好
 /// 崩溃，也不在这里：那次请求会明确失败，由用户重试。
-module wake {
+module wakeProtocol {
+  /// 证明对任何取值成立；重放与穷举的规模见文件末尾。
+  const SUBMITS: Set[str]
+  const CREATES: Set[str]
+  const READS: Set[str]
+  const STOPS: int
+  const LOSSES: int
+  const FLIPS: int
+
   // ---------------------------------------------------------------- 类型
 
   /// 宿主机发给网关的消息。kind: "state" | "reply"。
   type Message = { kind: str, cmd: str, busy: bool }
 
   type State = {
+    // 配置：submit 类要在机器上执行；create 只改本地数据；其余（如 read）不单独唤醒大脑。
+    submits: Set[str],
+    creates: Set[str],
     // 控制库。status: "absent" | "pending" | "claimed" | "unconfirmed" | "committed" | "cancelled"
     rows: str -> str,
     hostBusy: bool,
@@ -32,26 +43,24 @@ module wake {
     flips: int,
   }
 
-  /// submit 类要在机器上执行；create 只改本地数据；read 只改未读数，不值得为它单独唤醒大脑。
-  pure val SUBMITS = Set("submit1", "submit2")
-  pure val COMMANDS = SUBMITS.union(Set("create1", "read1"))
-
   // ---------------------------------------------------------------- 网关的规则
 
   pure def isOpen(status: str): bool = Set("pending", "claimed", "unconfirmed").contains(status)
 
   /// 机器离线时，还没发出过的任务留在信箱。发出过的结果未知，必须找大脑对账，与机器无关。
   pure def isHeld(s: State, c: str): bool =
-    s.rows.get(c) == "pending" and SUBMITS.contains(c) and not(s.machineOnline)
+    s.rows.get(c) == "pending" and s.submits.contains(c) and not(s.machineOnline)
 
   pure def isReady(s: State, c: str): bool = isOpen(s.rows.get(c)) and not(isHeld(s, c))
 
-  pure def needed(s: State): bool = s.hostBusy or COMMANDS.exists(c => c != "read1" and isReady(s, c))
+  pure def wakesBrain(s: State, c: str): bool = s.submits.contains(c) or s.creates.contains(c)
+
+  pure def needed(s: State): bool = s.hostBusy or s.rows.keys().exists(c => wakesBrain(s, c) and isReady(s, c))
 
   pure def dispatch(s: State): State =
     if (not(s.connected)) s
     else {
-      val claimed = COMMANDS.filter(c => isReady(s, c) and s.rows.get(c) != "claimed")
+      val claimed = s.rows.keys().filter(c => isReady(s, c) and s.rows.get(c) != "claimed")
       { ...s,
         rows: s.rows.keys().mapBy(c => if (claimed.contains(c)) "claimed" else s.rows.get(c)),
         requests: s.requests.union(claimed) }
@@ -74,7 +83,9 @@ module wake {
   var s: State
 
   pure def initialState(stops: int, losses: int, flips: int): State = {
-    rows: COMMANDS.mapBy(_ => "absent"),
+    submits: SUBMITS,
+    creates: CREATES,
+    rows: SUBMITS.union(CREATES).union(READS).mapBy(_ => "absent"),
     hostBusy: false,
     machineOnline: false,
     up: false,
@@ -90,13 +101,11 @@ module wake {
 
   action init = {
     nondet scenario = Set("default").oneOf()
-    s' = initialState(6, 4, 8)
+    s' = initialState(STOPS, LOSSES, FLIPS)
   }
 
-  action initExhaustive = s' = initialState(2, 1, 3)
-
   action Submit = {
-    nondet c = COMMANDS.oneOf()
+    nondet c = s.rows.keys().oneOf()
     all {
       s.rows.get(c) == "absent",
       s' = dispatch({ ...s, rows: s.rows.set(c, "pending") }),
@@ -104,7 +113,7 @@ module wake {
   }
 
   action Cancel = {
-    nondet c = COMMANDS.oneOf()
+    nondet c = s.rows.keys().oneOf()
     all {
       s.rows.get(c) == "pending",
       s' = { ...s, rows: s.rows.set(c, "cancelled") },
@@ -144,11 +153,11 @@ module wake {
 
   /// 先报告忙闲，再应答：网关看到“已提交”时，忙闲已经是新的。
   action HostHandles = {
-    nondet c = COMMANDS.oneOf()
+    nondet c = s.rows.keys().oneOf()
     val done = { ...s,
       requests: s.requests.exclude(Set(c)),
       receipts: s.receipts.union(Set(c)),
-      work: if (SUBMITS.contains(c) and not(s.receipts.contains(c))) s.work.union(Set(c)) else s.work }
+      work: if (s.submits.contains(c) and not(s.receipts.contains(c))) s.work.union(Set(c)) else s.work }
     val reported = report(done)
     all {
       s.requests.contains(c),
@@ -158,7 +167,7 @@ module wake {
 
   /// 任务做完。断线期间也会做完，重连时再报告。
   action Finish = {
-    nondet c = SUBMITS.oneOf()
+    nondet c = s.submits.oneOf()
     val done = { ...s, work: s.work.exclude(Set(c)) }
     all {
       s.up,
@@ -200,10 +209,10 @@ module wake {
 
   /// 连着的大脑不会漏掉能派发的指令。
   invariant readyIsDispatched =
-    s.connected implies COMMANDS.forall(c => isReady(s, c) implies s.rows.get(c) == "claimed")
+    s.connected implies s.rows.keys().forall(c => isReady(s, c) implies s.rows.get(c) == "claimed")
 
   /// 结清过的指令确实被大脑收下了。
-  invariant committedIsTrue = COMMANDS.forall(c => s.rows.get(c) == "committed" implies s.receipts.contains(c))
+  invariant committedIsTrue = s.rows.keys().forall(c => s.rows.get(c) == "committed" implies s.receipts.contains(c))
 
   // ---------------------------------------------------------------- 活性性质（TLC）
 
@@ -212,7 +221,20 @@ module wake {
     (Connect.weakFair(s) and HostHandles.weakFair(s) and Finish.weakFair(s) and GatewayReceives.weakFair(s)) implies
       (always(s.machineOnline) implies eventually(and {
         s.work == Set(),
-        COMMANDS.exclude(Set("read1")).forall(c => not(isOpen(s.rows.get(c)))),
+        s.rows.keys().forall(c => wakesBrain(s, c) implies not(isOpen(s.rows.get(c)))),
         not(needed(s)),
       }))
+}
+
+module wake {
+  import wakeProtocol(
+    SUBMITS = Set("submit1", "submit2"),
+    CREATES = Set("create1"),
+    READS = Set("read1"),
+    STOPS = 6,
+    LOSSES = 4,
+    FLIPS = 8
+  ).*
+
+  action initExhaustive = s' = initialState(2, 1, 3)
 }

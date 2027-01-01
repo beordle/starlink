@@ -7,7 +7,10 @@
 ///
 /// 旧宿主机不会与新的同时执行，这一点由 launch.qnt 描述；单一时间线内的超时、名额与崩溃由 mailbox.qnt 描述。
 /// 未建模：审批、指令超出时限、恢复队列的分批解冻。
-module recovery {
+module recoveryProtocol {
+  /// 证明对任何场景集合成立；重放与穷举的规模见文件末尾。
+  const SCENARIOS: Set[Scenario]
+
   // ---------------------------------------------------------------- 类型
 
   /// kind: "create" | "submit" | "stop"。所有指令都属于同一个会话；create 的 task 为 ""。
@@ -81,47 +84,6 @@ module recovery {
   pure val NO_ROW: Row = { status: "absent", view: 0, dispatched: 0 }
   pure val NO_CALL: Call = { op: "none", reply: "" }
   pure val NO_SCOPE: Scope = { log: 0, held: Set() }
-
-  // ---------------------------------------------------------------- 场景
-
-  pure val SCENARIOS: str -> Scenario = Map(
-    // 一个客户端提交后停止
-    "stop" -> {
-      commands: Map(
-        "submit1" -> { kind: "submit", task: "r1", client: "phone" },
-        "stop1" -> { kind: "stop", task: "r1", client: "phone" }
-      ),
-      hasConversation: true, restores: 1, connects: 3, confirmations: 1,
-    },
-    // 两个客户端各提交一个任务，恢复后都可能去确认
-    "queue" -> {
-      commands: Map(
-        "submit1" -> { kind: "submit", task: "r1", client: "phone" },
-        "submit2" -> { kind: "submit", task: "r2", client: "web" }
-      ),
-      hasConversation: true, restores: 1, connects: 2, confirmations: 2,
-    },
-    // 备份里还没有这个会话
-    "newConversation" -> {
-      commands: Map(
-        "create1" -> { kind: "create", task: "", client: "phone" },
-        "submit1" -> { kind: "submit", task: "r1", client: "phone" }
-      ),
-      hasConversation: false, restores: 1, connects: 3, confirmations: 1,
-    },
-    // 以上全部混在一起；状态太多，只用于随机模拟和重放
-    "busy" -> {
-      commands: Map(
-        "create1" -> { kind: "create", task: "", client: "phone" },
-        "submit1" -> { kind: "submit", task: "r1", client: "phone" },
-        "stop1" -> { kind: "stop", task: "r1", client: "phone" },
-        "submit2" -> { kind: "submit", task: "r2", client: "web" },
-        "stop2" -> { kind: "stop", task: "r2", client: "phone" },
-        "submit3" -> { kind: "submit", task: "r3", client: "web" }
-      ),
-      hasConversation: false, restores: 3, connects: 10, confirmations: 4,
-    }
-  )
 
   // ---------------------------------------------------------------- 网关
 
@@ -279,7 +241,11 @@ module recovery {
   pure def handleReconcile(s: State, c: str): Handled = {
     val host = close(s.host, c, s.rows.get(c))
     val receipt = host.receipts.get(c)
-    { host: host, reply: if (receipt == "closed") "expired" else receipt }
+    val reply =
+      if (receipt == "closed")
+        if (s.rows.get(c).dispatched == host.log) "expired" else "indeterminate"
+      else receipt
+    { host: host, reply: reply }
   }
 
   /// 停止之前，同一个信箱里已有对这个任务的提交。
@@ -342,14 +308,20 @@ module recovery {
   }
 
   action init = {
-    nondet scenario = SCENARIOS.keys().map(name => SCENARIOS.get(name)).oneOf()
-    s' = initialState(scenario)
-  }
-
-  /// 穷举检查用：除 busy 外的全部场景。
-  action initExhaustive = {
-    nondet scenario = SCENARIOS.keys().exclude(Set("busy")).map(name => SCENARIOS.get(name)).oneOf()
-    s' = initialState(scenario)
+    nondet scenario = SCENARIOS.oneOf()
+    all {
+      // 每个任务编号在场景里至多对应一条 submit 指令，且指令客户端有效
+      scenario.commands.keys().forall(p =>
+        scenario.commands.keys().forall(q =>
+          (scenario.commands.get(p).kind == "submit" and scenario.commands.get(q).kind == "submit"
+            and scenario.commands.get(p).task == scenario.commands.get(q).task) implies p == q)),
+      scenario.commands.keys().forall(c => and {
+        Set("create", "submit", "stop").contains(scenario.commands.get(c).kind),
+        scenario.commands.get(c).kind == "submit" implies scenario.commands.get(c).task != "",
+        Set("phone", "web").contains(scenario.commands.get(c).client),
+      }),
+      s' = initialState(scenario),
+    }
   }
 
   action Submit = {
@@ -504,4 +476,74 @@ module recovery {
     val waiting = s.host.runs.keys().exists(r => s.host.runs.get(r) == "queued")
     waiting implies (heldRuns(s.host) != Set() or s.host.runs.keys().exists(r => isActive(s.host.runs.get(r))))
   }
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 只要宿主机处理请求、网关接收应答、引擎执行并结束任务保持弱公平，在途调用与活跃任务最终都会清空，不会永久卡死。
+  temporal inFlightEventuallyClears =
+    (HostHandles.weakFair(s) and GatewayReceives.weakFair(s) and Work.weakFair(s) and TurnFinished.weakFair(s)) implies
+      and {
+        s.calls.keys().exists(c => s.calls.get(c).op != "none") leadsTo
+          s.calls.keys().forall(c => s.calls.get(c).op == "none"),
+        s.host.runs.keys().exists(r => isActive(s.host.runs.get(r))) leadsTo
+          s.host.runs.keys().forall(r => not(isActive(s.host.runs.get(r)))),
+      }
+}
+
+module recovery {
+  pure val NAMED = Map(
+    // 一个客户端提交后停止
+    "stop" -> {
+      commands: Map(
+        "submit1" -> { kind: "submit", task: "r1", client: "phone" },
+        "stop1" -> { kind: "stop", task: "r1", client: "phone" }
+      ),
+      hasConversation: true, restores: 1, connects: 3, confirmations: 1,
+    },
+    // 两个客户端各提交一个任务，恢复后都可能去确认
+    "queue" -> {
+      commands: Map(
+        "submit1" -> { kind: "submit", task: "r1", client: "phone" },
+        "submit2" -> { kind: "submit", task: "r2", client: "web" }
+      ),
+      hasConversation: true, restores: 1, connects: 2, confirmations: 2,
+    },
+    // 备份里还没有这个会话
+    "newConversation" -> {
+      commands: Map(
+        "create1" -> { kind: "create", task: "", client: "phone" },
+        "submit1" -> { kind: "submit", task: "r1", client: "phone" }
+      ),
+      hasConversation: false, restores: 1, connects: 3, confirmations: 1,
+    },
+    // 以上全部混在一起；状态太多，只用于随机模拟和重放
+    "busy" -> {
+      commands: Map(
+        "create1" -> { kind: "create", task: "", client: "phone" },
+        "submit1" -> { kind: "submit", task: "r1", client: "phone" },
+        "stop1" -> { kind: "stop", task: "r1", client: "phone" },
+        "submit2" -> { kind: "submit", task: "r2", client: "web" },
+        "stop2" -> { kind: "stop", task: "r2", client: "phone" },
+        "submit3" -> { kind: "submit", task: "r3", client: "web" }
+      ),
+      hasConversation: false, restores: 3, connects: 10, confirmations: 4,
+    }
+  )
+
+  import recoveryProtocol(SCENARIOS = NAMED.keys().map(name => NAMED.get(name))).*
+
+  /// 穷举检查用：除 busy 外的全部场景。
+  action initExhaustive = {
+    nondet scenario = NAMED.keys().exclude(Set("busy")).map(name => NAMED.get(name)).oneOf()
+    s' = initialState(scenario)
+  }
+
+  /// 活性检查用（TLC 时序检验聚焦单场景提交+停止+灾备恢复）。
+  action initLiveness = s' = initialState({
+    commands: Map(
+      "submit1" -> { kind: "submit", task: "r1", client: "phone" },
+      "stop1" -> { kind: "stop", task: "r1", client: "phone" }
+    ),
+    hasConversation: true, restores: 1, connects: 2, confirmations: 1,
+  })
 }

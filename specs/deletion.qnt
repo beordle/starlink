@@ -116,6 +116,13 @@ module deletionProtocol {
 
   /// 结束的会话不会再有新版本，所以对象删掉之后没有东西引用它们。
   invariant endedStaysEnded = s.ended implies s.committed == Set()
+
+  // ---------------------------------------------------------------- 活性性质（TLC）
+
+  /// 会话一旦永久结束，只要失联大脑最终停止且删除/归档持续推进，删除流程必将收敛到已记录完成。
+  temporal endedEventuallyRecords =
+    (BrainStops.weakFair(s) and DeleteObject.weakFair(s) and Record.weakFair(s)) implies
+      (s.ended leadsTo s.recorded)
 }
 
 module deletion {
