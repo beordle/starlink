@@ -40,16 +40,25 @@ export interface NodeSyncResponse {
   readonly brains: readonly DesiredBrain[];
 }
 
+/** 大脑数据存在哪里。只在编排方配置，写入与删除因此不会指向不同的地方。 */
+export interface BrainStorage {
+  /** `cloudfs-metadata` 的地址。 */
+  readonly metadataUrl: string;
+  /** 桶的地址：`https://BUCKET.HOST` 或 `https://HOST/BUCKET`。 */
+  readonly objectsUrl: string;
+  readonly region: string;
+  /** 大脑数据的对象名前缀，首尾没有 `/`。 */
+  readonly prefix: string;
+  readonly accessKey: string;
+  readonly secretKey: string;
+  readonly sessionToken?: string;
+}
+
 /** 启动一个大脑所需的秘密，只在内存中传递和保存。 */
 export interface BrainSecrets {
   /** 网关签发的一次性启动授权（§6.6 第 4 点）。 */
   readonly launchGrant: string;
-  readonly storage: {
-    readonly metadataToken: string;
-    readonly accessKey: string;
-    readonly secretKey: string;
-    readonly sessionToken?: string;
-  };
+  readonly storage: BrainStorage & { readonly metadataToken: string };
   /** 模型凭据，以环境变量交给引擎。 */
   readonly engineEnv: Readonly<Record<string, string>>;
 }

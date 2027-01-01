@@ -297,6 +297,10 @@ export class StatelessAgentGateway {
           "ALTER TABLE agent_registry RENAME COLUMN allocated_gen_ceiling TO connection_generation",
         );
       }
+      if (existingVersion === 415) {
+        // 416：用户解绑的时间。此前解绑的没有记录，它们的数据因此不会被自动删除。
+        this.controlDb.exec("ALTER TABLE cloud_agents ADD COLUMN unbound_at_ms INTEGER");
+      }
       this.controlDb.exec(GATEWAY_CONTROL_SCHEMA_SQL);
       if (existingVersion === 411) {
         this.controlDb.exec(`
@@ -1482,6 +1486,7 @@ export class StatelessAgentGateway {
     let announceUnbound: () => void;
     try {
       disconnectRevoked = this.registry.revokeInTx(agentId, this.now());
+      this.cloudAgents.recordUnboundInTx(agentId, this.now());
       announceUnbound = this.machineBindings.removeAllInTx(agentId);
       // Only never-delivered `pending` commands can be truthfully recorded as `cancelled`.
       // Already-dispatched (`claimed` / `dispatched_unconfirmed`) commands scrub `command_json = NULL` and stay `dispatched_unconfirmed`! (Probe C)

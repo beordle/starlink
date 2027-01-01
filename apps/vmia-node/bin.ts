@@ -15,7 +15,7 @@ interface NodeConfig extends BrainHostOptions {
   readonly nodeId: string;
   /** `agent-orchestrator node-token` 的输出。 */
   readonly nodeToken: string;
-  /** 最多同时运行多少个大脑；每个执行过任务的约占 1.2 GB 内存。 */
+  /** 最多同时运行多少个大脑；每个执行过任务的约占 315 MB 内存。 */
   readonly capacity: number;
 }
 

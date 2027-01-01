@@ -146,7 +146,7 @@ sudo node apps/vmia-node/bin.ts --config node.json
 
 - 模型凭据写在编排方配置的 `engineEnv` 里，以环境变量交给 Codex，目前所有大脑共用一份。
 - 只能运行一个编排方进程；它停机时，运行中的大脑和消息收发不受影响。
-- 解绑 Agent 后大脑会停止，但它在对象存储里的数据目前不会自动删除。
+- 解绑 Agent 后大脑立即停止；它的数据再保留 7 天（`dataRetentionMs`），然后从对象存储删除，无法恢复。
 
 ### 开放本机的 HTTP 服务
 
@@ -168,7 +168,7 @@ sudo node apps/vmia-node/bin.ts --config node.json
 ```bash
 npm ci
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (3/3) + 镜像打包 (1/1) -> 158/158 PASS
+npm test              # S0-2..S0-4 真三进程 E2E (3/3) + VF1..VF10 Starlink-Forward 故障注入与实时代理 (10/10) + 隧道池 (2/2) + 包边界 (2/2) + 连接 Supervisor (13/13) + 信箱派发与定序 (14/14) + 宿主机信箱与到期 (4/4) + 升级 (4/4) + 客户端发件箱 (16/16) + 客户端鉴权 (7/7) + 宿主机登记与鉴权 (16/16) + 云端启动授权 (12/12) + Endpoint 流式转发 (13/13) + 隧道传输固定场景 (4/4) + 属性测试 (10/10) + 大脑与机器 (14/14) + 唤醒判断 (7/7) + cloudfs 元数据 (3/3) + 编排 (4/4) + 数据删除 (4/4) + 镜像打包 (1/1) -> 163/163 PASS
 sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、系统用户与防火墙，vmia 用替身 (4/4)
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
 npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器与宿主机内核上重放并逐步比对

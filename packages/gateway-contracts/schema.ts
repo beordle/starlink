@@ -8,7 +8,7 @@
  */
 
 export const AGENT_HOST_SCHEMA_VERSION = 411;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 415;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 416;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 412;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -273,7 +273,8 @@ CREATE TABLE IF NOT EXISTS cloud_agents (
   host_event_log_id       TEXT,
   host_head_pts           INTEGER NOT NULL DEFAULT 0,
   idle_since_ms           INTEGER NOT NULL,
-  wake_requested_until_ms INTEGER NOT NULL DEFAULT 0
+  wake_requested_until_ms INTEGER NOT NULL DEFAULT 0,
+  unbound_at_ms           INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_cloud_agents_orchestrator ON cloud_agents (orchestrator_id);
 

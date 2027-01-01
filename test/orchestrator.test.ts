@@ -17,13 +17,15 @@ import { NODE_LOST_AFTER_MS, type BrainSecrets } from "@starlink/gateway-contrac
 import { makeMemoryHostKeyStore, waitForCondition } from "@starlink/gateway-testkit";
 import { startNodeAgent, type BrainRunner } from "@starlink/vmia-node";
 
+import { openBrainStorage } from "./support/brainStorage.ts";
 import { ACCOUNT, CODEX, setUp } from "./support/machineWorld.ts";
 
 const NODE_SECRET = "n".repeat(32);
 
-const setUpCloud = async (t: TestContext) => {
+const setUpCloud = async (t: TestContext, dataRetentionMs?: number) => {
   const world = await setUp(t);
   const { dir, gateway, users, orchestrators, track } = world;
+  const storage = await openBrainStorage(t);
   const notices: string[] = [];
   const onNotice = ({ code }: { readonly code: string }): void => void notices.push(code);
 
@@ -39,9 +41,10 @@ const setUpCloud = async (t: TestContext) => {
         clientAuthenticator: makeJwtClientAuthenticator(users),
         nodeSecret: NODE_SECRET,
         imageDigest: "a".repeat(64),
-        storage: { metadataSecret: "m".repeat(32), accessKey: "ak", secretKey: "sk" },
+        storage: storage.options,
         engineEnv: { ENGINE_KEY: "k" },
         idleMs: 300,
+        dataRetentionMs,
         onNotice,
       }),
     );
@@ -110,7 +113,7 @@ const setUpCloud = async (t: TestContext) => {
     });
     return { status: res.status, ...((await res.json()) as { agentId: string; code?: string }) };
   };
-  return { ...world, openOrchestrator, openNode, runningBrain, asleep, createAgent, brains, history, notices };
+  return { ...world, openOrchestrator, openNode, runningBrain, asleep, createAgent, brains, history, notices, storage };
 };
 
 test("发消息唤醒休眠的大脑，命令在机器上执行，做完再休眠；下次唤醒接着原来的会话", async (t) => {
@@ -169,6 +172,34 @@ test("T183/T193：编排方与节点程序重启都不影响运行中的大脑�
   const launched = s.history.length;
   await new Promise((resolve) => setTimeout(resolve, 1_500));
   assert.deepEqual([s.brains.size, s.history.length], [0, launched]);
+});
+
+test("T194：解绑满期限后大脑的数据被删除，别的 Agent 的数据不动", async (t) => {
+  const s = await setUpCloud(t, 2_000);
+  const orchestrator = await s.openOrchestrator();
+  s.openNode(orchestrator.url);
+  const { machineId } = await s.enroll("box");
+  await s.startMachine("box");
+  const [gone, kept] = [
+    await s.createAgent(orchestrator.url, "r1"),
+    await s.createAgent(orchestrator.url, "r2"),
+  ];
+  for (const { agentId } of [gone, kept]) await s.storage.write(agentId, 2);
+  await s.bind(gone.agentId, machineId, "work");
+  await s.submit(gone.agentId, "sleep 60");
+  await s.runningBrain();
+
+  const unboundAt = Date.now();
+  assert.equal((await s.api("DELETE", `/v1/agents/${gone.agentId}`)).status, 200);
+  await s.asleep();
+  assert.equal(s.storage.objectsOf(gone.agentId).length, 2);
+  // 没有别的变化时，编排方最迟等网关的一次长轮询结束才发现到期；这里用一次创建让它提前返回。
+  await new Promise((resolve) => setTimeout(resolve, unboundAt + 2_100 - Date.now()));
+  await s.createAgent(orchestrator.url, "r3");
+  await waitForCondition("data deleted", () => s.storage.objectsOf(gone.agentId).length, (n) => n === 0);
+  assert.equal(s.storage.objectsOf(kept.agentId).length, 2);
+  assert.equal(await s.storage.open(kept.agentId), 200);
+  assert.equal(await s.storage.open(gone.agentId), 409);
 });
 
 test("启动表：失联之后须声明“可能仍在运行”，直到有一次启动真正拿到授权；反复启动失败时逐次延后", () => {

@@ -6,7 +6,7 @@
  */
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS sessions (
   session        TEXT PRIMARY KEY,
@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS packs (
   pack_id   TEXT NOT NULL,
   pack_json TEXT NOT NULL,
   UNIQUE (session, pack_id)
+);
+-- 已永久结束的会话；名字不能再用
+CREATE TABLE IF NOT EXISTS ended_sessions (
+  session     TEXT PRIMARY KEY,
+  ended_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_packs_session ON packs (session, position);
 `;
@@ -49,7 +54,7 @@ export interface SessionCommit {
   readonly removed: readonly string[];
 }
 
-/** 实例收到后会放弃会话并结束，因此只用于“已被别人接管”，不能用来表示别的错误。 */
+/** 实例收到后会放弃会话并结束，因此只用于“已被别人接管”或“会话已永久结束”，不能用来表示别的错误。 */
 export class SessionConflict extends Error {
   readonly reason: "stale_term" | "stale_version";
 
@@ -89,6 +94,9 @@ export class SessionStore {
   /** 成为新的写者；此前的写者在下一次提交时被拒绝。会话不存在时建立。 */
   open(session: string): OpenedSession {
     return this.inTx(() => {
+      if (this.db.prepare("SELECT 1 FROM ended_sessions WHERE session = ?").get(session)) {
+        throw new SessionConflict("stale_term");
+      }
       const row = this.db
         .prepare(
           `INSERT INTO sessions (session, term) VALUES (?, 1)
@@ -141,6 +149,16 @@ export class SessionStore {
         )
         .run(request.log_position, request.commit, session);
       return { version: String(row.version + 1) };
+    });
+  }
+
+  /** 永久结束会话：清单删除，此后不能再打开或提交，于是对象存储里的内容可以放心删除。可以重复调用。 */
+  end(session: string, nowMs: number): Record<string, never> {
+    return this.inTx(() => {
+      this.db.prepare("INSERT INTO ended_sessions VALUES (?, ?) ON CONFLICT DO NOTHING").run(session, nowMs);
+      this.db.prepare("DELETE FROM packs WHERE session = ?").run(session);
+      this.db.prepare("DELETE FROM sessions WHERE session = ?").run(session);
+      return {};
     });
   }
 

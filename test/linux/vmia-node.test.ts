@@ -22,7 +22,15 @@ const UID_BASE = 310_000;
 const IMAGE = "a".repeat(64);
 const SECRETS: BrainSecrets = {
   launchGrant: "grant-secret",
-  storage: { metadataToken: "metadata-secret", accessKey: "ak", secretKey: "storage-secret" },
+  storage: {
+    metadataUrl: "https://metadata.test",
+    objectsUrl: "https://objects.test/brains",
+    region: "r1",
+    prefix: "brains",
+    metadataToken: "metadata-secret",
+    accessKey: "ak",
+    secretKey: "storage-secret",
+  },
   engineEnv: { ENGINE_KEY: "engine-secret" },
 };
 
@@ -47,12 +55,6 @@ const openNode = async (t: TestContext, vmiaScript: string, extra: Partial<Brain
       uidBase: UID_BASE,
       uidCount: 2,
       allowedInternalEndpoints: [],
-      storage: {
-        metadataUrl: "https://metadata.test",
-        objectsUrl: "https://objects.test/brains",
-        region: "r1",
-        prefix: "brains",
-      },
       localDataLimit: "1G",
       stopGraceMs: 300,
       ...extra,

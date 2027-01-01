@@ -37,12 +37,6 @@ export interface BrainHostOptions {
   readonly uidCount: number;
   /** 大脑只能访问公网；这里列出例外，形如 `10.0.0.5:443`，见 `firewall.ts`。 */
   readonly allowedInternalEndpoints: readonly string[];
-  readonly storage: {
-    readonly metadataUrl: string;
-    readonly objectsUrl: string;
-    readonly region: string;
-    readonly prefix: string;
-  };
   /** 大脑数据在本机最多占用的磁盘，写法同 vmia，例如 `2G`。 */
   readonly localDataLimit: string;
   readonly memoryMaxBytes?: number;
@@ -113,7 +107,7 @@ export class BrainHost {
     try {
       if (!fs.existsSync(image)) throw new Error(`Image ${launch.imageDigest} is not on this node`);
       const dirs = this.prepareDirectories(launch);
-      await this.run(launchId, image, dirs, await secrets());
+      await this.run(launch, image, dirs, await secrets());
     } finally {
       this.starting.delete(launchId);
     }
@@ -158,24 +152,10 @@ export class BrainHost {
     own(work);
     own(secrets);
     const store = own(path.join(work, "data"));
-    const { metadataUrl, objectsUrl, region, prefix } = this.opts.storage;
-    const storageCredentials = path.join(secrets, "storage");
-    fs.writeFileSync(
-      path.join(store, "remote"),
-      [
-        `session ${launch.dataSession}`,
-        `metadata ${metadataUrl}`,
-        `objects ${objectsUrl}`,
-        `prefix ${prefix}`,
-        `region ${region}`,
-        `credentials ${storageCredentials}`,
-        "",
-      ].join("\n"),
-    );
     return {
       uid,
       store,
-      storageCredentials,
+      storageCredentials: path.join(secrets, "storage"),
       vmiaHome: own(path.join(work, "vmia")),
       /** 客体只看得到这一个目录，看不到存储凭据。 */
       guestSecrets: own(path.join(secrets, "guest")),
@@ -192,7 +172,7 @@ export class BrainHost {
   }
 
   private async run(
-    launchId: string,
+    { launchId, dataSession }: BrainLaunch,
     image: string,
     dirs: ReturnType<BrainHost["prepareDirectories"]>,
     secrets: BrainSecrets,
@@ -202,7 +182,20 @@ export class BrainHost {
       fs.writeFileSync(file, text, { mode: 0o400 });
       fs.chownSync(file, uid, uid);
     };
-    const { accessKey, secretKey, sessionToken, metadataToken } = secrets.storage;
+    const { metadataUrl, objectsUrl, region, prefix, accessKey, secretKey, sessionToken, metadataToken } =
+      secrets.storage;
+    fs.writeFileSync(
+      path.join(dirs.store, "remote"),
+      [
+        `session ${dataSession}`,
+        `metadata ${metadataUrl}`,
+        `objects ${objectsUrl}`,
+        `prefix ${prefix}`,
+        `region ${region}`,
+        `credentials ${dirs.storageCredentials}`,
+        "",
+      ].join("\n"),
+    );
     writeSecret(
       dirs.storageCredentials,
       [

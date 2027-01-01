@@ -9,14 +9,23 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 const MIN_SECRET_BYTES = 32;
 
 export function sessionToken(secret: string, session: string): string {
+  return sign(secret, `cloudfs-session:${session}`);
+}
+
+/** 永久结束这一个会话的令牌。只有编排方会算，从不交给节点，所以大脑或节点泄露的令牌不能结束会话。 */
+export function endSessionToken(secret: string, session: string): string {
+  return sign(secret, `cloudfs-end-session:${session}`);
+}
+
+function sign(secret: string, text: string): string {
   if (Buffer.byteLength(secret) < MIN_SECRET_BYTES) {
     throw new Error(`The cloudfs secret must have at least ${MIN_SECRET_BYTES} bytes`);
   }
-  return createHmac("sha256", secret).update(`cloudfs-session:${session}`).digest("base64url");
+  return createHmac("sha256", secret).update(text).digest("base64url");
 }
 
-export function isSessionToken(secret: string, session: string, presented: string): boolean {
-  const expected = Buffer.from(sessionToken(secret, session));
+export function isToken(expectedToken: string, presented: string): boolean {
+  const expected = Buffer.from(expectedToken);
   const given = Buffer.from(presented);
   return given.length === expected.length && timingSafeEqual(given, expected);
 }

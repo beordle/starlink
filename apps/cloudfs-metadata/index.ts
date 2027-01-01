@@ -1,6 +1,8 @@
 /**
  * vmia cloudfs 的元数据服务（规范 §6.7；协议见 vmia `runtime/refactor/63-cloudfs.md` 第 8 节）。
  *
+ * vmia 的协议之外另有一个请求：`DELETE /sessions/{session}` 永久结束会话，供编排方删除数据前调用。
+ *
  * 大脑每次 `fsync` 都经过这里，因此它独立部署，不依赖网关或编排方。只有两种 409 会让大脑放弃会话，
  * 其余任何回答都会被当作暂时故障重试，所以本服务重启或出错不会误停大脑。
  * 只提供明文 HTTP；对外的 TLS 由前面的反向代理负责。
@@ -9,7 +11,7 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 
 import { SessionConflict, SessionStore, type Pack, type SessionCommit } from "./sessionStore.ts";
-import { isSessionToken, sessionToken } from "./sessionToken.ts";
+import { endSessionToken, isToken, sessionToken } from "./sessionToken.ts";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_PACKS_PER_PAGE = 1_000;
@@ -93,9 +95,10 @@ export async function startCloudfsMetadata(opts: {
       throw new RequestRefused(404, "not_found");
     }
     const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
-    if (!token || !isSessionToken(opts.secret, session, token)) {
-      throw new RequestRefused(401, "unauthorized");
-    }
+    const ending = req.method === "DELETE" && action.length === 0;
+    const expected = (ending ? endSessionToken : sessionToken)(opts.secret, session);
+    if (!token || !isToken(expected, token)) throw new RequestRefused(401, "unauthorized");
+    if (ending) return store.end(session, Date.now());
     const route = `${req.method} ${action[0]}`;
     if (route === "POST open" && action.length === 1) return store.open(session);
     if (route === "POST commits" && action.length === 1) {
