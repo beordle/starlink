@@ -11,6 +11,8 @@ type AnyProcess = SimulatedProcess<{ readonly close: () => Promise<void> }>;
 /** `brain` 指当时正在运行的某个大脑；没有就什么也不发生。 */
 export type Fault =
   | { readonly kind: "crash"; readonly target: string; readonly forMs: number }
+  /** `drain`：触发指定网关副本优雅摘流（发送 SOUTH_DRAIN 并进入截止线），随后重启恢复。 */
+  | { readonly kind: "drain"; readonly target: "gateway" | "gateway-2"; readonly forMs: number }
   /** `isolate`：整台节点断网，上面的大脑也一样，但都还活着。 */
   | { readonly kind: "power_off" | "isolate"; readonly node: string; readonly forMs: number }
   | {
@@ -33,6 +35,7 @@ export const makeFaultInjector = ({
   processes,
   nodes,
   vmia,
+  drainGateway,
 }: {
   readonly time: VirtualTime;
   readonly timers: Timers;
@@ -40,6 +43,7 @@ export const makeFaultInjector = ({
   readonly processes: ReadonlyMap<string, AnyProcess>;
   readonly nodes: readonly AnyProcess[];
   readonly vmia: SimulatedVmia;
+  readonly drainGateway?: (target: "gateway" | "gateway-2") => void;
 }) => {
   const resolve = (name: string): string | null => {
     if (name !== "brain") return name;
@@ -62,7 +66,19 @@ export const makeFaultInjector = ({
           if (brain) vmia.crash(brain.launchId); // 编排方会重新启动它。
           return;
         }
-        return restartLater(processes.get(fault.target)!, fault.forMs);
+        const proc = processes.get(fault.target);
+        if (!proc) return;
+        return restartLater(proc, fault.forMs);
+      }
+      case "drain": {
+        const proc = processes.get(fault.target);
+        if (!proc?.current) return;
+        drainGateway?.(fault.target);
+        await timers.sleep(fault.forMs);
+        // 摘流结束后滚动重启该副本，恢复为全新健康 Pod。
+        await proc.stop();
+        await proc.start();
+        return;
       }
       case "power_off": {
         vmia.powerOff(fault.node);
@@ -73,9 +89,9 @@ export const makeFaultInjector = ({
           fault.node,
           ...vmia.running().filter(({ node }) => node === fault.node).map(({ launchId }) => `brain-${launchId}`),
         ];
-        const heals = inside.flatMap((a) =>
-          ["orchestrator", "gateway", "metadata"].map((b) => network.partition(a, b)),
-        );
+        const controlPeers = ["orchestrator", "gateway", "metadata"];
+        if (processes.has("gateway-2")) controlPeers.push("gateway-2");
+        const heals = inside.flatMap((a) => controlPeers.map((b) => network.partition(a, b)));
         await timers.sleep(fault.forMs);
         for (const heal of heals) heal();
         return;

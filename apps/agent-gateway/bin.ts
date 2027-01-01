@@ -46,12 +46,25 @@ const clientAuth = {
 const machineTicketKey = getArg("--machine-ticket-key", "");
 const mailboxKeyFile = getArg("--mailbox-key-file", "");
 const orchestratorJwks = getArg("--orchestrator-jwks", "");
+const recheckMsRaw = getArg("--recheck-ms", "");
+const drainCutoffMsRaw = getArg("--drain-cutoff-ms", "");
+const drainCutoffMs = drainCutoffMsRaw ? Number(drainCutoffMsRaw) : undefined;
 
 const server = await startLiveGatewayServer({
   dbPath,
   port,
+  gatewayId: getArg("--gateway-id", "") || undefined,
   publicUrl: getArg("--public-url", "") || undefined,
   trustForwardedFor: process.argv.includes("--trust-forwarded-for"),
+  credentialRecheckMs: recheckMsRaw ? Number(recheckMsRaw) : undefined,
+  drainTimings:
+    drainCutoffMs !== undefined
+      ? {
+          batchSignalWindowMs: Math.min(5_000, Math.max(50, Math.floor(drainCutoffMs / 2))),
+          hardStreamCutoffOffsetMs: drainCutoffMs,
+          totalGraceBudgetMs: drainCutoffMs + 5_000,
+        }
+      : undefined,
   machineTicketSigner: machineTicketKey
     ? await makeMachineTicketSigner(JSON.parse(readFileSync(machineTicketKey, "utf8")))
     : undefined,
@@ -69,11 +82,24 @@ const server = await startLiveGatewayServer({
 process.stdout.write(
   `GATEWAY_READY ${JSON.stringify({
     pid: process.pid,
+    gatewayId: server.gatewayId,
     port: server.port,
     httpBaseUrl: server.httpBaseUrl,
     wsBaseUrl: server.wsBaseUrl,
   })}\n`,
 );
+
+process.on("SIGUSR1", () => {
+  const res = server.initiatePodDrain();
+  process.stdout.write(
+    `GATEWAY_DRAINING ${JSON.stringify({
+      pid: process.pid,
+      gatewayId: server.gatewayId,
+      newlyEntered: res.newlyEntered,
+      drainFrames: res.drainFrames.length,
+    })}\n`,
+  );
+});
 
 const shutdown = async () => {
   await server.close();
