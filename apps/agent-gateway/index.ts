@@ -230,11 +230,14 @@ export async function startLiveGatewayServer(opts: {
   const machines = new MachineHub({
     registry: kernel.registry,
     bindings: kernel.machineBindings,
+    presence: kernel.machinePresence,
+    onAgentUnblocked: (agentId) => dispatchReady(agentId),
     signer: opts.machineTicketSigner ?? (await makeMachineTicketSigner()),
     memory: podMemoryBudget,
   });
 
   const runtime = ManagedRuntime.make(Layer.empty);
+  const stopping = new AbortController();
 
   const controlSessions = new Map<string, RemoteAgentControlSession>();
   const dataSocketsByAgent = new Map<
@@ -340,6 +343,7 @@ export async function startLiveGatewayServer(opts: {
   const initiatePodDrain: LiveGatewayServerHandle["initiatePodDrain"] = (nowMs = Date.now()) => {
     const res = podDrain.initiateDrain(nowMs);
     if (res.newlyEntered) {
+      stopping.abort();
       directory.markGatewayDraining({
         clusterId,
         gatewayId,
@@ -433,6 +437,8 @@ export async function startLiveGatewayServer(opts: {
     } catch {
       // 控制面暂不可用时保留连接，下次再查。
     }
+    // 别的副本收下的指令、连在别的副本上的机器，都没有通知，在这里补上。
+    for (const agentId of controlSessions.keys()) dispatchReady(agentId);
   };
   const recheckTimer = setInterval(recheckConnections, opts.credentialRecheckMs ?? CREDENTIAL_RECHECK_MS);
   recheckTimer.unref?.();
@@ -495,6 +501,13 @@ export async function startLiveGatewayServer(opts: {
       return { hostEventLogId: res.hostEventLogId, result: res.result as T };
     });
 
+  /** 用户主动读取大脑里的内容。云端大脑若在休眠，这次仍返回离线，但会被唤醒；在运行则不急着休眠。 */
+  const readFromHost: typeof callRemoteHostRpc = (agentId, accountId, method, params) =>
+    Effect.suspend(() => {
+      if (accountId !== null) kernel.cloudAgents.requestWake(accountId, agentId, Date.now());
+      return callRemoteHostRpc(agentId, accountId, method, params);
+    });
+
   const dispatcherScope = await runtime.runPromise(Scope.make());
   const dispatcher = await runtime.runPromise(
     makeMailboxDispatcher({
@@ -524,6 +537,9 @@ export async function startLiveGatewayServer(opts: {
       },
     }).pipe(Scope.provide(dispatcherScope)),
   );
+  const dispatchReady = (agentId: string): void => {
+    void runtime.runPromise(dispatcher.dispatchReady(agentId)).catch(() => {});
+  };
 
   // HTTP Server + WebSocket Upgrade Router (`B24` `maxPayload` DoS bounds enforced at WS framing layer):
   const wssNorthbound = new WebSocketServer({
@@ -691,6 +707,8 @@ export async function startLiveGatewayServer(opts: {
           handle,
         )),
     registry: kernel.registry,
+    cloudAgents: kernel.cloudAgents,
+    stopping: stopping.signal,
     machineBindings: kernel.machineBindings,
     unbindAgent: (accountId, agentId) => void kernel.revokeAgentCredential(accountId, agentId),
     onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
@@ -965,6 +983,22 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
 
+      if (frame.type === "SOUTH_HOST_STATE") {
+        try {
+          kernel.cloudAgents.recordHostState(session.handle, frame, Date.now());
+        } catch (err) {
+          // 没有记下就不能处理之后的应答，否则网关会以为大脑空闲。断开后宿主机重连时会再报告。
+          if (controlSessions.get(agentId) !== session) return;
+          dropControlSession(
+            session,
+            err instanceof ProtocolInvariantError
+              ? err
+              : new ProtocolInvariantError("CONTROL_PLANE_UNAVAILABLE", String(err), true),
+          );
+        }
+        return;
+      }
+
       if (frame.type === "SOUTH_COMMITTED_BATCH") {
         kernel.onCommittedBatch({
           agentId: session.agentId,
@@ -1062,7 +1096,7 @@ export async function startLiveGatewayServer(opts: {
     };
     sendJson(ws, welcome);
 
-    void runtime.runPromise(dispatcher.dispatchReady(agentId)).catch(() => {});
+    dispatchReady(agentId);
   };
 
   const openDataTunnel = (ws: WebSocket, identity: SouthIdentity, hello: DataHello): void => {
@@ -1385,7 +1419,23 @@ export async function startLiveGatewayServer(opts: {
                   afterPts: msg.params.afterPts,
                   maxBytes: msg.params.maxBytes,
                   hotWindowLimit: msg.params.hotWindowLimit,
-                });
+                }).pipe(
+                  // 打开 App 就会同步，因此只在大脑里确有新内容时才唤醒它。
+                  Effect.tapError((err) =>
+                    Effect.sync(() => {
+                      if (
+                        err.code === "AGENT_OFFLINE" &&
+                        kernel.cloudAgents.hasNewerThan(msg.params.agentId, msg.params)
+                      ) {
+                        kernel.cloudAgents.requestWake(
+                          session.accountId,
+                          msg.params.agentId,
+                          Date.now(),
+                        );
+                      }
+                    }),
+                  ),
+                );
                 if (result.kind === "too_long" || !result.hasMore) {
                   const settledPts =
                     result.kind === "too_long"
@@ -1414,7 +1464,7 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "timeline.getRange": {
-                const { hostEventLogId, result } = yield* callRemoteHostRpc(
+                const { hostEventLogId, result } = yield* readFromHost(
                   msg.params.agentId,
                   session.accountId,
                   "host.getTimelineRange",
@@ -1447,7 +1497,7 @@ export async function startLiveGatewayServer(opts: {
                     ),
                   );
                 }
-                const { hostEventLogId, result } = yield* callRemoteHostRpc(
+                const { hostEventLogId, result } = yield* readFromHost(
                   msg.params.agentId,
                   session.accountId,
                   "host.loadOlderConversations",
@@ -1469,7 +1519,7 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "run.getPromptDetail": {
-                const { result } = yield* callRemoteHostRpc(
+                const { result } = yield* readFromHost(
                   msg.params.agentId,
                   session.accountId,
                   "host.getRunPromptDetail",
@@ -1483,7 +1533,7 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "recovery.getScope": {
-                const { result } = yield* callRemoteHostRpc(
+                const { result } = yield* readFromHost(
                   msg.params.agentId,
                   session.accountId,
                   "host.getRecoveryScope",
@@ -1495,7 +1545,7 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "recovery.resumeQueue": {
-                const { result } = yield* callRemoteHostRpc(
+                const { result } = yield* readFromHost(
                   msg.params.agentId,
                   session.accountId,
                   "host.resumeConversationQueue",
@@ -1734,6 +1784,7 @@ export async function startLiveGatewayServer(opts: {
     debugSouthControlClients: () => wssSouthControl.clients,
     debugSouthDataClients: () => wssSouthData.clients,
     close: async () => {
+      stopping.abort();
       clearInterval(recheckTimer);
       for (const ctrl of controlSessions.values()) {
         if (ctrl.heartbeatTimer) {

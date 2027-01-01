@@ -8,7 +8,7 @@
  */
 
 export const AGENT_HOST_SCHEMA_VERSION = 411;
-export const GATEWAY_CONTROL_SCHEMA_VERSION = 414;
+export const GATEWAY_CONTROL_SCHEMA_VERSION = 415;
 export const CLIENT_REPLICA_SCHEMA_VERSION = 412;
 
 export const AGENT_HOST_SCHEMA_SQL = `
@@ -259,6 +259,23 @@ CREATE TABLE IF NOT EXISTS machine_bindings (
   created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_machine_bindings_machine ON machine_bindings (machine_id);
+
+CREATE TABLE IF NOT EXISTS machine_presence (
+  machine_id            TEXT PRIMARY KEY,
+  connection_generation INTEGER NOT NULL,
+  online_until_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cloud_agents (
+  agent_id                TEXT PRIMARY KEY,
+  orchestrator_id         TEXT NOT NULL,
+  host_busy               INTEGER NOT NULL DEFAULT 0,
+  host_event_log_id       TEXT,
+  host_head_pts           INTEGER NOT NULL DEFAULT 0,
+  idle_since_ms           INTEGER NOT NULL,
+  wake_requested_until_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_agents_orchestrator ON cloud_agents (orchestrator_id);
 
 CREATE TABLE IF NOT EXISTS mailbox_commands (
   agent_id                TEXT NOT NULL,

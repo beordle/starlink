@@ -1,5 +1,6 @@
 /**
- * 规范 §6.7 第 1–4 点：大脑经网关或直接操作另一台机器（T181、T184–T191 中不依赖 vmia 的部分）。
+ * 规范 §6.7 第 1–5 点：大脑经网关或直接操作另一台机器，以及何时需要大脑运行
+ * （T176–T179、T181、T184–T191 中不依赖 vmia 与编排方的部分）。
  *
  * 网关、宿主机、机器都走真实的 HTTP / WebSocket、签名与子进程；只有 Codex 用替身 `fakeCodex.ts`，
  * 它把提示词当作命令发往执行端，所以任务的输出就是命令的输出。
@@ -15,16 +16,24 @@ import { fileURLToPath } from "node:url";
 
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
 import { makeJwtClientAuthenticator } from "@starlink/agent-gateway/clientAuth";
+import { makeJwtOrchestratorAuthenticator } from "@starlink/agent-gateway/orchestratorAuth";
 import {
   generateHostKey,
+  runCloudHost,
   signWithHostKey,
   type AgentHostDaemonHandle,
 } from "@starlink/agent-host-runtime";
 import { createAmgMobileWebSdk } from "@starlink/gateway-client-runtime";
-import { MACHINE_TICKET_TTL_MS, type MachineBindingView } from "@starlink/gateway-contracts";
+import {
+  MACHINE_TICKET_TTL_MS,
+  WAKE_REQUEST_MS,
+  type CloudAgentStates,
+  type MachineBindingView,
+} from "@starlink/gateway-contracts";
 import {
   createTestIdentityProvider,
   isPidAlive,
+  makeMemoryHostKeyStore,
   openSouthConnection,
   startEnrolledHost,
   waitForCondition,
@@ -43,8 +52,13 @@ const setUp = async (t: TestContext) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-machines-"));
   const users = await createTestIdentityProvider();
   const signer = await makeMachineTicketSigner();
+  const orchestrators = await createTestIdentityProvider({
+    issuer: "https://orchestrator.test",
+    audience: "agent-gateway-launch",
+  });
   const gateway = await startLiveGatewayServer({
     clientAuthenticator: makeJwtClientAuthenticator(users),
+    orchestratorAuthenticator: makeJwtOrchestratorAuthenticator({ ...orchestrators, clientAuth: users }),
     machineTicketSigner: signer,
     credentialRecheckMs: 50,
   });
@@ -131,29 +145,70 @@ const setUp = async (t: TestContext) => {
     return { status, ...body };
   };
 
-  const phone = track(
-    createAmgMobileWebSdk({
-      gatewayHttpBaseUrl: gateway.httpBaseUrl,
-      gatewayWsBaseUrl: gateway.wsBaseUrl,
-      accessToken: () => users.issue(ACCOUNT),
-      accountId: ACCOUNT,
-      deviceId: "phone",
-      dbDir: dir,
-    }),
-  );
-  await phone.connect();
+  const orchestrate = async (
+    method: string,
+    route: string,
+    body?: object,
+    orchestratorId = "cloud",
+  ): Promise<any> => {
+    const res = await fetch(`${gateway.httpBaseUrl}${route}`, {
+      method,
+      headers: { Authorization: `Bearer ${await orchestrators.issue(orchestratorId)}` },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    assert.equal(res.status, 200, `${method} ${route}`);
+    return res.json();
+  };
+  let launches = 0;
+  /** 编排方启动一次大脑；数据留在同一个文件里，每次都是新的密钥。 */
+  const wakeBrain = async (agentId: string) => {
+    const { launchGrant } = await orchestrate("POST", `/v1/agents/${agentId}/launches`, {
+      launchId: `l-${++launches}`,
+      previousInstance: "terminated",
+      dataOrigin: "same_volume",
+    });
+    const host = track(
+      runCloudHost({
+        gatewayUrl: gateway.httpBaseUrl,
+        dbPath: path.join(dir, `${agentId}.sqlite`),
+        workspaceDir: path.join(dir, `${agentId}-state`),
+        keyStore: makeMemoryHostKeyStore(),
+        readLaunchGrant: async () => launchGrant,
+        reconnectDelayMs: 20,
+        retryIntervalMs: 20,
+        executeOnMachine: { codexPath: CODEX },
+        acpCommand: CODEX,
+        acpArgs: ["acp"],
+      }),
+    );
+    await waitForCondition("brain online", host.current, Boolean);
+    return host;
+  };
+
+  /** 每台设备有自己的本地副本。 */
+  const openApp = async (deviceId: string) => {
+    const dbDir = path.join(dir, `app-${deviceId}`);
+    fs.mkdirSync(dbDir);
+    const app = track(
+      createAmgMobileWebSdk({
+        gatewayHttpBaseUrl: gateway.httpBaseUrl,
+        gatewayWsBaseUrl: gateway.wsBaseUrl,
+        accessToken: () => users.issue(ACCOUNT),
+        accountId: ACCOUNT,
+        deviceId,
+        dbDir,
+      }),
+    );
+    await app.connect();
+    return app;
+  };
+  const phone = await openApp("phone");
   let tasks = 0;
-  /** 让大脑执行一条命令，返回回复正文。 */
   const conversations = new Set<string>();
-  /** 让大脑执行一条命令并返回回复；不指定会话则新建一个。 */
-  const run = async (
-    brain: AgentHostDaemonHandle,
-    command: string,
-    conversation?: string,
-  ): Promise<string> => {
+  /** 提交一个任务，内容就是要执行的命令；不指定会话则新建一个。 */
+  const submit = async (agentId: string, command: string, conversation?: string) => {
     const id = `r${++tasks}`;
     const conversationId = conversation ?? `cv-${id}`;
-    const { agentId } = brain;
     const nowMs = Date.now();
     if (!conversations.has(conversationId)) {
       conversations.add(conversationId);
@@ -176,9 +231,17 @@ const setUp = async (t: TestContext) => {
         nowMs,
       },
     });
+    return { id, conversationId, commandId: `submit-${id}` };
+  };
+  /** 等任务结束，返回回复。 */
+  const replyOf = async (
+    brain: AgentHostDaemonHandle,
+    { id, conversationId }: { readonly id: string; readonly conversationId: string },
+  ): Promise<string> => {
     await waitForCondition(
       `task ${id}`,
-      () => brain.kernel.getRunStatus(id),
+      // 还在信箱里的任务，大脑并不知道。
+      () => brain.kernel.db.prepare("SELECT 1 FROM runs WHERE run_id = ?").get(id) && brain.kernel.getRunStatus(id),
       (status) => status === "completed" || status === "failed",
     );
     const { items } = brain.kernel.getTimelineRange({
@@ -188,8 +251,14 @@ const setUp = async (t: TestContext) => {
     }) as unknown as { items: { itemId: string }[] };
     return JSON.stringify(items.find((item) => item.itemId === `a-${id}`));
   };
+  const run = async (
+    brain: AgentHostDaemonHandle,
+    command: string,
+    conversation?: string,
+  ): Promise<string> => replyOf(brain, await submit(brain.agentId, command, conversation));
   return {
     dir, users, signer, gateway, api, enroll, startMachine, startBrain, bind, run, close, track, notices, routes,
+    orchestrate, wakeBrain, openApp, phone, submit, replyOf,
   };
 };
 
@@ -273,7 +342,7 @@ test("T185：同一目录默认只给一台 Agent；明确同意后才共用", a
 });
 
 test("T187：没有绑定、机器离线或引擎不支持时明确失败，命令不在大脑里执行；机器回来后照常使用", async (t) => {
-  const { dir, enroll, startMachine, startBrain, bind, run, close, notices } = await setUp(t);
+  const { dir, enroll, startMachine, startBrain, bind, run, close, notices, gateway } = await setUp(t);
   const { machineId } = await enroll("box");
   const brain = await startBrain("ag-a");
   const marker = path.join(dir, "executed");
@@ -281,6 +350,8 @@ test("T187：没有绑定、机器离线或引擎不支持时明确失败，命�
 
   assert.match(await attempt(), /No machine is assigned/);
   await bind("ag-a", machineId, "work");
+  // 网关以为机器在线（例如持有连接的副本刚刚崩溃），任务因此照常派发。
+  gateway.kernel.machinePresence.keepOnline([{ machineId, connectionGeneration: 0 }], Date.now());
   assert.match(await attempt(), /REMOTE_UNAVAILABLE/);
   assert.ok(notices.includes("MACHINE_OFFLINE"));
   assert.equal(fs.existsSync(marker), false);
@@ -545,4 +616,103 @@ test("直连地址没有反应时，约 1 秒后改走中转", async (t) => {
   await bind("ag-a", machineId, "work");
   assert.match(await run(brain, "echo hello"), /hello/);
   assert.match(routes.at(-1)!, /through the gateway; direct connection failed: Timed out/);
+});
+
+const AGENT_ACCOUNT = { accountId: ACCOUNT, displayName: "云端" };
+
+test("T176/T177/T178：大脑只在有事可做时才需要运行：机器离线时任务留在信箱，上线后唤醒并执行", async (t) => {
+  const s = await setUp(t);
+  const { agentId } = await s.orchestrate("POST", "/v1/agents", { requestId: "r1", ...AGENT_ACCOUNT });
+  const { machineId } = await s.enroll("box");
+  await s.bind(agentId, machineId, "work");
+  const states = (since = ""): Promise<CloudAgentStates> =>
+    s.orchestrate("GET", `/v1/cloud-agents/state?since=${since}`);
+  const settled = (needed: boolean) =>
+    waitForCondition(`needed=${needed}`, () => s.gateway.kernel.cloudAgents.list("cloud", Date.now()), ({ agents }) => agents[0]!.needed === needed);
+
+  const fresh = await states();
+  assert.deepEqual(fresh.agents.map((a) => [a.agentId, a.revoked, a.needed]), [[agentId, false, false]]);
+  assert.deepEqual((await s.orchestrate("GET", "/v1/cloud-agents/state", undefined, "other")).agents, []);
+
+  // 新建会话不需要机器，因此先唤醒一次；任务仍在等机器。
+  const waiting = states(fresh.version);
+  const task = await s.submit(agentId, "echo ran on $STARLINK_EXEC_OWNER");
+  assert.equal((await waiting).agents[0]!.needed, true);
+  const first = await s.wakeBrain(agentId);
+  await settled(false);
+  const pending = () =>
+    s.gateway.kernel.listMailboxEntries(ACCOUNT, agentId).map((e) => [e.clientCommandId, e.status]);
+  assert.deepEqual(pending(), [[task.commandId, "pending"]]);
+  await s.close(first);
+  const asleep = await states();
+  assert.equal(asleep.agents[0]!.needed, false);
+  const withdrawn = await s.submit(agentId, "echo never", task.conversationId);
+  assert.ok(s.gateway.kernel.cancelMailboxCommand(ACCOUNT, agentId, withdrawn.commandId));
+  assert.equal((await states()).version, asleep.version);
+
+  // 机器上线，编排方随即得知，唤醒后任务自动开始。
+  const noticed = states(asleep.version);
+  await s.startMachine("box");
+  assert.equal((await noticed).agents[0]!.needed, true);
+  const second = await s.wakeBrain(agentId);
+  assert.match(await s.replyOf(second.current()!, task), new RegExp(`ran on ${machineId}`));
+  const { agents } = await settled(false);
+  assert.ok(agents[0]!.idleSinceMs > asleep.agents[0]!.idleSinceMs);
+
+  // 大脑在任务执行中停掉：仍然需要它，接着启动即可收尾。
+  const pidFile = path.join(s.dir, "pid");
+  await s.submit(agentId, `echo $$ > ${pidFile}; sleep 30`);
+  await pidFrom(pidFile);
+  await s.close(second);
+  assert.equal((await states()).agents[0]!.needed, true);
+  await s.wakeBrain(agentId);
+  await settled(false);
+
+  s.gateway.revokeAgent(ACCOUNT, agentId);
+  const revoked = (await states()).agents[0]!;
+  assert.deepEqual([revoked.revoked, revoked.needed], [true, false]);
+});
+
+test("读取休眠大脑里的内容会唤醒它；已经看过全部内容的客户端与未读标记不会", async (t) => {
+  const s = await setUp(t);
+  const { agentId } = await s.orchestrate("POST", "/v1/agents", { requestId: "r1", ...AGENT_ACCOUNT });
+  const state = () => s.gateway.kernel.cloudAgents.list("cloud", Date.now()).agents[0]!;
+  const offline = { code: "AGENT_OFFLINE" };
+  // 从未运行过的大脑里什么也没有。
+  await assert.rejects(s.phone.syncAgent(agentId), offline);
+  assert.equal(state().needed, false);
+
+  const { machineId } = await s.enroll("box");
+  await s.startMachine("box");
+  await s.bind(agentId, machineId, "work");
+  const brain = await s.wakeBrain(agentId);
+  const task = await s.submit(agentId, "echo hi");
+  await s.replyOf(brain.current()!, task);
+  await waitForCondition("idle", state, ({ needed }) => !needed);
+  await s.phone.syncAgent(agentId);
+  await s.close(brain);
+
+  await assert.rejects(s.phone.syncAgent(agentId), offline);
+  await s.phone.submitMailboxCommand({
+    agentId,
+    clientCommandId: "read",
+    command: {
+      kind: "conversation.markRead",
+      conversationId: task.conversationId,
+      readVisibleSeq: 1,
+      nowMs: Date.now(),
+    },
+  });
+  assert.equal(state().needed, false);
+
+  const tablet = await s.openApp("tablet");
+  await assert.rejects(tablet.syncAgent(agentId), offline);
+  const woken = state();
+  assert.equal(woken.needed, true);
+  assert.ok(woken.idleSinceMs > Date.now());
+  assert.ok(woken.idleSinceMs <= Date.now() + WAKE_REQUEST_MS);
+  // 唤醒之后，平板不必再做什么就能追平，攒下的未读标记也一并送达。
+  await s.wakeBrain(agentId);
+  await waitForCondition("tablet caught up", () => JSON.stringify(tablet.getSnapshot()), (v) => v.includes(task.conversationId));
+  await waitForCondition("read delivered", () => s.gateway.kernel.getPendingMailboxCount(agentId), (n) => n === 0);
 });

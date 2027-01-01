@@ -321,8 +321,8 @@ test("租约从发出应答时起算，时钟跳变按过期处理", () => {
 });
 
 test("授权的等待、重试与灾备标记", async () => {
-  const { registry } = new StatelessAgentGateway();
-  registry.createCloudAgent({ agentId: "ag", accountId: ACCOUNT, displayName: "x" });
+  const { registry, cloudAgents } = new StatelessAgentGateway();
+  cloudAgents.create({ agentId: "ag", accountId: ACCOUNT, displayName: "x", orchestratorId: "o" }, 0);
   const request: LaunchRequest = {
     launchId: "l1",
     previousInstance: "unknown",
@@ -463,9 +463,9 @@ test("旧版数据库升级后保留凭证与身份", async () => {
     DROP TABLE agent_launches;
     PRAGMA user_version = 411;
   `);
-  const { registry } = new StatelessAgentGateway(gatewayDb);
+  const { registry, cloudAgents } = new StatelessAgentGateway(gatewayDb);
   assert.equal(registry.requireActiveCredential(key.credentialId).agent.agentId, "ag");
-  registry.createCloudAgent({ agentId: "ag-c", accountId: ACCOUNT, displayName: "c" });
+  cloudAgents.create({ agentId: "ag-c", accountId: ACCOUNT, displayName: "c", orchestratorId: "o" }, 0);
   const { launchGrant } = registry.createLaunch(
     "ag-c",
     { launchId: "l", previousInstance: "terminated", dataOrigin: "same_volume" },

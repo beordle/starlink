@@ -241,31 +241,29 @@ export class AgentRegistry {
     return agent;
   }
 
-  /** 云端 Agent 由编排方创建，此时还没有凭证。以同一 `agentId` 重复创建视为重试。 */
-  createCloudAgent(input: {
+  /** 云端 Agent 由编排方创建，此时还没有凭证。以同一 `agentId` 重复创建视为重试。须在写事务内调用。 */
+  createCloudAgentInTx(input: {
     readonly agentId: string;
     readonly accountId: string;
     readonly displayName: string;
   }): void {
     assertRoutingIdentifierBounds("agentId", input.agentId);
     assertRoutingIdentifierBounds("accountId", input.accountId);
-    this.store.writeTx(() => {
-      const existing = this.find(input.agentId);
-      if (existing) {
-        if (existing.accountId === input.accountId && existing.hostMode === "cloud_managed") return;
-        throw new ProtocolInvariantError(
-          "REQUEST_ID_REUSED",
-          "This requestId already created an agent for another account",
-          false,
-        );
-      }
-      this.db
-        .prepare(
-          `INSERT INTO agent_registry (agent_id, owner_account_id, host_mode, display_name)
-           VALUES (?, ?, 'cloud_managed', ?)`,
-        )
-        .run(input.agentId, input.accountId, input.displayName);
-    });
+    const existing = this.find(input.agentId);
+    if (existing) {
+      if (existing.accountId === input.accountId && existing.hostMode === "cloud_managed") return;
+      throw new ProtocolInvariantError(
+        "REQUEST_ID_REUSED",
+        "This requestId already created an agent for another account",
+        false,
+      );
+    }
+    this.db
+      .prepare(
+        `INSERT INTO agent_registry (agent_id, owner_account_id, host_mode, display_name)
+         VALUES (?, ?, 'cloud_managed', ?)`,
+      )
+      .run(input.agentId, input.accountId, input.displayName);
   }
 
   /**

@@ -6,6 +6,7 @@
  */
 export * from "./agentAuth.ts";
 export * from "./clientAuth.ts";
+export * from "./cloudAgent.ts";
 export * from "./contracts.ts";
 export * from "./endpointStream.ts";
 export * from "./machine.ts";
@@ -14,6 +15,7 @@ export * from "./protocolVersion.ts";
 export * from "./schema.ts";
 
 import type { SouthboundPoolKind } from "./agentAuth.ts";
+import type { HostStateFrame } from "./cloudAgent.ts";
 import type { MachineTicketRequestFrame, MachineTicketResponseFrame } from "./machine.ts";
 import type {
   ChatListSortTuple,
@@ -351,6 +353,7 @@ export type SouthboundPushSignal = Omit<PushSignal, "accountId" | "agentId">;
 
 export type SouthboundControlHostToGatewayFrame =
   | MachineTicketRequestFrame
+  | HostStateFrame
   | {
       readonly type: "SOUTH_HELLO";
       /** 对 `SOUTH_CHALLENGE.nonce` 的签名；身份只从这里得出，之后的帧不再携带。 */

@@ -24,6 +24,7 @@ import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 
 import type { AgentRegistry, CredentialEnded } from "./agentRegistry.ts";
 import type { MachineBindings } from "./machineBindings.ts";
+import type { MachinePresence } from "./machinePresence.ts";
 import { closeSouthSocket, type SouthIdentity } from "./southHandshake.ts";
 
 export type MachineHello = MachineToGatewayFrame;
@@ -45,6 +46,8 @@ const interrupted = (code: string, message: string): ProtocolInvariantError =>
 export class MachineHub {
   private readonly registry: AgentRegistry;
   private readonly bindings: MachineBindings;
+  private readonly presence: MachinePresence;
+  private readonly onAgentUnblocked: (agentId: string) => void;
   private readonly signer: MachineTicketSigner;
   private readonly memory: PodMemoryBudget;
   private readonly sessions = new Map<string, MachineSession>();
@@ -52,14 +55,22 @@ export class MachineHub {
   constructor(deps: {
     readonly registry: AgentRegistry;
     readonly bindings: MachineBindings;
+    readonly presence: MachinePresence;
+    /** 机器上线或绑定有变化：这台 Agent 留在信箱里的任务可能可以派发了。 */
+    readonly onAgentUnblocked: (agentId: string) => void;
     readonly signer: MachineTicketSigner;
     readonly memory: PodMemoryBudget;
   }) {
     this.registry = deps.registry;
     this.bindings = deps.bindings;
+    this.presence = deps.presence;
+    this.onAgentUnblocked = deps.onAgentUnblocked;
     this.signer = deps.signer;
     this.memory = deps.memory;
-    this.bindings.setOnAccessChanged((machineId) => this.syncAccess(machineId));
+    this.bindings.setOnChanged(({ agentId, machineId }) => {
+      this.syncAccess(machineId);
+      this.onAgentUnblocked(agentId);
+    });
   }
 
   accept(ws: WebSocket, identity: SouthIdentity, hello: MachineHello): void {
@@ -71,6 +82,7 @@ export class MachineHub {
       hello.directUrl === undefined ? undefined : machineDirectOrigin(hello.directUrl);
     const machineId = identity.agentId;
     const { connectionGeneration } = this.registry.openConnection(identity);
+    this.presence.keepOnline([{ machineId, connectionGeneration }], Date.now());
     const previous = this.sessions.get(machineId);
     const access = this.bindings.accessFor(machineId);
     const send = (frame: GatewayToMachineFrame): void => ws.send(JSON.stringify(frame));
@@ -90,7 +102,7 @@ export class MachineHub {
         memory: this.memory,
         onMessage: () => {},
         onClosed: () => {
-          if (this.sessions.get(machineId) === session) this.sessions.delete(machineId);
+          if (this.sessions.get(machineId) === session) this.forget(session);
         },
       }),
       directUrl,
@@ -100,6 +112,7 @@ export class MachineHub {
     if (previous) {
       this.drop(previous, interrupted("AGENT_ALREADY_RUNNING", "Machine connected again"));
     }
+    for (const { agentId } of access.bindings) this.onAgentUnblocked(agentId);
   }
 
   /** 为一台 Agent 当前的大脑签发票据。`connection` 是它提出请求的那条 Control 连接。 */
@@ -173,6 +186,7 @@ export class MachineHub {
         this.drop(session, interrupted("STALE_CONNECTION_GENERATION", "Machine connected elsewhere"));
       }
     }
+    this.presence.keepOnline([...this.sessions.values()], Date.now());
   }
 
   /** 让出全部连接。执行进程留在机器上，大脑重新连上之后接着用。 */
@@ -193,8 +207,17 @@ export class MachineHub {
   }
 
   private drop(session: MachineSession, err: ProtocolInvariantError): void {
-    if (this.sessions.get(session.machineId) === session) this.sessions.delete(session.machineId);
+    if (this.sessions.get(session.machineId) === session) this.forget(session);
     session.tunnel.abort(err);
     closeSouthSocket(session.ws, err);
+  }
+
+  private forget(session: MachineSession): void {
+    this.sessions.delete(session.machineId);
+    try {
+      this.presence.markOffline(session);
+    } catch {
+      // 控制面不可用，或本副本已被取代：不再续期，记录自行过期。
+    }
   }
 }

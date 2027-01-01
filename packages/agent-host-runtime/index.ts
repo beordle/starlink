@@ -69,10 +69,12 @@ import {
   prepareHostDatabase,
   readHostIdentity,
 } from "./hostIdentity.ts";
+import { HostStateReporter } from "./hostState.ts";
 import { AgentHostRuntime, type ProviderAdapter } from "./kernel.ts";
 import { startMachineExecution } from "./machineExecution.ts";
 import { T3EffectAcpProvider } from "./t3EffectAcpProvider.ts";
 
+export { HostStateReporter } from "./hostState.ts";
 export { AgentHostRuntime } from "./kernel.ts";
 export { enrollHost } from "./enroll.ts";
 export { AuthorityLease } from "./authorityLease.ts";
@@ -576,6 +578,14 @@ export async function startAgentHostDaemon(opts: {
   };
   kernel.setListeners({});
 
+  /** 须在持有 `hostLock` 时调用，报告才与数据一致、且先于随后的应答发出。 */
+  const hostState = isCloud ? new HostStateReporter(kernel) : null;
+  const reportHostState = (): void => {
+    if (controlWs?.readyState !== WebSocket.OPEN) return;
+    const frame = hostState?.next();
+    if (frame) sendControlFrame(frame);
+  };
+
   // 3. Start Effect background `EffectOutbox` + deadline worker fiber (`B13` Fix):
   const workerLoopEffect = Effect.gen(function* () {
     while (!stopping) {
@@ -601,7 +611,10 @@ export async function startAgentHostDaemon(opts: {
       }
       if (stopping) break;
       const nextDeadlineMs = yield* hostLock.withPermits(1)(
-        Effect.sync(() => kernel.nextDeadlineMs(opts.earlyStopGraceMs)),
+        Effect.sync(() => {
+          reportHostState();
+          return kernel.nextDeadlineMs(opts.earlyStopGraceMs);
+        }),
       );
       if (nextDeadlineMs !== null) {
         const maybeWake = yield* Queue.take(workerWakeQueue).pipe(
@@ -731,6 +744,7 @@ export async function startAgentHostDaemon(opts: {
             result = kernel.hasCommandReceipt(String(p.principalId), String(p.commandId));
             break;
         }
+        reportHostState();
         return { hostEventLogId: kernel.syncMeta.eventLogId, result };
       }),
     );
@@ -868,6 +882,8 @@ export async function startAgentHostDaemon(opts: {
                     if (controlWs === ws && ws.readyState === ws.OPEN) {
                       kernel.setListeners(liveListeners);
                       kernel.flushPendingPublications(Date.now());
+                      hostState?.reset();
+                      reportHostState();
                     }
                   }),
                 ),

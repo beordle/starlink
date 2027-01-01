@@ -4,23 +4,31 @@
  */
 import { createHash } from "node:crypto";
 import type * as http from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   AGENT_JWS_TYPE,
   ProtocolInvariantError,
   type ClientPrincipal,
   type ClientScope,
+  type CloudAgentStates,
   type BindMachineRequest,
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
 
 import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
 import type { AgentRegistry } from "./agentRegistry.ts";
+import type { CloudAgents } from "./cloudAgents.ts";
 import { invalidProof, verifyAgentJws, verifySelfSignedJws } from "./agentSignatures.ts";
 import { toView, type MachineBindings } from "./machineBindings.ts";
 import type { OrchestratorPrincipal } from "./orchestratorAuth.ts";
 
 const MAX_BODY_BYTES = 8 * 1024;
+
+/** 状态由多个网关副本写入，没有跨副本的通知，因此等待期间定时重算。 */
+const CLOUD_STATE_POLL_MS = 500;
+/** 短于常见代理的空闲超时。 */
+const CLOUD_STATE_MAX_WAIT_MS = 25_000;
 
 const HTTP_STATUS: Readonly<Record<string, number>> = {
   AGENT_PROOF_INVALID: 401,
@@ -129,6 +137,9 @@ export function makeAgentHttpApi(deps: {
     handle: (principal: OrchestratorPrincipal) => void,
   ) => void;
   readonly registry: AgentRegistry;
+  readonly cloudAgents: CloudAgents;
+  /** 网关停止服务时触发，让等待中的请求立即返回。 */
+  readonly stopping: AbortSignal;
   readonly machineBindings: MachineBindings;
   readonly unbindAgent: (accountId: string, agentId: string) => void;
   readonly onEnrolled: (event: {
@@ -139,7 +150,7 @@ export function makeAgentHttpApi(deps: {
   }) => void;
   readonly audit: (line: string) => void;
 }): (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean {
-  const { enrollments, registry, machineBindings, audit } = deps;
+  const { enrollments, registry, cloudAgents, machineBindings, audit } = deps;
 
   const run = (res: http.ServerResponse, operation: string, work: () => unknown): void => {
     void (async () => work())().then(
@@ -208,11 +219,15 @@ export function makeAgentHttpApi(deps: {
   ) => {
     const body = await readJsonBody(req);
     const agentId = cloudAgentId(principal, requireText(body["requestId"]));
-    registry.createCloudAgent({
-      agentId,
-      accountId: requireText(body["accountId"]),
-      displayName: displayText(body["displayName"], "云端 Agent"),
-    });
+    cloudAgents.create(
+      {
+        agentId,
+        accountId: requireText(body["accountId"]),
+        displayName: displayText(body["displayName"], "云端 Agent"),
+        orchestratorId: principal.orchestratorId,
+      },
+      Date.now(),
+    );
     audit(`ACCEPT cloud_agent_create agent=${agentId} by=${principal.orchestratorId}`);
     return { agentId };
   };
@@ -228,6 +243,27 @@ export function makeAgentHttpApi(deps: {
       `ACCEPT launch agent=${agentId} previous=${request.previousInstance} data=${request.dataOrigin} by=${principal.orchestratorId}`,
     );
     return created;
+  };
+
+  /** 编排方手里的 `since` 仍是最新状态时，等到有变化、超时或任意一方离开。 */
+  const cloudAgentStates = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    { orchestratorId }: OrchestratorPrincipal,
+  ): Promise<CloudAgentStates> => {
+    const since = new URL(req.url ?? "/", "http://gateway").searchParams.get("since");
+    const abandoned = new AbortController();
+    res.once("close", () => abandoned.abort());
+    const signal = AbortSignal.any([
+      abandoned.signal,
+      deps.stopping,
+      AbortSignal.timeout(CLOUD_STATE_MAX_WAIT_MS),
+    ]);
+    for (;;) {
+      const states = cloudAgents.list(orchestratorId, Date.now());
+      if (states.version !== since || signal.aborted) return states;
+      await sleep(CLOUD_STATE_POLL_MS, undefined, { signal }).catch(() => {});
+    }
   };
 
   const redeem = async (req: http.IncomingMessage) => {
@@ -328,6 +364,17 @@ export function makeAgentHttpApi(deps: {
       const agentId = parts[2];
       deps.withOrchestrator(req, res, (principal) =>
         run(res, "launch", () => launch(req, principal, agentId)),
+      );
+      return true;
+    }
+    if (
+      route === "GET cloud-agents" &&
+      parts[2] === "state" &&
+      parts.length === 3 &&
+      deps.withOrchestrator
+    ) {
+      deps.withOrchestrator(req, res, (principal) =>
+        run(res, "cloud_agent_state", () => cloudAgentStates(req, res, principal)),
       );
       return true;
     }
