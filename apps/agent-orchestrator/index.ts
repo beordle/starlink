@@ -164,13 +164,13 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
 
     // -------------------------------------------------------------- 计划
 
-    /** 从网关读到的最近一次状态，以及当时两边时钟之差。 */
-    let latest: { readonly states: CloudAgentStates; readonly clockSkewMs: number } | null = null;
+    /** 从网关读到的最近一次状态，以及网关时钟减去本机单调时钟之差（免疫本机 NTP 墙钟跳变）。 */
+    let latest: { readonly states: CloudAgentStates; readonly clockOffsetMs: number } | null = null;
     /** 应有列表下一次变化时完成。 */
     let changed = Deferred.makeUnsafe<void>();
 
-    const demands = (nowMs: number): Map<string, BrainDemand> => {
-      const gatewayNowMs = nowMs + (latest?.clockSkewMs ?? 0);
+    const demands = (): Map<string, BrainDemand> => {
+      const gatewayNowMs = timers.monotonic() + (latest?.clockOffsetMs ?? 0);
       return new Map(
         (latest?.states.agents ?? []).map((agent) => [
           agent.agentId,
@@ -188,7 +188,7 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
     const plan = Effect.sync(() => {
       const nowMs = timers.now();
       try {
-        if (!store.plan({ demands: demands(nowMs), imageDigest: opts.imageDigest, nowMs })) return;
+        if (!store.plan({ demands: demands(), imageDigest: opts.imageDigest, nowMs })) return;
       } catch (err) {
         notice("PLAN_FAILED", err); // 数据库暂时不可写，下一次再算。
         return;
@@ -223,11 +223,21 @@ const makeOrchestrator = (opts: OrchestratorOptions) =>
       );
 
     const erasing = yield* FiberHandle.make();
+    /** 擦除进行期间若网关推送了更新状态，记录下来以便当前轮次结束后继续处理。 */
+    let pendingEraseStates: CloudAgentStates | null = null;
+    const drainErase: Effect.Effect<void> = Effect.gen(function* () {
+      while (pendingEraseStates !== null) {
+        const nextStates = pendingEraseStates;
+        pendingEraseStates = null;
+        yield* eraseExpired(nextStates);
+      }
+    });
     const readGateway = Effect.gen(function* () {
       const states = yield* gateway.states(latest?.states.version ?? null);
-      latest = { states, clockSkewMs: states.serverNowMs - timers.now() };
+      latest = { states, clockOffsetMs: states.serverNowMs - timers.monotonic() };
       yield* plan;
-      yield* FiberHandle.run(erasing, eraseExpired(states), { onlyIfMissing: true });
+      pendingEraseStates = states;
+      yield* FiberHandle.run(erasing, drainErase, { onlyIfMissing: true });
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.andThen(

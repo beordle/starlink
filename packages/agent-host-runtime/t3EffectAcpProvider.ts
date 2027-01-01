@@ -562,7 +562,20 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     return this.connectInFlight;
   }
 
+  private static isDeadConnectionError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const tag = (err as { _tag?: unknown })._tag;
+    return (
+      tag === "AcpProcessExitedError" ||
+      tag === "AcpTransportError" ||
+      tag === "AcpInputStreamEndedError" ||
+      tag === "AcpSpawnError"
+    );
+  }
+
   private runTurnEffect(turn: ActiveEffectTurn, promptText: string): Effect.Effect<void> {
+    let usedClient: AcpClient.AcpClient["Service"] | null = null;
+    let usedScope: Scope.Closeable | null = null;
     return Effect.gen({ self: this }, function* () {
       // B23 Fix: MUST use `Effect.tryPromise` (NOT `Effect.promise`, which turns Promise rejections
       // from `spawner.spawn` / `initialize` timeout into uncaught `Die` defects that bypass `Effect.catch`!)
@@ -570,6 +583,8 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         try: () => this.ensureEffectAcpClient(),
         catch: (err) => (err instanceof Error ? err : new Error(String(err))),
       });
+      usedClient = client;
+      usedScope = this.connectionScope;
 
       const cwd = this.remote
         ? yield* Effect.tryPromise({
@@ -751,6 +766,11 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     }).pipe(
       Effect.catch((err) =>
         Effect.sync(() => {
+          // B5 根因修复：当子进程管道 EOF/传输中断早于 OS 收割 handle.exitCode 时，
+          // 立刻驱逐当前死连接，避免紧随其后的下一轮 Turn 复用已死的 acpClient。
+          if (usedClient && usedScope && T3EffectAcpProvider.isDeadConnectionError(err)) {
+            this.invalidateDeadConnection(usedClient, usedScope);
+          }
           if (!this.activeTurnByRunId.has(turn.runId)) return;
           this.activeTurnByRunId.delete(turn.runId);
           if (turn.realSessionId && this.activeTurnBySessionId.get(turn.realSessionId) === turn) {

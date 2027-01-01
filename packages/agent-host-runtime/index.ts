@@ -981,29 +981,32 @@ export async function startAgentHostDaemon(opts: {
         if (controlWs === ws) {
           kernel.setListeners({});
           kernel.resetInFlightPublicationsOnDisconnect();
+          controlWs = null;
         }
         if (!welcomed) {
           reject(new SouthConnectionClosed("control", code, String(reason)));
-        }
-      });
-      ws.once("error", reject);
-    });
-    openedControlWs.on("error", () => {});
-    openedControlWs.on("close", (code, reason) => {
-      if (code === WS_CLOSE_CREDENTIAL_REJECTED) {
-        // 轮换中被取代的可能只是旧密钥，留给下一次握手判断。
-        const superseded = String(reason) !== "CREDENTIAL_REVOKED";
-        if (!(superseded && keyStore.load().pendingRotation)) {
-          stopForRejectedCredential(String(reason));
           return;
         }
-      }
-      if (!stopping && myGen === connectGeneration) {
-        controlBackoff.onRetryableFailure(timers.now());
-        Queue.offerUnsafe(reconnectWakeQueue, true);
-      }
+        if (code === WS_CLOSE_CREDENTIAL_REJECTED) {
+          // 轮换中被取代的可能只是旧密钥，留给下一次握手判断。
+          const superseded = String(reason) !== "CREDENTIAL_REVOKED";
+          if (!(superseded && keyStore.load().pendingRotation)) {
+            stopForRejectedCredential(String(reason));
+            return;
+          }
+        }
+        if (!stopping && myGen === connectGeneration) {
+          controlBackoff.onRetryableFailure(timers.now());
+          Queue.offerUnsafe(reconnectWakeQueue, true);
+        }
+      });
+      ws.on("error", (err) => {
+        if (!welcomed) reject(err);
+      });
     });
-    controlWs = openedControlWs;
+    if (openedControlWs.readyState === openedControlWs.OPEN) {
+      controlWs = openedControlWs;
+    }
   };
 
   /**
