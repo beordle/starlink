@@ -19,6 +19,8 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FiberHandle from "effect/FiberHandle";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Scope from "effect/Scope";
@@ -82,13 +84,16 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private readonly onStreamOutput: (ev: StreamOutputCallbackInput) => void;
 
   private readonly runtime: ManagedRuntime.ManagedRuntime<PlatformServices, never>;
+  private readonly lifecycleScope = Effect.runSync(Scope.make());
+  private readonly connectionLock = Semaphore.makeUnsafe(1);
+  private readonly exitWatcherHandle: FiberHandle.FiberHandle<void, never>;
+  private readonly turnFibers: FiberSet.FiberSet<void, never>;
   private readonly sessionSetupLock = Semaphore.makeUnsafe(1);
   private readonly promptLocksBySessionId = new Map<string, Semaphore.Semaphore>();
   private connectionScope: Scope.Closeable | null = null;
   private acpClient: AcpClient.AcpClient["Service"] | null = null;
   private childPid: number | null = null;
   private connectionEpoch = 0;
-  private connectInFlight: Promise<AcpClient.AcpClient["Service"]> | null = null;
 
   /** 引擎进程已载入的会话，以及载入时的工作目录。 */
   private readonly loadedSessionsInProcess = new Map<string, string>();
@@ -117,6 +122,12 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     readonly onStreamOutput: (ev: StreamOutputCallbackInput) => void;
   }) {
     this.runtime = ManagedRuntime.make(opts.platform ?? platformLive);
+    this.exitWatcherHandle = this.runtime.runSync(
+      FiberHandle.make<void, never>().pipe(Scope.provide(this.lifecycleScope)),
+    );
+    this.turnFibers = this.runtime.runSync(
+      FiberSet.make<void, never>().pipe(Scope.provide(this.lifecycleScope)),
+    );
     this.providerInstanceId = opts.providerInstanceId;
     this.workspaceDir = opts.workspaceDir;
     this.command = opts.command;
@@ -220,7 +231,8 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     return lock;
   }
 
-  private resetDeadConnectionState(deadScope: Scope.Closeable | null): void {
+  private resetDeadConnectionStateSync(): Scope.Closeable | null {
+    const deadScope = this.connectionScope;
     this.acpClient = null;
     this.connectionScope = null;
     this.childPid = null;
@@ -233,18 +245,19 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         Deferred.succeed(waiter.deferred, { outcome: { outcome: "cancelled" } }),
       );
     }
-    if (deadScope) {
-      void this.runtime.runPromise(Scope.close(deadScope, Exit.void)).catch(() => {});
-    }
+    return deadScope;
   }
 
-  private invalidateDeadConnection(
-    deadClient: AcpClient.AcpClient["Service"],
-    deadScope: Scope.Closeable,
-  ): void {
-    if (this.acpClient === deadClient) {
-      this.resetDeadConnectionState(deadScope);
-    }
+  private invalidateDeadConnectionEffect(targetEpoch: number): Effect.Effect<void> {
+    return this.connectionLock.withPermits(1)(
+      Effect.gen({ self: this }, function* () {
+        if (this.connectionEpoch !== targetEpoch || this.connectionScope === null) return;
+        const deadScope = this.resetDeadConnectionStateSync();
+        if (deadScope) {
+          yield* Scope.close(deadScope, Exit.void).pipe(Effect.ignore);
+        }
+      }),
+    );
   }
 
   private static classifyFailureReason(rawText: string): "usage_limit" | "general" {
@@ -253,60 +266,62 @@ export class T3EffectAcpProvider implements ProviderAdapter {
       : "general";
   }
 
-  private ensureEffectAcpClient(): Promise<AcpClient.AcpClient["Service"]> {
-    if (this.acpClient !== null) {
-      return Promise.resolve(this.acpClient);
-    }
-    if (this.connectInFlight !== null) {
-      return this.connectInFlight;
-    }
+  private ensureConnectionEffect(): Effect.Effect<
+    { readonly client: AcpClient.AcpClient["Service"]; readonly epoch: number },
+    unknown,
+    PlatformServices
+  > {
+    return this.connectionLock.withPermits(1)(
+      Effect.gen({ self: this }, function* () {
+        if (this.acpClient !== null) {
+          return { client: this.acpClient, epoch: this.connectionEpoch };
+        }
+        const scope = yield* Scope.make();
+        let localPid: number | null = null;
+        this.connectionScope = scope;
+        const myEpoch = ++this.connectionEpoch;
+        this.loadedSessionsInProcess.clear();
+        this.restoringSessionIds.clear();
 
-    const connectEffect = Effect.gen({ self: this }, function* () {
-      const scope = yield* Scope.make();
-      let localPid: number | null = null;
-      this.connectionScope = scope;
-      this.connectionEpoch += 1;
-      this.loadedSessionsInProcess.clear();
-      this.restoringSessionIds.clear();
+        return yield* Effect.gen({ self: this }, function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const cmd = ChildProcess.make(this.command, [...this.args], {
+            cwd: this.workspaceDir,
+            env: { ...process.env, ...this.env },
+          });
+          const handle = yield* spawner.spawn(cmd).pipe(Scope.provide(scope));
+          localPid = Number(handle.pid);
+          this.childPid = localPid;
 
-      return yield* Effect.gen({ self: this }, function* () {
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const cmd = ChildProcess.make(this.command, [...this.args], {
-          cwd: this.workspaceDir,
-          env: { ...process.env, ...this.env },
-        });
-        const handle = yield* spawner.spawn(cmd).pipe(Scope.provide(scope));
-        localPid = Number(handle.pid);
-        this.childPid = localPid;
+          const clientLayer = AcpClient.layerChildProcess(handle, {
+            logIncoming: Boolean(this.goldenTranscriptPath),
+            logOutgoing: Boolean(this.goldenTranscriptPath),
+            logger: (logEvent) =>
+              Effect.map(Clock.currentTimeMillis, (tsMs) => {
+                if (!this.goldenTranscriptPath) return;
+                fs.mkdirSync(path.dirname(this.goldenTranscriptPath), { recursive: true });
+                fs.appendFileSync(
+                  this.goldenTranscriptPath,
+                  `${JSON.stringify({ tsMs, ...logEvent })}\n`,
+                );
+              }),
+          });
 
-        const clientLayer = AcpClient.layerChildProcess(handle, {
-          logIncoming: Boolean(this.goldenTranscriptPath),
-          logOutgoing: Boolean(this.goldenTranscriptPath),
-          logger: (logEvent) =>
-            Effect.map(Clock.currentTimeMillis, (tsMs) => {
-              if (!this.goldenTranscriptPath) return;
-              fs.mkdirSync(path.dirname(this.goldenTranscriptPath), { recursive: true });
-              fs.appendFileSync(
-                this.goldenTranscriptPath,
-                `${JSON.stringify({ tsMs, ...logEvent })}\n`,
-              );
-            }),
-        });
+          const ctx = yield* Layer.buildWithScope(clientLayer, scope);
+          const client = Context.get(ctx, AcpClient.AcpClient);
 
-        const ctx = yield* Layer.buildWithScope(clientLayer, scope);
-        const client = Context.get(ctx, AcpClient.AcpClient);
+          // B5 Fix: Watch subprocess exit (`handle.exitCode`) via FiberHandle so replacement or shutdown
+          // automatically interrupts stale watchers, and eviction serializes through `connectionLock`!
+          yield* FiberHandle.run(
+            this.exitWatcherHandle,
+            Effect.exit(handle.exitCode).pipe(
+              Effect.andThen(this.invalidateDeadConnectionEffect(myEpoch)),
+            ),
+          );
 
-        // B5 Fix: Watch subprocess exit (`handle.exitCode`) in background so any unexpected child exit
-        // immediately evicts the dead `acpClient` and allows subsequent turns to respawn cleanly!
-        this.runtime.runFork(
-          Effect.exit(handle.exitCode).pipe(
-            Effect.tap(() => Effect.sync(() => this.invalidateDeadConnection(client, scope))),
-          ),
-        );
-
-        // 1. `handleSessionUpdate`: strictly routed by `notification.sessionId` (`B1`, `B6`, `B22` Fix)!
-        yield* client.handleSessionUpdate((notification) =>
-          Effect.sync(() => {
+          // 1. `handleSessionUpdate`: strictly routed by `notification.sessionId` (`B1`, `B6`, `B22` Fix)!
+          yield* client.handleSessionUpdate((notification) =>
+            Effect.sync(() => {
             if (this.restoringSessionIds.has(notification.sessionId)) {
               // Per-session `SessionLoadGate`: ONLY drop historical replay chunks for the session currently restoring!
               return;
@@ -531,10 +546,10 @@ export class T3EffectAcpProvider implements ProviderAdapter {
         });
 
         this.acpClient = client;
-        return client;
+        return { client, epoch: myEpoch };
       }).pipe(
         Effect.onError(() =>
-          Effect.sync(() => {
+          Effect.gen({ self: this }, function* () {
             if (localPid !== null) {
               try {
                 process.kill(-localPid, "SIGKILL");
@@ -547,19 +562,18 @@ export class T3EffectAcpProvider implements ProviderAdapter {
               }
             }
             if (this.connectionScope === scope) {
-              this.resetDeadConnectionState(scope);
+              const deadScope = this.resetDeadConnectionStateSync();
+              if (deadScope) {
+                yield* Scope.close(deadScope, Exit.void).pipe(Effect.ignore);
+              }
             } else {
-              void this.runtime.runPromise(Scope.close(scope, Exit.void)).catch(() => {});
+              yield* Scope.close(scope, Exit.void).pipe(Effect.ignore);
             }
           }),
         ),
       );
-    });
-
-    this.connectInFlight = this.runtime.runPromise(connectEffect).finally(() => {
-      this.connectInFlight = null;
-    });
-    return this.connectInFlight;
+      }),
+    );
   }
 
   private static isDeadConnectionError(err: unknown): boolean {
@@ -573,18 +587,14 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     );
   }
 
-  private runTurnEffect(turn: ActiveEffectTurn, promptText: string): Effect.Effect<void> {
-    let usedClient: AcpClient.AcpClient["Service"] | null = null;
-    let usedScope: Scope.Closeable | null = null;
+  private runTurnEffect(
+    turn: ActiveEffectTurn,
+    promptText: string,
+  ): Effect.Effect<void, never, PlatformServices> {
+    let usedEpoch: number | null = null;
     return Effect.gen({ self: this }, function* () {
-      // B23 Fix: MUST use `Effect.tryPromise` (NOT `Effect.promise`, which turns Promise rejections
-      // from `spawner.spawn` / `initialize` timeout into uncaught `Die` defects that bypass `Effect.catch`!)
-      const client = yield* Effect.tryPromise({
-        try: () => this.ensureEffectAcpClient(),
-        catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-      });
-      usedClient = client;
-      usedScope = this.connectionScope;
+      const { client, epoch } = yield* this.ensureConnectionEffect();
+      usedEpoch = epoch;
 
       const cwd = this.remote
         ? yield* Effect.tryPromise({
@@ -765,11 +775,11 @@ export class T3EffectAcpProvider implements ProviderAdapter {
       }
     }).pipe(
       Effect.catch((err) =>
-        Effect.sync(() => {
+        Effect.gen({ self: this }, function* () {
           // B5 根因修复：当子进程管道 EOF/传输中断早于 OS 收割 handle.exitCode 时，
-          // 立刻驱逐当前死连接，避免紧随其后的下一轮 Turn 复用已死的 acpClient。
-          if (usedClient && usedScope && T3EffectAcpProvider.isDeadConnectionError(err)) {
-            this.invalidateDeadConnection(usedClient, usedScope);
+          // 经 connectionLock 串行驱逐对应 epoch 的死连接，与 exitWatcher 绝不竞态。
+          if (usedEpoch !== null && T3EffectAcpProvider.isDeadConnectionError(err)) {
+            yield* this.invalidateDeadConnectionEffect(usedEpoch);
           }
           if (!this.activeTurnByRunId.has(turn.runId)) return;
           this.activeTurnByRunId.delete(turn.runId);
@@ -815,7 +825,9 @@ export class T3EffectAcpProvider implements ProviderAdapter {
       accumulatedText: "",
     };
     this.activeTurnByRunId.set(input.runId, turn);
-    turn.fiber = this.runtime.runFork(this.runTurnEffect(turn, input.prompt));
+    turn.fiber = this.runtime.runSync(
+      FiberSet.run(this.turnFibers, this.runTurnEffect(turn, input.prompt)),
+    );
   }
 
   interruptTurn(input: {
@@ -851,27 +863,29 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     reason: "early_stop_timeout";
   }): AbortStartingTurnResult {
     // 1. Remove the target early-stop run (its terminal `interrupted` state is committed by `enforceEarlyStopGraceTimeout`).
-    const abortedTurn = this.activeTurnByRunId.get(input.runId);
     this.activeTurnByRunId.delete(input.runId);
 
     // 2. B14 Fix: Snapshot all collateral sibling turns sharing this wedged ACP subprocess BEFORE tearing down,
-    // clear active maps & per-session prompt locks, interrupt leaked fibers, kill the process group, release all
-    // `permissionWaiters`, and report `failed` for sibling turns so no conversation ever zombies permanently!
+    // clear active maps & per-session prompt locks, interrupt all fibers via FiberSet/FiberHandle, kill the
+    // process group, release all `permissionWaiters`, and report `failed` for sibling turns.
     const collateralTurns = [...this.activeTurnByRunId.values()];
     this.activeTurnByRunId.clear();
     this.activeTurnBySessionId.clear();
 
     const pidToKill = this.childPid;
-    const scopeToClose = this.connectionScope;
-    this.resetDeadConnectionState(scopeToClose);
-
-    const fibersToInterrupt = [
-      ...(abortedTurn?.fiber ? [abortedTurn.fiber] : []),
-      ...collateralTurns.flatMap((t) => (t.fiber ? [t.fiber] : [])),
-    ];
-    for (const f of fibersToInterrupt) {
-      void this.runtime.runPromise(Fiber.interrupt(f)).catch(() => {});
-    }
+    const deadScope = this.resetDeadConnectionStateSync();
+    void this.runtime
+      .runPromise(
+        Effect.all(
+          [
+            FiberHandle.clear(this.exitWatcherHandle),
+            FiberSet.clear(this.turnFibers),
+            deadScope ? Scope.close(deadScope, Exit.void).pipe(Effect.ignore) : Effect.void,
+          ],
+          { concurrency: "unbounded" },
+        ),
+      )
+      .catch(() => {});
 
     if (pidToKill !== null) {
       try {
@@ -932,12 +946,17 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   }
 
   async shutdown(): Promise<void> {
-    if (this.connectionScope) {
-      const s = this.connectionScope;
-      this.connectionScope = null;
-      this.acpClient = null;
-      await this.runtime.runPromise(Scope.close(s, Exit.void));
-    }
+    await this.runtime.runPromise(Scope.close(this.lifecycleScope, Exit.void));
+    await this.runtime.runPromise(
+      this.connectionLock.withPermits(1)(
+        Effect.gen({ self: this }, function* () {
+          const deadScope = this.resetDeadConnectionStateSync();
+          if (deadScope) {
+            yield* Scope.close(deadScope, Exit.void).pipe(Effect.ignore);
+          }
+        }),
+      ),
+    );
     await this.runtime.dispose();
   }
 }

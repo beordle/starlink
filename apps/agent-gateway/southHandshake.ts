@@ -6,6 +6,10 @@
 import { randomBytes } from "node:crypto";
 import type { WebSocket } from "ws";
 
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
+
 import {
   AGENT_JWS_TYPE,
   ProtocolInvariantError,
@@ -32,6 +36,10 @@ export interface SouthIdentity {
   readonly credentialId: string;
   readonly workerBootId: string;
 }
+
+type HandshakeSocketEvent =
+  | { readonly kind: "message"; readonly raw: string }
+  | { readonly kind: "closed" };
 
 /** 关闭码决定宿主机是否放弃重连，因此控制面故障绝不能落入“凭证无效”。 */
 export function closeSouthSocket(ws: WebSocket, err: unknown): string {
@@ -94,47 +102,100 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
 ): void {
   const nonce = randomBytes(32).toString("base64url");
   const reject = (err: unknown): void => opts.onRejected(closeSouthSocket(ws, err));
-  const cancelTimeout = opts.timers.after(HANDSHAKE_TIMEOUT_MS, () => {
-    ws.close(1008, "HANDSHAKE_TIMEOUT");
-    opts.onRejected("HANDSHAKE_TIMEOUT");
-  });
-  ws.once("close", cancelTimeout);
 
-  ws.once("message", (raw) => {
-    cancelTimeout();
-    const decoded = decodeSouthHelloEnvelope(String(raw), MAX_HELLO_BYTES);
-    if (!decoded.ok) {
-      if (decoded.code === "FRAME_TOO_LARGE") {
-        ws.close(1009, "HELLO_TOO_LARGE");
-      } else if (decoded.code === "MALFORMED_JSON") {
-        ws.close(1007, "MALFORMED_JSON");
-      } else {
-        reject(invalidProof());
+  // 握手阶段在独立 Scope 内运行：离开 Scope 时自动摘除全部 WS 监听器并中止早到帧守卫，
+  // 因此进入 onAccepted 后从结构上不可能残留握手拦截器（根治 S1）。
+  const handshakePhase = Effect.scoped(
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<HandshakeSocketEvent>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const onMessage = (raw: unknown): void => {
+            Queue.offerUnsafe(events, { kind: "message", raw: String(raw) });
+          };
+          const onClose = (): void => {
+            Queue.offerUnsafe(events, { kind: "closed" });
+          };
+          ws.on("message", onMessage);
+          ws.once("close", onClose);
+          return { onMessage, onClose };
+        }),
+        ({ onMessage, onClose }) =>
+          Effect.sync(() => {
+            ws.off("message", onMessage);
+            ws.off("close", onClose);
+          }),
+      );
+
+      yield* Effect.sync(() => {
+        ws.send(JSON.stringify({ type: "SOUTH_CHALLENGE", nonce } satisfies SouthboundChallengeFrame));
+      });
+
+      const firstEvent = yield* Queue.take(events).pipe(
+        Effect.timeoutOption(`${HANDSHAKE_TIMEOUT_MS} millis`),
+      );
+      if (firstEvent._tag === "None") {
+        ws.close(1008, "HANDSHAKE_TIMEOUT");
+        opts.onRejected("HANDSHAKE_TIMEOUT");
+        return null;
       }
-      return;
-    }
-    const hello = decoded.value as unknown as Hello;
-    // 通过之前不接受任何其他帧。
-    const rejectEarlyFrame = (): void => ws.close(1008, "HANDSHAKE_INCOMPLETE");
-    ws.on("message", rejectEarlyFrame);
-    void (async () => {
-      try {
-        if (hello.type !== opts.helloType) throw invalidProof();
-        const identity = await verifySouthProof({ ...opts, proof: hello.proof, nonce });
-        if (opts.routedAgentId !== null && opts.routedAgentId !== identity.agentId) {
-          throw invalidProof();
+      if (firstEvent.value.kind === "closed") {
+        return null;
+      }
+
+      const decoded = decodeSouthHelloEnvelope(firstEvent.value.raw, MAX_HELLO_BYTES);
+      if (!decoded.ok) {
+        if (decoded.code === "FRAME_TOO_LARGE") {
+          ws.close(1009, "HELLO_TOO_LARGE");
+        } else if (decoded.code === "MALFORMED_JSON") {
+          ws.close(1007, "MALFORMED_JSON");
+        } else {
+          reject(invalidProof());
         }
-        if (ws.readyState !== ws.OPEN) return;
-        // 握手校验已通过，进入 onAccepted 之前即解除拦截，避免对端收到 WELCOME 后立刻发来的业务帧被误判。
-        ws.off("message", rejectEarlyFrame);
-        await opts.onAccepted(identity, hello, nonce);
-      } catch (err) {
-        reject(err);
-      } finally {
-        ws.off("message", rejectEarlyFrame);
+        return null;
       }
-    })();
-  });
+      const hello = decoded.value as unknown as Hello;
 
-  ws.send(JSON.stringify({ type: "SOUTH_CHALLENGE", nonce } satisfies SouthboundChallengeFrame));
+      // 通过之前不接受任何其他帧：随 Scope 结束自动中断。
+      yield* Effect.forkScoped(
+        Effect.gen(function* () {
+          const next = yield* Queue.take(events);
+          if (next.kind === "message") {
+            ws.close(1008, "HANDSHAKE_INCOMPLETE");
+          }
+        }),
+      );
+
+      if (hello.type !== opts.helloType) {
+        return yield* Effect.fail(invalidProof());
+      }
+      const identity = yield* Effect.tryPromise({
+        try: () => verifySouthProof({ ...opts, proof: hello.proof, nonce }),
+        catch: (err) => err,
+      });
+      if (opts.routedAgentId !== null && opts.routedAgentId !== identity.agentId) {
+        return yield* Effect.fail(invalidProof());
+      }
+      const buffered = yield* Queue.clear(events);
+      if (buffered.some((ev) => ev.kind === "message")) {
+        ws.close(1008, "HANDSHAKE_INCOMPLETE");
+        return null;
+      }
+      return { identity, hello };
+    }),
+  );
+
+  const program = Effect.gen(function* () {
+    const verified = yield* handshakePhase;
+    if (!verified || ws.readyState !== ws.OPEN) return;
+    yield* Effect.tryPromise({
+      try: () => Promise.resolve(opts.onAccepted(verified.identity, verified.hello, nonce)),
+      catch: (err) => err,
+    });
+  }).pipe(
+    Effect.catch((err) => Effect.sync(() => reject(err))),
+    Effect.provideService(Clock.Clock, opts.timers.clock),
+  );
+
+  Effect.runFork(program);
 }

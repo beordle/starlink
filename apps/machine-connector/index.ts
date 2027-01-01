@@ -8,7 +8,13 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FiberHandle from "effect/FiberHandle";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
 
 import { lockHostData, signWithHostKey, type HostKeyStore } from "@starlink/device-identity";
 import {
@@ -59,6 +65,15 @@ const STATUS_BY_CODE: Readonly<Record<string, number>> = {
   MACHINE_PROTOCOL_MISMATCH: 409,
 };
 
+type ConnectorSocketEvent =
+  | { readonly kind: "message"; readonly data: unknown; readonly isBinary: boolean }
+  | { readonly kind: "closed"; readonly code: number; readonly reason: string };
+
+type SessionOutcome =
+  | { readonly kind: "closed"; readonly code: number; readonly reason: string }
+  | { readonly kind: "timeout" }
+  | { readonly kind: "handshake_failed" };
+
 export interface MachineConnectorHandle {
   readonly machineId: string;
   readonly isConnected: () => boolean;
@@ -88,13 +103,14 @@ export async function startMachineConnector(opts: {
   };
 }): Promise<MachineConnectorHandle> {
   const platform = opts.platform ?? platformLive;
-  const { timers, network, random } = await Effect.runPromise(Effect.provide(openPlatform, platform));
+  const runtime = ManagedRuntime.make(platform);
+  const { timers, network, random } = await runtime.runPromise(openPlatform);
   const { machineId } = requireMachineIdentity(opts.stateDir);
   const keyStore = opts.keyStore ?? machineKeyStore(opts.stateDir);
   const directUrl = opts.direct && machineDirectOrigin(opts.direct.publicUrl);
   const codexPath = opts.codexPath ?? "codex";
   const executor = opts.executor ?? {
-    version: await Effect.runPromise(Effect.provide(readCodexVersion(codexPath), platform)),
+    version: await runtime.runPromise(readCodexVersion(codexPath)),
     start: ({ workspaceDir }: Brain) => startExecServer({ codexPath, machineId, workspaceDir }),
   };
   const unlock = lockHostData(path.join(opts.stateDir, "connector"));
@@ -110,12 +126,9 @@ export async function startMachineConnector(opts: {
   let ticketKey: AgentPublicJwk | null = null;
   /** 网关时钟减去本机单调时钟。 */
   let gatewayClockOffsetMs = 0;
-  let current: WebSocket | null = null;
   let isOnline = false;
-  let closing = false;
   let credentialRejected = false;
   let failures = 0;
-  let cancelReconnect = (): void => {};
 
   const admit = async (stream: InboundTunnelStream, head: LocalRequestHead): Promise<void> => {
     if (!ticketKey) throw new Error("Not connected");
@@ -162,7 +175,7 @@ export async function startMachineConnector(opts: {
   const serve = (stream: InboundTunnelStream, head: LocalRequestHead): void =>
     void admit(stream, head).catch((err) => refuse(stream, err));
 
-  const onMessage = (ws: WebSocket, text: string): void => {
+  const onTunnelMessage = (ws: WebSocket, text: string): void => {
     const decoded = decodeGatewayToMachineFrame(text);
     if (!decoded.ok) {
       ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
@@ -171,95 +184,175 @@ export async function startMachineConnector(opts: {
     if (decoded.value.type === "MACHINE_ACCESS") sessions.applyAccess(decoded.value.access);
   };
 
-  const scheduleReconnect = (): void => {
-    const base = Math.min(MAX_RECONNECT_DELAY_MS, (opts.reconnectDelayMs ?? 500) * 2 ** failures);
-    failures = Math.min(failures + 1, 16);
-    cancelReconnect = timers.after(base * (0.5 + random() / 2), connect);
+  const answerChallenge = async (ws: WebSocket, nonce: string): Promise<void> => {
+    const key = keyStore.load().active;
+    if (!key) throw new Error("Machine key is missing");
+    const proof = await signWithHostKey(key, AGENT_JWS_TYPE.southProof, "kid", {
+      aud: audience,
+      pool: "machine",
+      nonce,
+      agentId: machineId,
+      workerBootId,
+    } satisfies SouthProofClaims);
+    if (ws.readyState !== ws.OPEN) return;
+    ws.send(
+      JSON.stringify({
+        type: "MACHINE_HELLO",
+        proof,
+        protocolVersion: CONTROL_PROTOCOL_VERSION,
+        streamProtocol: ENDPOINT_STREAM_PROTOCOL,
+        directUrl,
+      } satisfies MachineToGatewayFrame),
+    );
   };
 
-  const connect = (): void => {
-    if (closing) return;
-    const ws = new WebSocket(
-      `${audience.replace(/^http/, "ws")}/southbound/machine?machineId=${encodeURIComponent(machineId)}`,
-      { agent: network.agent, maxPayload: MAX_FRAME_BYTES },
+  /** 单次连接的完整结构化生命周期：acquireRelease 绑定 socket 与监听器，单写者 Queue 顺序消费握手事件。 */
+  const runSingleSession = (): Effect.Effect<SessionOutcome> =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<ConnectorSocketEvent>();
+        const closedDeferred = yield* Deferred.make<{ readonly code: number; readonly reason: string }>();
+
+        const conn = yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const ws = new WebSocket(
+              `${audience.replace(/^http/, "ws")}/southbound/machine?machineId=${encodeURIComponent(machineId)}`,
+              { agent: network.agent, maxPayload: MAX_FRAME_BYTES },
+            );
+            const onMessage = (data: unknown, isBinary: boolean): void => {
+              Queue.offerUnsafe(events, { kind: "message", data, isBinary });
+            };
+            const onClose = (code: number, reason: Buffer): void => {
+              const info = { code, reason: String(reason) };
+              Queue.offerUnsafe(events, { kind: "closed", ...info });
+              Deferred.doneUnsafe(closedDeferred, Exit.succeed(info));
+            };
+            const onError = (): void => {};
+            ws.on("message", onMessage);
+            ws.on("error", onError);
+            ws.once("close", onClose);
+            return { ws, onMessage, onClose, onError };
+          }),
+          ({ ws, onMessage, onClose, onError }) =>
+            Effect.callback<void>((resume) => {
+              isOnline = false;
+              ws.off("message", onMessage);
+              if (ws.readyState === ws.CLOSED) {
+                ws.off("error", onError);
+                ws.off("close", onClose);
+                resume(Effect.void);
+                return;
+              }
+              ws.once("close", () => {
+                ws.off("error", onError);
+                resume(Effect.void);
+              });
+              ws.terminate();
+            }),
+        );
+
+        const handshakeLoop = Effect.gen(function* () {
+          while (true) {
+            const ev = yield* Queue.take(events);
+            if (ev.kind === "closed") {
+              return { kind: "closed", code: ev.code, reason: ev.reason } as const;
+            }
+            if (ev.isBinary) {
+              conn.ws.close(1007, "INVALID_FRAME");
+              const closeInfo = yield* Deferred.await(closedDeferred);
+              return { kind: "closed", ...closeInfo } as const;
+            }
+            const decoded = decodeGatewayToMachineFrame(String(ev.data));
+            if (!decoded.ok) {
+              conn.ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
+              const closeInfo = yield* Deferred.await(closedDeferred);
+              return { kind: "closed", ...closeInfo } as const;
+            }
+            const frame = decoded.value;
+            if (frame.type === "SOUTH_CHALLENGE") {
+              const sent = yield* Effect.exit(
+                Effect.tryPromise({
+                  try: () => answerChallenge(conn.ws, frame.nonce),
+                  catch: (err) => err,
+                }),
+              );
+              if (sent._tag === "Failure") {
+                return { kind: "handshake_failed" } as const;
+              }
+              continue;
+            }
+            if (frame.type === "MACHINE_WELCOME") {
+              return { kind: "welcomed", frame } as const;
+            }
+          }
+        });
+
+        const handshakeResult = yield* handshakeLoop.pipe(
+          Effect.timeoutOption(`${HANDSHAKE_TIMEOUT_MS} millis`),
+        );
+        if (handshakeResult._tag === "None") {
+          return { kind: "timeout" } as const;
+        }
+        if (handshakeResult.value.kind !== "welcomed") {
+          return handshakeResult.value;
+        }
+
+        const welcome = handshakeResult.value.frame;
+        const bufferedAfterWelcome = yield* Effect.sync(() => {
+          conn.ws.off("message", conn.onMessage);
+          ticketKey = welcome.ticketKey;
+          gatewayClockOffsetMs = welcome.serverNowMs - timers.monotonic();
+          sessions.applyAccess(welcome.access);
+          isOnline = true;
+          makeWebSocketTunnel({
+            socket: conn.ws,
+            timers,
+            maxStreams: MAX_BRAIN_STREAMS,
+            onMessage: (text) => onTunnelMessage(conn.ws, text),
+            onStream: (stream) => serve(stream, stream.head as LocalRequestHead),
+            onClosed: () => {},
+          });
+        }).pipe(Effect.andThen(Queue.clear(events)));
+        for (const ev of bufferedAfterWelcome) {
+          if (ev.kind === "message") conn.ws.emit("message", ev.data, ev.isBinary);
+        }
+
+        // 稳定期计时归属当前会话 Scope：连接一断即自动中断，不留悬空定时器。
+        yield* Effect.forkScoped(
+          Effect.sleep(`${STABLE_AFTER_MS} millis`).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                failures = 0;
+              }),
+            ),
+          ),
+        );
+
+        const closeInfo = yield* Deferred.await(closedDeferred);
+        return { kind: "closed", ...closeInfo } as const;
+      }),
     );
-    current = ws;
-    const cancelTimeout = timers.after(HANDSHAKE_TIMEOUT_MS, () => ws.terminate());
-    let cancelStable = (): void => {};
 
-    const answer = async (nonce: string): Promise<void> => {
-      const key = keyStore.load().active;
-      if (!key) throw new Error("Machine key is missing");
-      const proof = await signWithHostKey(key, AGENT_JWS_TYPE.southProof, "kid", {
-        aud: audience,
-        pool: "machine",
-        nonce,
-        agentId: machineId,
-        workerBootId,
-      } satisfies SouthProofClaims);
-      if (closing || ws.readyState !== ws.OPEN) return;
-      ws.send(
-        JSON.stringify({
-          type: "MACHINE_HELLO",
-          proof,
-          protocolVersion: CONTROL_PROTOCOL_VERSION,
-          streamProtocol: ENDPOINT_STREAM_PROTOCOL,
-          directUrl,
-        } satisfies MachineToGatewayFrame),
-      );
-    };
-
-    const onHandshake = (raw: unknown): void => {
-      if (closing) {
-        ws.terminate();
-        return;
-      }
-      const decoded = decodeGatewayToMachineFrame(String(raw));
-      if (!decoded.ok) {
-        ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
-        return;
-      }
-      const frame = decoded.value;
-      if (frame.type === "SOUTH_CHALLENGE") {
-        answer(frame.nonce).catch(() => ws.terminate());
-        return;
-      }
-      if (frame.type !== "MACHINE_WELCOME") return;
-      cancelTimeout();
-      ws.off("message", onHandshake);
-      ticketKey = frame.ticketKey;
-      gatewayClockOffsetMs = frame.serverNowMs - timers.monotonic();
-      sessions.applyAccess(frame.access);
-      isOnline = true;
-      cancelStable = timers.after(STABLE_AFTER_MS, () => (failures = 0));
-      makeWebSocketTunnel({
-        socket: ws,
-        timers,
-        maxStreams: MAX_BRAIN_STREAMS,
-        onMessage: (text) => onMessage(ws, text),
-        onStream: (stream) => serve(stream, stream.head as LocalRequestHead),
-        onClosed: () => {},
-      });
-    };
-    ws.on("message", onHandshake);
-    ws.on("error", () => {});
-    ws.once("close", (code, reason) => {
-      cancelTimeout();
-      cancelStable();
-      if (current !== ws) return;
+  const supervisorLoop: Effect.Effect<void> = Effect.gen(function* () {
+    while (true) {
+      const outcome = yield* runSingleSession();
       isOnline = false;
-      if (code === WS_CLOSE_CREDENTIAL_REJECTED) {
+      if (outcome.kind === "closed" && outcome.code === WS_CLOSE_CREDENTIAL_REJECTED) {
         credentialRejected = true;
         sessions.applyAccess({ bindings: [] });
         opts.onNotice?.({
-          code: String(reason),
+          code: outcome.reason,
           message: "Gateway no longer accepts this machine; pair it again to continue",
         });
         return;
       }
-      if (!closing) scheduleReconnect();
-    });
-  };
+      const base = Math.min(MAX_RECONNECT_DELAY_MS, (opts.reconnectDelayMs ?? 500) * 2 ** failures);
+      failures = Math.min(failures + 1, 16);
+      const delayMs = base * (0.5 + random() / 2);
+      yield* Effect.sleep(`${delayMs} millis`);
+    }
+  });
+
   const direct = opts.direct
     ? await startDirectServer({
         listen: opts.direct,
@@ -268,12 +361,18 @@ export async function startMachineConnector(opts: {
         machineId,
         onStream: serve,
         onNotice: opts.onNotice,
-      }).catch((err: unknown) => {
+      }).catch(async (err: unknown) => {
+        await runtime.dispose();
         unlock();
         throw err;
       })
     : null;
-  connect();
+
+  const lifecycleScope = Effect.runSync(Scope.make());
+  const supervisorHandle = await runtime.runPromise(
+    FiberHandle.make<void, never>().pipe(Scope.provide(lifecycleScope)),
+  );
+  await runtime.runPromise(FiberHandle.run(supervisorHandle, supervisorLoop));
 
   return {
     machineId,
@@ -282,16 +381,10 @@ export async function startMachineConnector(opts: {
     isCredentialRejected: () => credentialRejected,
     sessions,
     close: async () => {
-      closing = true;
-      cancelReconnect();
-      const ws = current;
-      if (ws && ws.readyState !== ws.CLOSED) {
-        const closed = new Promise((resolve) => ws.once("close", resolve));
-        ws.terminate();
-        await closed;
-      }
+      await runtime.runPromise(Scope.close(lifecycleScope, Exit.void));
       await sessions.close();
       await direct?.close();
+      await runtime.dispose();
       unlock();
     },
   };
