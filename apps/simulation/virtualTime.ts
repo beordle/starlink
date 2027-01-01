@@ -6,6 +6,7 @@
  */
 import { createHook } from "node:async_hooks";
 
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
@@ -19,6 +20,8 @@ export class SimulationStuck extends Error {}
 export class VirtualTime {
   readonly clock: TestClock.TestClock;
   private readonly scope: Scope.Closeable;
+  /** 每个进程独立的 NTP 墙钟偏移（毫秒）；不影响单调时钟与定时器触发时刻。 */
+  private readonly wallOffsets = new Map<string, number>();
   /** 每个时刻的事都做完之后调用；用来检查任何时刻都须成立的性质，抛出即终止。 */
   onQuiet: () => void = () => {};
   private readonly outstanding = new Set<number>();
@@ -50,6 +53,37 @@ export class VirtualTime {
 
   get nowMs(): number {
     return this.clock.currentTimeMillisUnsafe();
+  }
+
+  /** 为单个进程叠加 NTP 墙钟跳变偏移，返回恢复函数。 */
+  shiftWallClock(processName: string, deltaMs: number): () => void {
+    const prev = this.wallOffsets.get(processName) ?? 0;
+    this.wallOffsets.set(processName, prev + deltaMs);
+    return () => {
+      const cur = (this.wallOffsets.get(processName) ?? 0) - deltaMs;
+      if (cur === 0) this.wallOffsets.delete(processName);
+      else this.wallOffsets.set(processName, cur);
+    };
+  }
+
+  /** 构造指定进程所见的时钟：墙钟含该进程的 NTP 偏移，单调时钟与 sleep 保持全局确定性。 */
+  clockFor(processName: string): Clock.Clock {
+    const base = this.clock;
+    const offset = (): number => this.wallOffsets.get(processName) ?? 0;
+    const proxy = Object.create(Object.getPrototypeOf(base)) as Clock.Clock;
+    Object.assign(proxy, base, {
+      currentTimeMillis: Effect.sync(() => base.currentTimeMillisUnsafe() + offset()),
+      currentTimeMillisUnsafe: () => base.currentTimeMillisUnsafe() + offset(),
+      currentTimeNanos: Effect.sync(
+        () => base.currentTimeNanosUnsafe() + BigInt(offset()) * 1_000_000n,
+      ),
+      currentTimeNanosUnsafe: () =>
+        base.currentTimeNanosUnsafe() + BigInt(offset()) * 1_000_000n,
+      monotonicTimeNanos: base.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => base.monotonicTimeNanosUnsafe(),
+      sleep: base.sleep.bind(base),
+    });
+    return proxy;
   }
 
   /** 让此刻能做的事都做完，时间不动。 */

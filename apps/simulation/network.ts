@@ -60,14 +60,20 @@ class SimulatedSocket extends Duplex {
 
   override _write(chunk: Buffer, _encoding: string, done: () => void): void {
     const copy = Buffer.from(chunk);
-    this.send((peer) => {
-      if (!peer.destroyed) peer.push(copy);
-      done();
-    });
+    this.send(
+      (peer) => {
+        if (!peer.destroyed) peer.push(copy);
+        done();
+      },
+      () => done(),
+    );
   }
 
   override _final(done: () => void): void {
-    this.send((peer) => void (peer.destroyed || peer.push(null)));
+    this.send(
+      (peer) => void (peer.destroyed || peer.push(null)),
+      () => {},
+    );
     done();
   }
 
@@ -75,23 +81,38 @@ class SimulatedSocket extends Duplex {
     this.link.sockets.delete(this);
     // 正常关闭时，已经发出的先到，对方才知道连接断了；异常断开时丢弃它们。
     if (err) this.inFlight.length = 0;
-    this.send((peer) => void (peer.destroyed || peer.destroy(peer.readableEnded ? undefined : reset())));
+    this.send(
+      (peer) => void (peer.destroyed || peer.destroy(peer.readableEnded ? undefined : reset())),
+      () => {},
+    );
     done(err);
   }
 
-  private send(delivery: Delivery): void {
+  private send(delivery: Delivery, onDrop: () => void): void {
     this.inFlight.push(delivery);
+    this.inFlightDrops.push(onDrop);
     if (!this.delivering) this.deliverNext();
   }
+
+  private readonly inFlightDrops: (() => void)[] = [];
 
   private deliverNext(): void {
     this.delivering = this.inFlight.length > 0;
     if (!this.delivering) return;
-    this.link.after(() => {
-      // 同一时刻到达的一起交付。
-      for (const deliver of this.inFlight.splice(0)) deliver(this.peer);
-      this.deliverNext();
-    });
+    this.link.after(
+      () => {
+        // 同一时刻到达的一起交付。
+        this.inFlightDrops.splice(0);
+        for (const deliver of this.inFlight.splice(0)) deliver(this.peer);
+        this.deliverNext();
+      },
+      this,
+      () => {
+        this.inFlight.splice(0);
+        for (const drop of this.inFlightDrops.splice(0)) drop();
+        this.delivering = false;
+      },
+    );
   }
 }
 
@@ -101,7 +122,9 @@ class Link {
   latencyMs: () => number;
   /** 可能同时有几个原因。 */
   private blocks = 0;
+  private blackholes = 0;
   private held: (() => void)[] = [];
+  private readonly taintedSockets = new Set<SimulatedSocket>();
   private readonly timers: Timers;
 
   constructor(timers: Timers, latencyMs: () => number) {
@@ -109,9 +132,17 @@ class Link {
     this.latencyMs = latencyMs;
   }
 
-  /** 一段路程之后执行；被隔开时等到恢复。 */
-  after(run: () => void): void {
+  /** 一段路程之后执行；被隔开时等到恢复；处于黑洞期则静默丢包制造半开连接。 */
+  after(run: () => void, socket?: SimulatedSocket, onDrop?: () => void): void {
     this.timers.after(this.latencyMs(), () => {
+      if (this.blackholes > 0) {
+        if (socket) {
+          this.taintedSockets.add(socket);
+          if (socket.peer) this.taintedSockets.add(socket.peer);
+        }
+        onDrop?.();
+        return;
+      }
       if (this.blocks > 0) this.held.push(run);
       else run();
     });
@@ -125,6 +156,19 @@ class Link {
     this.blocks -= 1;
     if (this.blocks > 0) return;
     for (const run of this.held.splice(0)) run();
+  }
+
+  blackhole(): void {
+    this.blackholes += 1;
+  }
+
+  unblackhole(): void {
+    this.blackholes -= 1;
+    if (this.blackholes > 0) return;
+    for (const socket of [...this.taintedSockets]) {
+      if (!socket.destroyed) socket.destroy(reset());
+    }
+    this.taintedSockets.clear();
   }
 
   cut(): void {
@@ -174,6 +218,13 @@ export class SimulatedNetwork {
     return () => link.heal();
   }
 
+  /** 两方之间进入静默黑洞（半开 TCP）：发出的数据与 FIN/RST 全部静默丢弃，迫使心跳/看门狗判活。 */
+  blackhole(a: string, b: string): () => void {
+    const link = this.linkOf(a, b);
+    link.blackhole();
+    return () => link.unblackhole();
+  }
+
   /** 断开两方之间现有的全部连接，随时可以重连。 */
   cut(a: string, b: string): void {
     this.linkOf(a, b).cut();
@@ -213,7 +264,7 @@ export class SimulatedNetwork {
     const ignore = (): void => {};
     near.peer.on("error", ignore);
     if (!listener || this.gone.has(from)) {
-      link.after(() => near.destroy(refused(port)));
+      link.after(() => near.destroy(refused(port)), near);
       return near;
     }
     link.after(() => {
@@ -222,7 +273,7 @@ export class SimulatedNetwork {
       if (this.listeners.get(port) !== listener) return near.destroy(refused(port));
       listener.server.emit("connection", near.peer);
       near.peer.off("error", ignore);
-    });
+    }, near);
     return near;
   }
 }
