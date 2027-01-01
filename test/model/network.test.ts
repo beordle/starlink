@@ -30,6 +30,8 @@ import {
 const ACCOUNT = "acc-1";
 const CONVERSATION = "cv";
 const PODS = ["p1", "p2"] as const;
+/** 作废的凭证被拒绝时可能给出的原因。 */
+const REFUSED_CREDENTIAL = new Set(["CREDENTIAL_REVOKED", "CREDENTIAL_SUPERSEDED"]);
 
 const COMMANDS: Record<string, MailboxCommand> = {
   submit1: submitTurn(CONVERSATION, "r1"),
@@ -212,6 +214,15 @@ class World {
     return pod.openSession(agentId, { handle, credentialId });
   }
 
+  connectWithEnded(agentId: string, name: string, presented: number): void {
+    const { credentialId } = this.hosts.get(agentId)!.keys[presented - 1]!;
+    const { ledger } = this.pods.get(name)!;
+    assert.throws(
+      () => connectTestAgent(ledger, { agentId, eventLogId: "log-1", credentialId }),
+      (err: unknown) => err instanceof ProtocolInvariantError && REFUSED_CREDENTIAL.has(err.code),
+    );
+  }
+
   /** 副本关闭了一条连接；宿主机若正连在这里，随之掉线。 */
   private noticeClosedByPods(): void {
     for (const host of this.hosts.values()) {
@@ -387,6 +398,10 @@ test("多客户端 × 多副本 × 多 Agent：模型的操作序列在真实实
       Upgrade: { picks: ["pod"], run: (w, { pod }) => w.supersede(pod) },
       Cancel: { picks: ["pod", "c"], run: (w, { pod, c }) => w.cancel(pod, c) },
       Connect: { picks: ["agent", "pod"], run: (w, { agent, pod }) => w.connect(agent, pod) },
+      ConnectWithEnded: {
+        picks: ["agent", "pod", "presented"],
+        run: (w, { agent, pod, presented }) => w.connectWithEnded(agent, pod, Number(presented)),
+      },
       HostLosesConnection: { picks: ["agent"], run: (w, { agent }) => w.hostLosesConnection(agent) },
       PodNoticesClose: {
         picks: ["pod", "agent"],

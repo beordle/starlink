@@ -6,9 +6,15 @@
 ///
 /// 滚动升级也在这里：新版本迁移控制库之后，旧副本仍在运行、仍握着连接，但不得再写入（规范 §5.5）。
 ///
+/// `specs/proofs/network.lean` 证明其中的安全性质对任意多的副本、Agent、指令和步数成立。
+///
 /// 单个副本内部的超时、名额、审批与任务执行由 mailbox.qnt 描述；启动授权与租约时长由 launch.qnt 描述。
 /// 未建模：副本间直接转发（代码未实现）、密钥轮换、Forward 隧道。
-module network {
+module networkProtocol {
+  /// 证明对任何取值成立；重放与穷举用到的几组见文件末尾。
+  const PODS: Set[str]
+  const SCENARIOS: Set[Scenario]
+
   // ---------------------------------------------------------------- 类型
 
   /// waitsFor: 若登记在前，就必须先结清的指令（定序规则本身见 mailbox.qnt）。
@@ -72,65 +78,19 @@ module network {
     executions: str -> int,
     userCancelled: Set[str],
     everRevoked: Set[str],
+    // 每台 Agent 已经作废的凭证：被吊销的，和被新凭证取代的。
+    ended: str -> Set[int],
+    // 凭着已作废的凭证连上来过的 Agent。
+    trespassed: Set[str],
     // 曾被发往已被取代的连接、或已失效凭证的指令。
     misdirected: Set[str],
     // 被取代之后仍写入了控制库的副本。
     intruded: Set[str],
   }
 
-  pure val PODS = Set("p1", "p2")
-
   pure val NO_ROW: Row = { status: "absent", claimedBy: 0, body: false }
   pure val NO_SESSION: Session = { generation: 0, credential: 0 }
   pure val NO_CALL: Call = { op: "none", generation: 0, reply: "" }
-
-  // ---------------------------------------------------------------- 场景
-
-  pure val SCENARIOS: str -> Scenario = Map(
-    // 一台 Agent 在两个副本间来回迁移，两个客户端各在一个副本上操作
-    "roaming" -> {
-      commands: Map(
-        "submit1" -> { agent: "a1", waitsFor: Set() },
-        "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
-      ),
-      agents: Set("a1"), connects: 4, credentialChanges: 0, crashes: 1, upgrades: 0,
-    },
-    // 从一个副本吊销，连接却在另一个副本上；随后重新配对
-    "revoked" -> {
-      commands: Map(
-        "submit1" -> { agent: "a1", waitsFor: Set("submit3") },
-        "submit3" -> { agent: "a1", waitsFor: Set("submit1") }
-      ),
-      agents: Set("a1"), connects: 3, credentialChanges: 2, crashes: 0, upgrades: 0,
-    },
-    // 吊销或迁移一台 Agent，不影响另一台
-    "neighbours" -> {
-      commands: Map(
-        "submit1" -> { agent: "a1", waitsFor: Set() },
-        "submit2" -> { agent: "a2", waitsFor: Set() }
-      ),
-      agents: Set("a1", "a2"), connects: 3, credentialChanges: 1, crashes: 0, upgrades: 0,
-    },
-    // 滚动升级：一个副本先换成新版本并迁移控制库，另一个还没退出
-    "upgrade" -> {
-      commands: Map(
-        "submit1" -> { agent: "a1", waitsFor: Set() },
-        "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
-      ),
-      agents: Set("a1"), connects: 3, credentialChanges: 0, crashes: 0, upgrades: 1,
-    },
-    // 以上全部混在一起；状态太多，只用于随机模拟和重放
-    "busy" -> {
-      commands: Map(
-        "submit1" -> { agent: "a1", waitsFor: Set("submit3") },
-        "stop1" -> { agent: "a1", waitsFor: Set("submit1") },
-        "submit2" -> { agent: "a2", waitsFor: Set() },
-        "stop2" -> { agent: "a2", waitsFor: Set("submit2") },
-        "submit3" -> { agent: "a1", waitsFor: Set("submit1") }
-      ),
-      agents: Set("a1", "a2"), connects: 12, credentialChanges: 4, crashes: 3, upgrades: 1,
-    }
-  )
 
   // ---------------------------------------------------------------- 控制面
 
@@ -215,11 +175,13 @@ module network {
     val closed = closeSession(s, pod, agent)
     val registration = s.registry.get(agent)
     val generation = registration.generation + 1
+    val presented = s.hosts.get(agent).credential
     dispatchReady({ ...closed,
       registry: s.registry.set(agent, { ...registration, generation: generation }),
       sessions: closed.sessions.set((pod, agent),
-        { generation: generation, credential: registration.credential }),
+        { generation: generation, credential: presented }),
       hosts: s.hosts.set(agent, { ...s.hosts.get(agent), pod: pod, generation: generation }),
+      trespassed: if (s.ended.get(agent).contains(presented)) s.trespassed.union(Set(agent)) else s.trespassed,
       connects: s.connects - 1 }, pod, agent)
   }
 
@@ -252,6 +214,8 @@ module network {
         credential: credential,
         issued: if (credential > 0) credential else registration.issued,
         generation: registration.generation + 1 }),
+      ended: if (registration.credential == 0) s.ended
+             else s.ended.setBy(agent, old => old.union(Set(registration.credential))),
       credentialChanges: s.credentialChanges - 1 }
   }
 
@@ -323,19 +287,15 @@ module network {
       executions: ids.mapBy(_ => 0),
       userCancelled: Set(),
       everRevoked: Set(),
+      ended: chosen.agents.mapBy(_ => Set()),
+      trespassed: Set(),
       misdirected: Set(),
       intruded: Set(),
     }
   }
 
   action init = {
-    nondet scenario = SCENARIOS.keys().map(name => SCENARIOS.get(name)).oneOf()
-    s' = initialState(scenario)
-  }
-
-  /// 穷举检查用：除 busy 外的全部场景。
-  action initExhaustive = {
-    nondet scenario = SCENARIOS.keys().exclude(Set("busy")).map(name => SCENARIOS.get(name)).oneOf()
+    nondet scenario = SCENARIOS.oneOf()
     s' = initialState(scenario)
   }
 
@@ -400,6 +360,14 @@ module network {
       s.hosts.get(agent).credential == s.registry.get(agent).credential,
       s' = connect(s, agent, pod),
     }
+  }
+
+  /// 有人拿着已作废的凭证来连接，不论是旧的宿主机还是泄露出去的副本：被拒绝，什么都不改变。
+  action ConnectWithEnded = {
+    nondet agent = s.hosts.keys().oneOf()
+    nondet pod = PODS.oneOf()
+    nondet presented = s.ended.get(agent).oneOf()
+    all { mayWrite(s, pod), s' = s }
   }
 
   /// 宿主机一侧先断开，副本还不知道。
@@ -548,7 +516,7 @@ module network {
     HostHandles, HostHandlesLate, GatewayReceives, Revoke, Pair,
   }
 
-  action progress = any { Submit, Resubmit, HostHandles, GatewayReceives, Connect, Intrude, SubmitToSuperseded }
+  action progress = any { Submit, Resubmit, HostHandles, GatewayReceives, Connect, ConnectWithEnded, Intrude, SubmitToSuperseded }
 
   /// 随机重放用：故障只占一部分，否则序列走不深。
   action walk = any { step, step, progress, progress, progress }
@@ -566,6 +534,16 @@ module network {
 
   /// 被取代的连接、已失效的凭证，从那一刻起不再领到任何指令，不论它在哪个副本上。
   invariant onlyCurrentConnectionClaims = s.misdirected == Set()
+
+  /// 凭证一旦作废就不会再有效；此后没有人能凭它连上来，凭它建立的连接也都不再是当前连接。
+  invariant endedCredentialIsShutOut = s.registry.keys().forall(agent => and {
+    not(s.ended.get(agent).contains(s.registry.get(agent).credential)),
+    not(s.trespassed.contains(agent)),
+    PODS.forall(pod => {
+      val session = s.sessions.get((pod, agent))
+      isCurrent(s, agent, session.generation) implies not(s.ended.get(agent).contains(session.credential))
+    }),
+  })
 
   /// 宿主机认定的连接就是控制面认定的连接，而且那个副本确实在为它服务；凭证更换除外。
   invariant liveConnectionIsServed = s.hosts.keys().forall(agent => {
@@ -591,4 +569,62 @@ module network {
       s.rows.get(c).status == "claimed",
       s.calls.get((pod, c)).generation == s.rows.get(c).claimedBy,
     }).size() <= 1)
+}
+
+module network {
+  // ---------------------------------------------------------------- 场景
+
+  pure val NAMED = Map(
+    // 一台 Agent 在两个副本间来回迁移，两个客户端各在一个副本上操作
+    "roaming" -> {
+      commands: Map(
+        "submit1" -> { agent: "a1", waitsFor: Set() },
+        "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
+      ),
+      agents: Set("a1"), connects: 4, credentialChanges: 0, crashes: 1, upgrades: 0,
+    },
+    // 从一个副本吊销，连接却在另一个副本上；随后重新配对
+    "revoked" -> {
+      commands: Map(
+        "submit1" -> { agent: "a1", waitsFor: Set("submit3") },
+        "submit3" -> { agent: "a1", waitsFor: Set("submit1") }
+      ),
+      agents: Set("a1"), connects: 3, credentialChanges: 2, crashes: 0, upgrades: 0,
+    },
+    // 吊销或迁移一台 Agent，不影响另一台
+    "neighbours" -> {
+      commands: Map(
+        "submit1" -> { agent: "a1", waitsFor: Set() },
+        "submit2" -> { agent: "a2", waitsFor: Set() }
+      ),
+      agents: Set("a1", "a2"), connects: 3, credentialChanges: 1, crashes: 0, upgrades: 0,
+    },
+    // 滚动升级：一个副本先换成新版本并迁移控制库，另一个还没退出
+    "upgrade" -> {
+      commands: Map(
+        "submit1" -> { agent: "a1", waitsFor: Set() },
+        "stop1" -> { agent: "a1", waitsFor: Set("submit1") }
+      ),
+      agents: Set("a1"), connects: 3, credentialChanges: 0, crashes: 0, upgrades: 1,
+    },
+    // 以上全部混在一起；状态太多，只用于随机模拟和重放
+    "busy" -> {
+      commands: Map(
+        "submit1" -> { agent: "a1", waitsFor: Set("submit3") },
+        "stop1" -> { agent: "a1", waitsFor: Set("submit1") },
+        "submit2" -> { agent: "a2", waitsFor: Set() },
+        "stop2" -> { agent: "a2", waitsFor: Set("submit2") },
+        "submit3" -> { agent: "a1", waitsFor: Set("submit1") }
+      ),
+      agents: Set("a1", "a2"), connects: 12, credentialChanges: 4, crashes: 3, upgrades: 1,
+    }
+  )
+
+  import networkProtocol(PODS = Set("p1", "p2"), SCENARIOS = NAMED.keys().map(name => NAMED.get(name))).*
+
+  /// 穷举检查用：除 busy 外的全部场景。
+  action initExhaustive = {
+    nondet scenario = NAMED.keys().exclude(Set("busy")).map(name => NAMED.get(name)).oneOf()
+    s' = initialState(scenario)
+  }
 }

@@ -49,7 +49,7 @@ interface World {
 }
 
 /** 每个模型只有一个状态变量 `s`；带参数的模型由末尾的模块导入，变量名前会多出模块名。 */
-const stateOf = <Spec>(raw: unknown): Spec => {
+export const stateOf = <Spec>(raw: unknown): Spec => {
   const found = Object.entries(raw as Record<string, Spec>).find(([name]) => /(^|::)s$/.test(name));
   assert.ok(found, "模型没有状态变量 s");
   return found[1];
