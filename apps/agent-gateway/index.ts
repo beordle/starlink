@@ -1363,6 +1363,8 @@ export async function startLiveGatewayServer(opts: {
   };
 
   httpServer.on("upgrade", (req, socket, head) => {
+    // Node.js 触发 upgrade 后会摘除 httpServer 内置的 socket 错误监听；必须立即兜底防止摘流/拒连窗口 ECONNRESET 崩进程。
+    socket.on("error", () => {});
     const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
 
     if (reqUrl.pathname.startsWith("/a/")) {

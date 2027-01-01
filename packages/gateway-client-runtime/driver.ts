@@ -70,11 +70,11 @@ const requestWsTicket = async (
     readonly platform: IssueWsTicketRequest["platform"];
   },
   http: ClientHttp["Service"],
-  signal: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<IssueWsTicketResponse> => {
   const res = await http.fetch(`${opts.gatewayHttpBaseUrl}/v1/ws-tickets`, {
     method: "POST",
-    signal,
+    ...(signal ? { signal } : {}),
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${await opts.accessToken()}`,
@@ -135,8 +135,13 @@ export function makeNorthboundDriverLayer(opts: {
         connect: (onPushFrame, report) =>
           Effect.gen(function* () {
             // 1. Issue short-lived one-time `wsTicket` over HTTP POST:
+            // QuickJS 等精简引擎默认没有全局 `AbortController`；Effect 只在 `try.length >= 1` 时创建它。
+            const tryRequestTicket =
+              typeof AbortController === "function"
+                ? (signal: AbortSignal) => requestWsTicket(opts, http, signal)
+                : () => requestWsTicket(opts, http);
             const ticketResp = yield* Effect.tryPromise({
-              try: (signal) => requestWsTicket(opts, http, signal),
+              try: tryRequestTicket,
               catch: (err) =>
                 err instanceof ProtocolInvariantError
                   ? err
