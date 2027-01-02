@@ -204,12 +204,33 @@ export class EnvelopeMailboxCipher implements MailboxCipher {
 
 /** 从本地 0600 密钥环 JSON 文件加载信箱加密器：`{ "activeKeyId": "k1", "keys": { "k1": "<base64-32B>" } }`。 */
 export function loadMailboxCipherFromFile(filePath: string): EnvelopeMailboxCipher {
-  const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
-    activeKeyId: string;
-    keys: Record<string, string>;
-    allowPlaintextMigration?: boolean;
+  if ((fs.statSync(filePath).mode & 0o077) !== 0) {
+    throw new Error(`${filePath} holds mailbox encryption keys and must not be accessible to other users (chmod 600)`);
+  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${filePath} must contain a JSON object`);
+  }
+  const raw = parsed as {
+    activeKeyId?: unknown;
+    keys?: unknown;
+    allowPlaintextMigration?: unknown;
   };
-  const kek = new AesGcmKekProvider({ activeKeyId: raw.activeKeyId, keys: raw.keys });
+  if (
+    typeof raw.activeKeyId !== "string" ||
+    raw.activeKeyId.length === 0 ||
+    typeof raw.keys !== "object" ||
+    raw.keys === null ||
+    Array.isArray(raw.keys) ||
+    Object.values(raw.keys).some((v) => typeof v !== "string" || v.length === 0) ||
+    (raw.allowPlaintextMigration !== undefined && typeof raw.allowPlaintextMigration !== "boolean")
+  ) {
+    throw new Error(`${filePath} has invalid mailbox key ring schema`);
+  }
+  const kek = new AesGcmKekProvider({
+    activeKeyId: raw.activeKeyId,
+    keys: raw.keys as Record<string, string>,
+  });
   return new EnvelopeMailboxCipher(kek, {
     allowPlaintextMigration: raw.allowPlaintextMigration,
   });

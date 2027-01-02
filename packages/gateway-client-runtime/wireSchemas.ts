@@ -6,12 +6,17 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { utf8ByteLength, type NorthboundDownlinkFrame } from "@starlink/gateway-contracts";
+import {
+  utf8ByteLength,
+  type IssueWsTicketResponse,
+  type NorthboundDownlinkFrame,
+} from "@starlink/gateway-contracts";
 
 export const CLIENT_WIRE_LIMITS = {
   MAX_DOWNLINK_FRAME_BYTES: 2 * 1024 * 1024,
   MAX_JSON_DEPTH: 32,
   MAX_ID_LENGTH: 256,
+  MAX_TICKET_LENGTH: 4096,
   MAX_ERROR_MESSAGE_LENGTH: 4096,
   MAX_OUTPUT_CHUNK_LENGTH: 256 * 1024,
 } as const;
@@ -52,6 +57,30 @@ const WireErrorSchema = Schema.Struct({
   retryable: Schema.Boolean,
 });
 const PlainObject = Schema.Record(Schema.String, Schema.Unknown);
+
+export const IssueWsTicketResponseSchema = Schema.Struct({
+  ticket: Schema.String.check(Schema.isMinLength(1)).check(
+    Schema.isMaxLength(CLIENT_WIRE_LIMITS.MAX_TICKET_LENGTH),
+  ),
+  expiresAtMs: Schema.Finite.check(Schema.isGreaterThan(0)),
+  accountId: NonEmptyId,
+  authorizationTtlMs: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+export function decodeIssueWsTicketResponse(
+  raw: unknown,
+): ClientWireDecodeResult<IssueWsTicketResponse> {
+  if (hasUnsafeStructure(raw)) {
+    return { ok: false, code: "INVALID_FRAME" };
+  }
+  const decoded = Schema.decodeUnknownOption(
+    IssueWsTicketResponseSchema as unknown as Schema.Decoder<IssueWsTicketResponse, never>,
+  )(raw);
+  if (Option.isNone(decoded)) {
+    return { ok: false, code: "INVALID_FRAME" };
+  }
+  return { ok: true, value: decoded.value };
+}
 
 export const NorthboundDownlinkFrameSchema = Schema.Union([
   Schema.Struct({

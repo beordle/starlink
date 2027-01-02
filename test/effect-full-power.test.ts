@@ -12,8 +12,12 @@
  * 9. TypeScript AST 静态分析器（`scripts/effect-ast-lint.ts`）负例自检：确认 8 类反模式全部必被拦截。
  */
 import * as assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
 import * as http from "node:http";
 import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 import { test } from "node:test";
 import WebSocket from "ws";
 
@@ -37,8 +41,10 @@ import * as TxHashMap from "effect/TxHashMap";
 
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { loadMailboxCipherFromFile } from "../apps/agent-gateway/mailboxCipher.ts";
 import { CONTROL_PROTOCOL_VERSION } from "@starlink/gateway-contracts";
 import { createTestIdentityProvider } from "@starlink/gateway-testkit";
+import { decodeIssueWsTicketResponse } from "../packages/gateway-client-runtime/wireSchemas.ts";
 import { platformLive } from "@starlink/platform";
 import {
   loadConfigFromRecord,
@@ -700,6 +706,54 @@ test("10. AST 静态分析器负例自检：11 类规则与解构/方括号/别�
       code: `async function f(baseFetch: any, url: string) { return baseFetch(url); }`,
       rule: "NO_UNSAFE_FETCH_REDIRECT",
     },
+    {
+      name: "new globalThis.Promise 绕过",
+      file: "packages/agent-host-runtime/index.ts",
+      code: `const p = new globalThis.Promise<void>((r) => r());`,
+      rule: "NO_RAW_NEW_PROMISE",
+    },
+    {
+      name: "Promise 别名构造器绕过",
+      file: "packages/tunnel-forward/webSocketTunnel.ts",
+      code: `const P = Promise; const p = new P<void>((r) => r());`,
+      rule: "NO_RAW_NEW_PROMISE",
+    },
+    {
+      name: "API 边界 Schema.Any / Schema.Object 绕过",
+      file: "apps/agent-gateway/agentHttpApi.ts",
+      code: `import * as Schema from "effect/Schema"; const Body = Schema.Struct({ a: Schema.Any, b: Schema.Object });`,
+      rule: "NO_SCHEMA_UNKNOWN_AT_API_BOUNDARY",
+    },
+    {
+      name: "tunnelRelay.ts 手工拼接 HTTP/1.1 101 响应头",
+      file: "apps/agent-gateway/tunnelRelay.ts",
+      code: `const raw = "HTTP/1.1 101 Switching Protocols\\r\\n\\r\\n";`,
+      rule: "NO_RAW_HTTP11_HEAD",
+    },
+    {
+      name: "OS 边界外裸调 globalThis['setTimeout']",
+      file: "apps/agent-gateway/index.ts",
+      code: `globalThis["setTimeout"](() => {}, 10);`,
+      rule: "NO_RAW_TIMER_OUTSIDE_PLATFORM",
+    },
+    {
+      name: "OS 边界外解构导入 node:timers setInterval",
+      file: "packages/gateway-client-runtime/driver.ts",
+      code: `import { setInterval as si } from "node:timers"; si(() => {}, 100);`,
+      rule: "NO_RAW_TIMER_OUTSIDE_PLATFORM",
+    },
+    {
+      name: "使用 as any 绕过类型检查",
+      file: "apps/agent-gateway/index.ts",
+      code: `const x = (123 as any);`,
+      rule: "NO_TYPE_ESCAPE_HATCH",
+    },
+    {
+      name: "使用 @ts-ignore / @ts-expect-error 绕过类型检查",
+      file: "apps/agent-orchestrator/index.ts",
+      code: `// @ts-ignore\nconst x: number = "bad";`,
+      rule: "NO_TYPE_ESCAPE_HATCH",
+    },
   ];
 
   for (const c of cases) {
@@ -710,10 +764,146 @@ test("10. AST 静态分析器负例自检：11 类规则与解构/方括号/别�
     );
   }
 
-  // 注释中提到禁止词绝不误报
+  // 普通注释中提到禁止词（不含 @ts-ignore/@ts-expect-error 指令）绝不误报
   const commentOnly = analyzeEffectAstSource(
-    `// 禁止 http.createServer / new Promise / JSON.parse / 2 ** n / Effect.log(metricsToken) / Schema.Unknown\nexport const ok = 1;`,
+    `// 禁止 http.createServer / new Promise / JSON.parse / 2 ** n / Effect.log(metricsToken) / Schema.Unknown / setTimeout\nexport const ok = 1;`,
     "apps/agent-gateway/index.ts",
   );
   assert.equal(commentOnly.violations.length, 0, "注释文本绝不得误报");
+});
+
+test("11. 网关摘流（podDrain）拒绝 /northbound 与 /m/{machineId} 升级（503）且不消耗一次性 wsTicket", async () => {
+  const idp = await createTestIdentityProvider({ issuer: "https://issuer.test", audience: "https://gw.test" });
+  const gw = await startLiveGatewayServer({
+    port: 0,
+    clientAuthenticator: makeJwtClientAuthenticator({
+      jwks: idp.jwks,
+      issuer: idp.issuer,
+      audience: idp.audience,
+    }),
+  });
+  try {
+    const token = await idp.issue("acc-drain-check");
+    const ticketRes = await fetch(`${gw.httpBaseUrl}/v1/ws-tickets`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        deviceId: "dev-drain-1",
+        platform: "web",
+        protocolVersion: CONTROL_PROTOCOL_VERSION,
+      }),
+    });
+    assert.equal(ticketRes.status, 200);
+    const { ticket } = (await ticketRes.json()) as { ticket: string };
+
+    // 进入摘流状态
+    gw.initiatePodDrain();
+
+    const probeWsStatus = (url: string): Promise<number> =>
+      new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(url);
+        ws.once("unexpected-response", (_req, res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        ws.once("open", () => {
+          ws.close();
+          resolve(101);
+        });
+        ws.once("error", reject);
+      });
+
+    const nbStatus = await probeWsStatus(
+      `${gw.wsBaseUrl}/northbound?ticket=${encodeURIComponent(ticket)}&platform=web`,
+    );
+    assert.equal(nbStatus, 503, "摘流后 /northbound 必须返回 503");
+
+    const brainStatus = await probeWsStatus(`${gw.wsBaseUrl}/m/mach_drain_1`);
+    assert.equal(brainStatus, 503, "摘流后 /m/{machineId} 必须返回 503");
+
+    // 确认 503 拒绝时没有提前烧掉一次性 wsTicket（仍可在控制库里核销）
+    const session = gw.kernel.upgradeClientWebSocketWithTicket({
+      ticket,
+      platform: "web",
+      nowMs: Date.now(),
+      onFrame: () => {},
+    });
+    assert.equal(session.accountId, "acc-drain-check");
+    gw.kernel.disconnectDevice(session);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("12. loadMailboxCipherFromFile 强制 0600 权限与合法密钥环 Schema", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-kek-perm-"));
+  try {
+    const looseFile = path.join(dir, "loose.json");
+    const validPayload = JSON.stringify({
+      activeKeyId: "k1",
+      keys: { k1: randomBytes(32).toString("base64") },
+    });
+    fs.writeFileSync(looseFile, validPayload, { mode: 0o644 });
+    fs.chmodSync(looseFile, 0o644);
+    assert.throws(
+      () => loadMailboxCipherFromFile(looseFile),
+      /chmod 600/,
+      "非 0600 密钥环文件必须拒绝加载",
+    );
+
+    const badSchemaFile = path.join(dir, "bad-schema.json");
+    fs.writeFileSync(badSchemaFile, JSON.stringify({ activeKeyId: "", keys: { k1: 123 } }), {
+      mode: 0o600,
+    });
+    assert.throws(
+      () => loadMailboxCipherFromFile(badSchemaFile),
+      /invalid mailbox key ring schema/,
+      "畸形密钥环 JSON 必须拒绝加载",
+    );
+
+    const strictFile = path.join(dir, "strict.json");
+    fs.writeFileSync(strictFile, validPayload, { mode: 0o600 });
+    const cipher = loadMailboxCipherFromFile(strictFile);
+    assert.ok(cipher);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("13. 客户端 decodeIssueWsTicketResponse 严格拦截缺失字段、NaN/负 TTL 与原型污染", () => {
+  assert.equal(
+    decodeIssueWsTicketResponse({
+      ticket: "tk_valid_123",
+      expiresAtMs: Date.now() + 60_000,
+      accountId: "acc-1",
+      authorizationTtlMs: 300_000,
+    }).ok,
+    true,
+  );
+  assert.equal(decodeIssueWsTicketResponse(null).ok, false);
+  assert.equal(decodeIssueWsTicketResponse({ ticket: "", expiresAtMs: 1, accountId: "a", authorizationTtlMs: 1 }).ok, false);
+  assert.equal(
+    decodeIssueWsTicketResponse({
+      ticket: "tk",
+      expiresAtMs: 1,
+      accountId: "a",
+      authorizationTtlMs: Number.NaN,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    decodeIssueWsTicketResponse({
+      ticket: "tk",
+      expiresAtMs: 1,
+      accountId: "a",
+      authorizationTtlMs: -1,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    decodeIssueWsTicketResponse(
+      JSON.parse('{"ticket":"tk","expiresAtMs":1,"accountId":"a","authorizationTtlMs":10,"__proto__":{"polluted":true}}'),
+    ).ok,
+    false,
+  );
 });

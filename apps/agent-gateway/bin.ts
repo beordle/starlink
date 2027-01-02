@@ -13,7 +13,7 @@
  * 三个 `--auth-*` 参数描述签发访问令牌的账号系统，缺一不可：没有它们网关不会启动。
  * Prints `GATEWAY_READY {"port":...,"httpBaseUrl":...,"wsBaseUrl":...}` on stdout when listening.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 import * as Effect from "effect/Effect";
 
@@ -74,7 +74,14 @@ const server = await startLiveGatewayServer({
         }
       : undefined,
   machineTicketSigner: machineTicketKey
-    ? await makeMachineTicketSigner(JSON.parse(readFileSync(machineTicketKey, "utf8")))
+    ? await (() => {
+        if ((statSync(machineTicketKey).mode & 0o077) !== 0) {
+          throw new Error(
+            `${machineTicketKey} holds private machine ticket key and must not be accessible to other users (chmod 600)`,
+          );
+        }
+        return makeMachineTicketSigner(JSON.parse(readFileSync(machineTicketKey, "utf8")));
+      })()
     : undefined,
   mailboxCipher: mailboxKeyFile ? loadMailboxCipherFromFile(mailboxKeyFile) : undefined,
   clientAuthenticator: makeJwtClientAuthenticator(clientAuth),

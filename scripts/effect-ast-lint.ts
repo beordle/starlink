@@ -37,7 +37,9 @@ export type AstLintRuleId =
   | "NO_RAW_JSON_PARSE"
   | "NO_NEW_RAW_ASYNC_RATCHET"
   | "NO_SCHEMA_UNKNOWN_AT_API_BOUNDARY"
-  | "NO_UNSAFE_FETCH_REDIRECT";
+  | "NO_UNSAFE_FETCH_REDIRECT"
+  | "NO_RAW_TIMER_OUTSIDE_PLATFORM"
+  | "NO_TYPE_ESCAPE_HATCH";
 
 export interface AstLintViolation {
   readonly rule: AstLintRuleId;
@@ -72,13 +74,19 @@ export const ZERO_NEW_PROMISE_FILES = new Set([
   "apps/agent-gateway/index.ts",
   "apps/agent-gateway/agentHttpApi.ts",
   "apps/agent-gateway/southHandshake.ts",
+  "apps/agent-gateway/tunnelRelay.ts",
   "apps/agent-orchestrator/index.ts",
   "apps/cloudfs-metadata/index.ts",
+  "apps/machine-connector/index.ts",
   "apps/machine-connector/directServer.ts",
   "apps/machine-connector/execServer.ts",
   "apps/vmia-node/nodeAgent.ts",
   "packages/access-tokens/index.ts",
+  "packages/agent-host-runtime/index.ts",
   "packages/agent-host-runtime/cloudHost.ts",
+  "packages/agent-host-runtime/t3EffectAcpProvider.ts",
+  "packages/gateway-client-runtime/core.ts",
+  "packages/gateway-client-runtime/driver.ts",
   "packages/machine-link/engineEndpoint.ts",
   "packages/platform/config.ts",
   "packages/platform/domainErrors.ts",
@@ -87,19 +95,28 @@ export const ZERO_NEW_PROMISE_FILES = new Set([
   "packages/platform/observability.ts",
   "packages/platform/schedules.ts",
   "packages/platform/secrets.ts",
+  "packages/tunnel-forward/localEndpoint.ts",
   "packages/tunnel-forward/outputRelay.ts",
+  "packages/tunnel-forward/webSocketTunnel.ts",
 ]);
 
 /** 禁止零散 `Effect.runPromise/Sync/Fork` 逃逸的纯 Effect 平台与业务模块。 */
 export const ZERO_EFFECT_RUN_FILES = new Set([
   "apps/agent-gateway/index.ts",
   "apps/agent-gateway/agentHttpApi.ts",
+  "apps/agent-gateway/tunnelRelay.ts",
   "apps/agent-orchestrator/index.ts",
   "apps/cloudfs-metadata/index.ts",
+  "apps/machine-connector/index.ts",
   "apps/machine-connector/directServer.ts",
   "apps/machine-connector/execServer.ts",
   "apps/vmia-node/nodeAgent.ts",
   "packages/access-tokens/index.ts",
+  "packages/agent-host-runtime/index.ts",
+  "packages/agent-host-runtime/cloudHost.ts",
+  "packages/agent-host-runtime/t3EffectAcpProvider.ts",
+  "packages/gateway-client-runtime/core.ts",
+  "packages/gateway-client-runtime/driver.ts",
   "packages/machine-link/engineEndpoint.ts",
   "packages/platform/config.ts",
   "packages/platform/domainErrors.ts",
@@ -107,6 +124,8 @@ export const ZERO_EFFECT_RUN_FILES = new Set([
   "packages/platform/observability.ts",
   "packages/platform/schedules.ts",
   "packages/platform/secrets.ts",
+  "packages/tunnel-forward/localEndpoint.ts",
+  "packages/tunnel-forward/outputRelay.ts",
 ]);
 
 /** 禁止裸 `JSON.parse(...)` 的全网络边界文件。 */
@@ -127,11 +146,23 @@ export const NETWORK_BOUNDARY_FILES = new Set([
 /** 禁止裸拼接原始 `HTTP/1.1 ` 响应头的原始 socket 服务文件。 */
 export const RAW_SOCKET_HTTP_FILES = new Set([
   "apps/agent-gateway/index.ts",
+  "apps/agent-gateway/tunnelRelay.ts",
   "apps/machine-connector/directServer.ts",
   "packages/machine-link/engineEndpoint.ts",
 ]);
 
-/** 禁止在对外 HTTP API 校验中出现 `Schema.Unknown` 后门的文件。 */
+/** 允许直接接触系统定时器的 OS 边界文件（与 `test/architecture.test.ts` 对齐）。 */
+const OS_TIMER_BOUNDARY_PATTERNS: readonly RegExp[] = [
+  /^packages\/platform\//,
+  /^packages\/gateway-testkit\//,
+  /^apps\/simulation\//,
+  /^apps\/[^/]+\/bin\.ts$/,
+  /^apps\/vmia-node\/(brainHost|cgroup|firewall)\.ts$/,
+  /^apps\/machine-connector\/execServer\.ts$/,
+  /^packages\/agent-host-runtime\/realAcpProvider\.ts$/,
+];
+
+/** 禁止在对外 HTTP API 校验中出现 `Schema.Unknown`/`Schema.Any`/`Schema.Object` 后门的文件。 */
 export const API_SCHEMA_BOUNDARY_FILES = new Set([
   "apps/agent-gateway/agentHttpApi.ts",
   "apps/agent-orchestrator/index.ts",
@@ -148,8 +179,8 @@ export const STRICT_FETCH_REDIRECT_FILES = new Set([
 
 /** 全仓棘轮上限：只允许随后续重构继续下降，绝不允许回涨。 */
 export const AST_RATCHET_CAPS = {
-  maxNewPromise: 25,
-  maxEffectRun: 33,
+  maxNewPromise: 23,
+  maxEffectRun: 15,
   maxAsync: 130,
   maxHttpCreateServer: 7,
 } as const;
@@ -204,6 +235,10 @@ const EFFECT_RUN_METHOD_RE = /^run(?:Promise|Sync|Fork|Callback)/;
 const HTTP_MODULES = new Set(["node:http", "http", "node:https", "https"]);
 const EFFECT_MODULES = new Set(["effect/Effect", "effect"]);
 const SCHEMA_MODULES = new Set(["effect/Schema", "effect"]);
+const TIMER_MODULES = new Set(["node:timers", "timers", "node:timers/promises", "timers/promises"]);
+const GLOBAL_CONTAINERS = new Set(["globalThis", "window", "self", "global"]);
+const UNSAFE_SCHEMA_PROPS = new Set(["Unknown", "Any", "Object"]);
+const RAW_TIMER_NAMES = new Set(["setTimeout", "setInterval"]);
 
 function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -299,8 +334,11 @@ interface AliasTracker {
   readonly effectNamespaces: Set<string>;
   readonly effectRunAliases: Set<string>;
   readonly schemaNamespaces: Set<string>;
-  readonly schemaUnknownAliases: Set<string>;
+  readonly schemaUnsafeAliases: Set<string>;
   readonly jsonParseAliases: Set<string>;
+  readonly promiseCtorAliases: Set<string>;
+  readonly timerNamespaces: Set<string>;
+  readonly rawTimerAliases: Set<string>;
 }
 
 function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
@@ -310,8 +348,11 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
     effectNamespaces: new Set(["Effect"]),
     effectRunAliases: new Set(),
     schemaNamespaces: new Set(["Schema"]),
-    schemaUnknownAliases: new Set(),
+    schemaUnsafeAliases: new Set(),
     jsonParseAliases: new Set(),
+    promiseCtorAliases: new Set(["Promise"]),
+    timerNamespaces: new Set(),
+    rawTimerAliases: new Set(["setTimeout", "setInterval"]),
   };
 
   const scan = (node: ts.Node): void => {
@@ -323,12 +364,14 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           if (HTTP_MODULES.has(spec)) tracker.httpNamespaces.add(clause.name.text);
           if (spec === "effect/Effect") tracker.effectNamespaces.add(clause.name.text);
           if (spec === "effect/Schema") tracker.schemaNamespaces.add(clause.name.text);
+          if (TIMER_MODULES.has(spec)) tracker.timerNamespaces.add(clause.name.text);
         }
         const bindings = clause.namedBindings;
         if (bindings && ts.isNamespaceImport(bindings)) {
           if (HTTP_MODULES.has(spec)) tracker.httpNamespaces.add(bindings.name.text);
           if (spec === "effect/Effect") tracker.effectNamespaces.add(bindings.name.text);
           if (spec === "effect/Schema") tracker.schemaNamespaces.add(bindings.name.text);
+          if (TIMER_MODULES.has(spec)) tracker.timerNamespaces.add(bindings.name.text);
         } else if (bindings && ts.isNamedImports(bindings)) {
           for (const el of bindings.elements) {
             const imported = el.propertyName?.text ?? el.name.text;
@@ -342,7 +385,10 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
             }
             if (SCHEMA_MODULES.has(spec)) {
               if (imported === "Schema") tracker.schemaNamespaces.add(local);
-              if (imported === "Unknown") tracker.schemaUnknownAliases.add(local);
+              if (UNSAFE_SCHEMA_PROPS.has(imported)) tracker.schemaUnsafeAliases.add(local);
+            }
+            if (TIMER_MODULES.has(spec) && RAW_TIMER_NAMES.has(imported)) {
+              tracker.rawTimerAliases.add(local);
             }
           }
         }
@@ -351,7 +397,7 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
 
     if (ts.isVariableDeclaration(node) && node.initializer) {
       const init = unwrapParens(node.initializer);
-      // 识别 `const { createServer: cs } = http` / `const { runPromise } = Effect` / `const { parse } = JSON`
+      // 识别 `const { createServer: cs } = http` / `const { runPromise } = Effect` / `const { parse } = JSON` / `const { Promise: P } = globalThis`
       if (ts.isObjectBindingPattern(node.name) && ts.isIdentifier(init)) {
         const src = init.text;
         for (const el of node.name.elements) {
@@ -369,15 +415,25 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           if (tracker.effectNamespaces.has(src) && EFFECT_RUN_METHOD_RE.test(prop)) {
             tracker.effectRunAliases.add(local);
           }
-          if (tracker.schemaNamespaces.has(src) && prop === "Unknown") {
-            tracker.schemaUnknownAliases.add(local);
+          if (tracker.schemaNamespaces.has(src) && UNSAFE_SCHEMA_PROPS.has(prop)) {
+            tracker.schemaUnsafeAliases.add(local);
           }
           if (src === "JSON" && prop === "parse") {
             tracker.jsonParseAliases.add(local);
           }
+          if (GLOBAL_CONTAINERS.has(src) && prop === "Promise") {
+            tracker.promiseCtorAliases.add(local);
+          }
+          if ((GLOBAL_CONTAINERS.has(src) || tracker.timerNamespaces.has(src)) && RAW_TIMER_NAMES.has(prop)) {
+            tracker.rawTimerAliases.add(local);
+          }
         }
       } else if (ts.isIdentifier(node.name)) {
         const local = node.name.text;
+        if (ts.isIdentifier(init)) {
+          if (tracker.promiseCtorAliases.has(init.text)) tracker.promiseCtorAliases.add(local);
+          if (tracker.rawTimerAliases.has(init.text)) tracker.rawTimerAliases.add(local);
+        }
         const member = getStaticMemberAccess(init, sourceFile);
         if (member) {
           if (tracker.httpNamespaces.has(member.object) && member.property === "createServer") {
@@ -386,11 +442,20 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           if (tracker.effectNamespaces.has(member.object) && EFFECT_RUN_METHOD_RE.test(member.property)) {
             tracker.effectRunAliases.add(local);
           }
-          if (tracker.schemaNamespaces.has(member.object) && member.property === "Unknown") {
-            tracker.schemaUnknownAliases.add(local);
+          if (tracker.schemaNamespaces.has(member.object) && UNSAFE_SCHEMA_PROPS.has(member.property)) {
+            tracker.schemaUnsafeAliases.add(local);
           }
           if (member.object === "JSON" && member.property === "parse") {
             tracker.jsonParseAliases.add(local);
+          }
+          if (GLOBAL_CONTAINERS.has(member.object) && member.property === "Promise") {
+            tracker.promiseCtorAliases.add(local);
+          }
+          if (
+            (GLOBAL_CONTAINERS.has(member.object) || tracker.timerNamespaces.has(member.object)) &&
+            RAW_TIMER_NAMES.has(member.property)
+          ) {
+            tracker.rawTimerAliases.add(local);
           }
         }
       }
@@ -400,6 +465,35 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
   };
   scan(sourceFile);
   return tracker;
+}
+
+function scanDirectiveCommentEscapes(
+  sourceText: string,
+  sourceFile: ts.SourceFile,
+  normalized: string,
+  violations: AstLintViolation[],
+): void {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, sourceText);
+  for (;;) {
+    const token = scanner.scan();
+    if (token === ts.SyntaxKind.EndOfFileToken) break;
+    if (
+      token === ts.SyntaxKind.SingleLineCommentTrivia ||
+      token === ts.SyntaxKind.MultiLineCommentTrivia
+    ) {
+      const text = scanner.getTokenText();
+      const match = /@ts-(ignore|expect-error)\b/.exec(text);
+      if (match) {
+        const line = sourceFile.getLineAndCharacterOfPosition(scanner.getTokenStart()).line + 1;
+        violations.push({
+          rule: "NO_TYPE_ESCAPE_HATCH",
+          file: normalized,
+          line,
+          message: `禁止使用 ${match[0]} 绕过 TypeScript 类型检查与品牌类型隔离`,
+        });
+      }
+    }
+  }
 }
 
 function hasExplicitRedirectError(initArg: ts.Expression | undefined): boolean {
@@ -436,10 +530,13 @@ export function analyzeEffectAstSource(sourceText: string, relativePath: string)
   const sourceFile = ts.createSourceFile(normalized, sourceText, ts.ScriptTarget.Latest, true);
   const aliases = collectAliases(sourceFile);
   const violations: AstLintViolation[] = [];
+  const isOsTimerBoundary = OS_TIMER_BOUNDARY_PATTERNS.some((re) => re.test(normalized));
   let newPromiseCount = 0;
   let effectRunCount = 0;
   let asyncCount = 0;
   let httpCreateServerCount = 0;
+
+  scanDirectiveCommentEscapes(sourceText, sourceFile, normalized, violations);
 
   let insideNorthboundRpcSchema = false;
 
@@ -454,9 +551,30 @@ export function analyzeEffectAstSource(sourceText: string, relativePath: string)
       insideNorthboundRpcSchema = true;
     }
 
-    // 1. `new Promise(...)` 与 `new URL(req.url, ...)`
-    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
-      if (node.expression.text === "Promise") {
+    // 0. 禁止 `as any` / `<any>expr` 绕过品牌类型（MonotonicMs/WallClockMs）与 Redacted 隔离
+    if (
+      (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) &&
+      node.type.kind === ts.SyntaxKind.AnyKeyword
+    ) {
+      violations.push({
+        rule: "NO_TYPE_ESCAPE_HATCH",
+        file: normalized,
+        line: lineOf(sourceFile, node),
+        message: "禁止使用 `as any` 逃逸类型系统，请改用精确类型或 effect/Schema 校验",
+      });
+    }
+
+    // 1. `new Promise(...)`（含 `new globalThis.Promise(...)` / 别名）与 `new URL(req.url, ...)`
+    if (ts.isNewExpression(node)) {
+      const ctor = unwrapParens(node.expression);
+      const ctorMember = getStaticMemberAccess(ctor, sourceFile);
+      const isPromiseCtor =
+        (ts.isIdentifier(ctor) && aliases.promiseCtorAliases.has(ctor.text)) ||
+        (ctorMember !== null &&
+          GLOBAL_CONTAINERS.has(ctorMember.object) &&
+          ctorMember.property === "Promise");
+
+      if (isPromiseCtor) {
         newPromiseCount += 1;
         if (ZERO_NEW_PROMISE_FILES.has(normalized)) {
           violations.push({
@@ -466,7 +584,11 @@ export function analyzeEffectAstSource(sourceText: string, relativePath: string)
             message: "禁止在已迁移 Effect 模块中手写 new Promise(...)，请改用 Effect.callback / Deferred / acquireRelease",
           });
         }
-      } else if (node.expression.text === "URL" && EFFECT_HTTP_SERVICE_FILES.has(normalized)) {
+      } else if (
+        ts.isIdentifier(ctor) &&
+        ctor.text === "URL" &&
+        EFFECT_HTTP_SERVICE_FILES.has(normalized)
+      ) {
         const firstArg = node.arguments?.[0]?.getText(sourceFile) ?? "";
         if (/\breq\.url\b/.test(firstArg)) {
           violations.push({
@@ -479,25 +601,25 @@ export function analyzeEffectAstSource(sourceText: string, relativePath: string)
       }
     }
 
-    // 2. API 边界禁止 `Schema.Unknown`（含解构导入 `Unknown` 与方括号访问 `Schema["Unknown"]`）
+    // 2. API 边界禁止 `Schema.Unknown` / `Schema.Any` / `Schema.Object`（含解构导入与方括号访问）
     if (API_SCHEMA_BOUNDARY_FILES.has(normalized) || insideNorthboundRpcSchema) {
       const member = ts.isExpression(node) ? getStaticMemberAccess(node, sourceFile) : null;
-      const isSchemaUnknownMember =
+      const isSchemaUnsafeMember =
         member !== null &&
         aliases.schemaNamespaces.has(member.object) &&
-        member.property === "Unknown";
-      const isSchemaUnknownIdent =
+        UNSAFE_SCHEMA_PROPS.has(member.property);
+      const isSchemaUnsafeIdent =
         ts.isIdentifier(node) &&
-        aliases.schemaUnknownAliases.has(node.text) &&
+        aliases.schemaUnsafeAliases.has(node.text) &&
         !ts.isImportSpecifier(node.parent) &&
         !ts.isBindingElement(node.parent) &&
         !ts.isVariableDeclaration(node.parent);
-      if (isSchemaUnknownMember || isSchemaUnknownIdent) {
+      if (isSchemaUnsafeMember || isSchemaUnsafeIdent) {
         violations.push({
           rule: "NO_SCHEMA_UNKNOWN_AT_API_BOUNDARY",
           file: normalized,
           line: lineOf(sourceFile, node),
-          message: "API/RPC 边界禁止使用 Schema.Unknown 放行未校验载荷，请定义显式有界 Schema",
+          message: "API/RPC 边界禁止使用 Schema.Unknown / Schema.Any / Schema.Object 放行未校验载荷，请定义显式有界 Schema",
         });
       }
     }
@@ -540,6 +662,22 @@ export function analyzeEffectAstSource(sourceText: string, relativePath: string)
             file: normalized,
             line: lineOf(sourceFile, node),
             message: `禁止在纯 Effect 模块中调用 ${callee || expr.getText(sourceFile)} 逃逸出 Effect 管线`,
+          });
+        }
+      }
+
+      if (!isOsTimerBoundary) {
+        const isRawTimer =
+          (ts.isIdentifier(expr) && aliases.rawTimerAliases.has(expr.text)) ||
+          (member !== null &&
+            (GLOBAL_CONTAINERS.has(member.object) || aliases.timerNamespaces.has(member.object)) &&
+            RAW_TIMER_NAMES.has(member.property));
+        if (isRawTimer) {
+          violations.push({
+            rule: "NO_RAW_TIMER_OUTSIDE_PLATFORM",
+            file: normalized,
+            line: lineOf(sourceFile, node),
+            message: `OS 边界外禁止直接调用系统定时器 ${callee || expr.getText(sourceFile)}，请改用 @starlink/platform timers 或 Effect.sleep`,
           });
         }
       }

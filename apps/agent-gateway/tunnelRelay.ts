@@ -21,10 +21,11 @@ import {
   type EndpointRequestHead,
   type EndpointResponseHead,
 } from "@starlink/gateway-contracts";
+import { formatRawHttpResponseHead } from "@starlink/platform/httpSecurity";
 import type { OutboundTunnelStream, TunnelConnection } from "@starlink/tunnel-forward/transport";
 
 export interface TunnelRelayOptions {
-  readonly fork: (effect: Effect.Effect<void>) => Fiber.Fiber<void>;
+  readonly fork: (effect: Effect.Effect<void>) => Fiber.Fiber<void> | null;
   readonly responseHeadTimeoutMs?: number;
   readonly maxLifetimeMs?: number;
 }
@@ -215,13 +216,12 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
       const { socket, first } = upgrade;
       onUpgraded();
       res.detachSocket(socket as Parameters<typeof res.detachSocket>[0]);
-      const lines = Object.entries(headers).flatMap(([name, value]) =>
-        (Array.isArray(value) ? value : [value]).map((item) => `${name}: ${item}`),
-      );
       socket.write(
-        ["HTTP/1.1 101 Switching Protocols", "connection: Upgrade", "upgrade: websocket", ...lines]
-          .join("\r\n")
-          .concat("\r\n\r\n"),
+        formatRawHttpResponseHead(101, "Switching Protocols", {
+          connection: "Upgrade",
+          upgrade: "websocket",
+          ...headers,
+        }),
       );
       if (first.byteLength > 0) stream.write(first);
       socket.pipe(stream);
@@ -260,7 +260,12 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
     const caller = upgrade?.socket ?? res;
     if (caller.destroyed) return;
     let upgraded = false;
-    const fiber = opts.fork(
+    let fiber: Fiber.Fiber<void> | null = null;
+    const onCallerClose = (): void => {
+      fiber?.interruptUnsafe();
+    };
+    caller.once("close", onCallerClose);
+    fiber = opts.fork(
       exchange(request, () => {
         upgraded = true;
       }).pipe(
@@ -283,6 +288,7 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
         ),
         Effect.ensuring(
           Effect.sync(() => {
+            caller.off("close", onCallerClose);
             // 没读完的请求体要排空，否则这条长连接无法承接下一个请求。
             req.unpipe();
             req.resume();
@@ -290,6 +296,12 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
         ),
       ),
     );
-    caller.once("close", () => fiber.interruptUnsafe());
+    if (!fiber) {
+      caller.off("close", onCallerClose);
+      reportFailure(
+        res,
+        new ProtocolInvariantError("GATEWAY_DRAINING", "Gateway Pod is shutting down", true),
+      );
+    }
   };
 }

@@ -8,6 +8,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
 
@@ -22,7 +23,7 @@ import {
   type NorthboundRpcRequest,
   type WireErrorPayload,
 } from "@starlink/gateway-contracts";
-import { decodeNorthboundDownlinkFrame } from "./wireSchemas.ts";
+import { decodeIssueWsTicketResponse, decodeNorthboundDownlinkFrame } from "./wireSchemas.ts";
 
 import type { ReportTransport } from "./connectionSupervisor.ts";
 import { ClientHttp, ClientWebSocket, type ClientWebSocketHandle } from "./host.ts";
@@ -94,7 +95,16 @@ const requestWsTicket = async (
       err?.retryable ?? true,
     );
   }
-  const ticket = (await res.json()) as IssueWsTicketResponse;
+  const rawBody: unknown = await res.json().catch(() => null);
+  const decodedTicket = decodeIssueWsTicketResponse(rawBody);
+  if (!decodedTicket.ok) {
+    throw new ProtocolInvariantError(
+      "WS_TICKET_INVALID_RESPONSE",
+      "Gateway returned malformed wsTicket response",
+      true,
+    );
+  }
+  const ticket = decodedTicket.value;
   if (ticket.accountId !== opts.accountId) {
     throw new ProtocolInvariantError(
       "AUTH_ACCOUNT_MISMATCH",
@@ -152,8 +162,14 @@ export function makeNorthboundDriverLayer(opts: {
             const clock = yield* Clock.Clock;
             const monotonicNow = (): number => Number(clock.monotonicTimeNanosUnsafe()) / 1e6;
             const lastFrameAtMs = yield* Ref.make(monotonicNow());
+            const frameAtQueue = yield* Queue.sliding<number>(1);
+            yield* Effect.forkScoped(
+              Effect.forever(
+                Queue.take(frameAtQueue).pipe(Effect.flatMap((ts) => Ref.set(lastFrameAtMs, ts))),
+              ),
+            );
             /** 单调递增的下行帧计数：看门狗只看它有没有增加，不受墙钟回拨或同毫秒收发影响。 */
-            const frameSeq = yield* Ref.make(0);
+            let frameSeq = 0;
             const pendingRpcs = new Map<
               string,
               Deferred.Deferred<
@@ -183,8 +199,8 @@ export function makeNorthboundDriverLayer(opts: {
                       Deferred.doneUnsafe(handshake, Effect.void);
                     },
                     onMessage: (raw) => {
-                      Effect.runSync(Ref.set(lastFrameAtMs, monotonicNow()));
-                      Effect.runSync(Ref.update(frameSeq, (n) => n + 1));
+                      Queue.offerUnsafe(frameAtQueue, monotonicNow());
+                      frameSeq += 1;
                       const decoded = decodeNorthboundDownlinkFrame(raw);
                       if (!decoded.ok) {
                         if (decoded.code === "MALFORMED_JSON" || decoded.code === "FRAME_TOO_LARGE") {
@@ -303,7 +319,7 @@ export function makeNorthboundDriverLayer(opts: {
 
                 // 发送与等待统归同一个 ensuring 清理：ws.send 同步抛错时既不泄漏 pendingRpcs，也不抛未捕获 defect。
                 const out = yield* Effect.gen(function* () {
-                  let baselineFrameSeq = yield* Ref.get(frameSeq);
+                  let baselineFrameSeq = frameSeq;
                   yield* Effect.try({
                     try: () => {
                       ws.send(JSON.stringify({ type: "RPC_REQ", rpcId, ...req }));
@@ -322,7 +338,7 @@ export function makeNorthboundDriverLayer(opts: {
                     let silentMs = 0;
                     while (true) {
                       yield* Effect.sleep(`${silenceCheckMs} millis`);
-                      const latestFrameSeq = yield* Ref.get(frameSeq);
+                      const latestFrameSeq = frameSeq;
                       if (latestFrameSeq > baselineFrameSeq) {
                         baselineFrameSeq = latestFrameSeq;
                         silentMs = 0;

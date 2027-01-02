@@ -12,6 +12,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as FiberSet from "effect/FiberSet";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
@@ -138,6 +139,14 @@ export async function startMachineConnector(opts: {
     ),
   );
 
+  const lifecycleScope = Scope.makeUnsafe();
+  const endpointFibers = await runtime.runPromise(
+    FiberSet.make<void, never>().pipe(Scope.provide(lifecycleScope)),
+  );
+  let closingConnector = false;
+  const forkEndpoint = (eff: Effect.Effect<void>) =>
+    closingConnector ? null : runtime.runSync(FiberSet.run(endpointFibers, eff));
+
   const admit = async (stream: InboundTunnelStream, head: LocalRequestHead): Promise<void> => {
     if (!ticketKey) throw new Error("Not connected");
     const brain = await verifyMachineTicket(bearerTicket(head.headers["authorization"]), {
@@ -157,7 +166,7 @@ export async function startMachineConnector(opts: {
     if (stream.destroyed) return release();
     stream.once("close", release);
     const { [CODEX_VERSION_HEADER]: _, ...headers } = head.headers;
-    makeLocalEndpointServer(process.origin, network)(stream, {
+    makeLocalEndpointServer(process.origin, network, forkEndpoint)(stream, {
       ...head,
       path: "/",
       headers: { ...headers, authorization: process.authorization },
@@ -368,7 +377,6 @@ export async function startMachineConnector(opts: {
       })
     : null;
 
-  const lifecycleScope = Effect.runSync(Scope.make());
   const supervisorHandle = await runtime.runPromise(
     FiberHandle.make<void, never>().pipe(Scope.provide(lifecycleScope)),
   );
@@ -381,6 +389,7 @@ export async function startMachineConnector(opts: {
     isCredentialRejected: () => credentialRejected,
     sessions,
     close: async () => {
+      closingConnector = true;
       await runtime.runPromise(Scope.close(lifecycleScope, Exit.void));
       await sessions.close();
       await direct?.close();

@@ -320,7 +320,7 @@ test("F.7a：真实多 OS 进程双 Pod 共享 SQLite WAL、SIGUSR1 滚动摘流
   const identity = await createTestIdentityProvider();
   fs.writeFileSync(jwksFile, JSON.stringify(identity.jwks), "utf8");
   const ticketPrivateJwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
-  fs.writeFileSync(ticketKeyFile, JSON.stringify(ticketPrivateJwk), "utf8");
+  fs.writeFileSync(ticketKeyFile, JSON.stringify(ticketPrivateJwk), { encoding: "utf8", mode: 0o600 });
 
   const lb = await startTcpSwitchProxy(1);
   let pod1: ManagedGatewayProc | null = null;

@@ -47,6 +47,11 @@ if ((fs.statSync(configFile).mode & 0o077) !== 0) {
 const { gateway, clientAuth, ...options } = JSON.parse(
   fs.readFileSync(configFile, "utf8"),
 ) as OrchestratorConfig;
+if ((fs.statSync(gateway.privateKeyFile).mode & 0o077) !== 0) {
+  throw new Error(
+    `${gateway.privateKeyFile} holds private key and must not be accessible to other users (chmod 600)`,
+  );
+}
 const privateKeyPem = makeSecret(fs.readFileSync(gateway.privateKeyFile, "utf8"), "orchestratorPrivateKey");
 const envMetricsToken = Effect.runSync(loadConfigFromEnv(optionalSecretConfig("STARLINK_METRICS_TOKEN")));
 

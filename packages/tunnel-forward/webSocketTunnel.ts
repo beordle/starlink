@@ -533,9 +533,9 @@ class OutboundMuxStream extends MuxStream implements OutboundTunnelStream {
 
   constructor(tunnel: WebSocketTunnel, id: number) {
     super(tunnel, id);
-    this.responseHead = new Promise((resolve, reject) => {
-      this.settleHead = { resolve, reject };
-    });
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    this.responseHead = promise;
+    this.settleHead = { resolve, reject };
     this.responseHead.catch(() => {});
   }
 

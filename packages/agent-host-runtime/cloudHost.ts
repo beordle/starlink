@@ -147,13 +147,13 @@ export function runCloudHost(opts: CloudHostOptions): CloudHostHandle {
     Layer.mergeAll(opts.platform ?? platformLive, makeStarlinkLoggerLayer({ mode: "silent" })),
   );
   const platform = runtime.runSync(openPlatform);
-  const hostScope = Effect.runSync(Scope.make());
+  const hostScope = Scope.makeUnsafe();
   const shutdownSignal = Deferred.makeUnsafe<void>();
   const isShutdown = (): boolean => Deferred.isDoneUnsafe(shutdownSignal);
 
   let daemon: AgentHostDaemonHandle | null = null;
   /** 这份授权的那次运行已经结束，不能再用它重新开始。 */
-  const finishedGrantHashRef = Effect.runSync(TxRef.make<string | null>(null));
+  const finishedGrantHashRef = runtime.runSync(TxRef.make<string | null>(null));
   let snapshotPreparation: Promise<void> | null = null;
 
   const runOnce = (grant: string): Effect.Effect<void, unknown> =>
