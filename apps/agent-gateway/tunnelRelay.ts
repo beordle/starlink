@@ -232,7 +232,11 @@ export function makeTunnelRelay(opts: TunnelRelayOptions) {
     const contentType = Array.isArray(rawContentType)
       ? rawContentType.join(", ")
       : String(rawContentType ?? "");
-    if (/text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml/i.test(contentType)) {
+    if (
+      /text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml|application\/[a-z0-9.+-]+\+xml|multipart\/x-mixed-replace/i.test(
+        contentType,
+      )
+    ) {
       const { "x-frame-options": _, ...blocked } = SECURITY_HEADERS;
       res.writeHead(406, { ...blocked, "content-type": "text/plain; charset=utf-8" });
       res.end("HTML_REQUIRES_PREVIEW_ORIGIN");

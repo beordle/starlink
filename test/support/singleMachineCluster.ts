@@ -1125,6 +1125,7 @@ async function spawnGatewayPod(opts: {
   readonly gatewayId: string;
   readonly dbPath: string;
   readonly publicUrl: string;
+  readonly metricsToken: string;
   readonly userJwksUrl: string;
   readonly userIssuer: string;
   readonly userAudience: string;
@@ -1149,6 +1150,8 @@ async function spawnGatewayPod(opts: {
       "--public-url",
       opts.publicUrl,
       "--trust-forwarded-for",
+      "--metrics-token",
+      opts.metricsToken,
       "--auth-jwks",
       opts.userJwksUrl,
       "--auth-issuer",
@@ -1379,6 +1382,7 @@ export interface SingleMachineCluster {
   readonly dir: string;
   readonly accountId: string;
   readonly userToken: string;
+  readonly metricsToken: string;
   readonly machineId: string;
   readonly workspaceDir: string;
   readonly gatewayDbPath: string;
@@ -1421,6 +1425,7 @@ export async function startSingleMachineCluster(
 
   const cloudfsSecret = "c".repeat(32);
   const nodeSecret = "n".repeat(32);
+  const metricsToken = `metrics_${randomBytes(16).toString("hex")}`;
   const gatewayDbPath = path.join(dir, "gateway.sqlite");
   const cloudfsDbPath = path.join(dir, "cloudfs.sqlite");
   const orchestratorDbPath = path.join(dir, "orchestrator.sqlite");
@@ -1528,6 +1533,7 @@ export async function startSingleMachineCluster(
         ticketKeyFile,
         mailboxKeyFile,
         drainCutoffMs,
+        metricsToken,
       });
       pods.push(pod);
       l7.addBackend(pod.id, pod.port);
@@ -1832,6 +1838,7 @@ export async function startSingleMachineCluster(
       dir,
       accountId,
       userToken,
+      metricsToken,
       machineId,
       workspaceDir,
       gatewayDbPath,

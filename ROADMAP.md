@@ -1,21 +1,21 @@
 # 路线图
 
-更新于 2027-01-01，对应 `main` 的 PR 53。做完一项就改这里；为什么这样设计写在 [docs/decisions.md](docs/decisions.md)，不写在这里。
+更新于 2027-01-02，对应 `main` 最新安全审计最严默认收口（PR 54）。做完一项就改这里；为什么这样设计写在 [docs/decisions.md](docs/decisions.md)，不写在这里。
 
 ## 现在到哪了
 
-协议、网关、宿主机、机器端、云端编排的代码都已写完并合并，在全 mock 世界与**单机准生产级 7 进程真集群 + 双 QuickJS WASM + 字节级 TCP 混沌代理 + Linux `/proc` Soak 审计**里均已跑通整条链路。**从没有部署到真实远程基础设施过**：真实公网服务器、云对象存储、模型账号和手机原生 App 都没有接过。
+协议、网关、宿主机、机器端、云端编排的代码都已写完并合并，在全 mock 世界与**单机准生产级 7 进程真集群 + 双 QuickJS WASM + 字节级 TCP 混沌代理 + Linux `/proc` Soak 审计**里均已跑通整条链路，并已完成全仓 10 大类安全审计漏洞（HTTP/WS 边界崩溃与 Slowloris、`/metrics` 最严默认隔离与 Span 脱敏、机器直连私网封禁与 DNS 重绑定、`vmia-node` root 边界注入、跨租户离线侧信道、北向 RPC 逐方法强 Schema、连接/票据/配额/轮换上限、`exec-server` 管道死锁、`cloudfs-metadata` 约束映射、原始 HTTP 响应头 CRLF）的最严默认修复与架构门禁锁死。**从没有部署到真实远程基础设施过**：真实公网服务器、云对象存储、模型账号和手机原生 App 都没有接过。
 
 | 部分 | 状态 | 验证到什么程度 |
 | --- | --- | --- |
 | 信箱、会话排队、停止、审批、崩溃恢复、升级、唤醒、跨层端到端组合 | 已实现 | **全部 14 份模型（14/14）**均已完成任意规模 Lean/Veil 证明与 TLC 弱公平活性检查（含跨层端到端组合 `specs/e2e_composition.qnt`）；模型序列在真实代码上重放（含 `e2e-network-refinement.test.ts` 直跑真实 HTTP/WSS + 磁盘 SQLite WAL）并断言 100% 动作覆盖，配有真实 TS 代码变异门禁；另有多 Pod 双活 DST 与单机 7 进程真集群 Chaos GameDay + `/proc` Soak 审计 |
-| 宿主机/机器配对、密钥轮换、握手、吊销、认证与抗 DoS 边界 | 已实现 | `specs/identity.qnt`（配对→批准→确认、90 天双密钥重叠轮换、吊销与传播窗口）任意规模 Lean 证明 + TLC 活性 + 真实代码重放（`test/model/identity.test.ts`）；另有红队安全测试覆盖 JWT 算法混淆 / JWKS 响应炸弹与超时 / 未认证慢握手并发上限 / 配对码暴力枚举与配对表容量上限 / 恶意宿主机 `pts` 伪造与输出洪泛租户隔离；App 里的配对界面没有做 |
+| 宿主机/机器配对、密钥轮换、握手、吊销、认证与抗 DoS 边界 | 已实现 | `specs/identity.qnt`（配对→批准→确认、90 天双密钥重叠轮换、吊销与传播窗口）任意规模 Lean 证明 + TLC 活性 + 真实代码重放（`test/model/identity.test.ts`）；另有红队安全测试覆盖 JWT 算法混淆 / JWKS 响应炸弹与超时 / 未认证慢握手并发上限 / 配对码暴力枚举与配对表容量上限 / 恶意宿主机 `pts` 伪造与输出洪泛租户隔离 / 10 大类全仓安全审计回归（`test/redteam-audit-hardening.test.ts`）；App 里的配对界面没有做 |
 | 客户端 SDK：离线发件箱、断线重连、同步、审批 | 已实现，核心已零 Node 依赖（仅含 Node 适配，不接 Expo，面向 QuickJS） | `specs/client.qnt` 7 条安全不变量 Lean 任意规模证明 + TLC 活性 + 真实代码重放；支持 `SubscriptionRef` + `Stream`（`snapshotChanges`）与 `effect/Schedule` 退避；已在真实 QuickJS WASM 引擎（`quickjs-emscripten`，零 Node 全局 + 磁盘 SQLite）跑通离线入队、断网撤回、冷重启（`coldRestart`）、重连同步、在线审批与双端并发灾难恢复 E2E；尚未嵌入真实原生移动 App |
 | 大脑操作另一台机器，经网关中转 | 已实现 | `specs/machines.qnt` Lean 任意规模证明与 TLC 活性、真实代码重放、单机 7 进程真集群 E2E（含半路断直连热切中转精确一次执行）；真实 Codex 加假模型手工跑通；自动测试用 Codex 替身 |
-| 同上，直连 | 已实现 | 单机 7 进程真集群已用本地自签名 CA + TLS 直连 + `TcpChaosProxy` 中途切断回退实测过（Codex 替身）；`machine_presence.direct_url` 已跨 Pod 共享；已补齐 `directUrl` SSRF 防御与 302 零跟随红队测试 |
-| 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | `specs/launch.qnt` / `orchestrator.qnt` / `deletion.qnt` / `wake.qnt` / `upgrade.qnt` / `recovery.qnt` 全部 Lean 任意规模证明与 TLC 活性；`test/model/deletion.test.ts` 直跑真实 `brainData.ts` + `cloudfs-metadata`；单机 7 进程集群实测真 OS 大脑强杀后经真实 `cloudfs-metadata` + HTTP S3 恢复快照；真实 vmia 与 Codex、假模型、模拟对象存储手工跑通（2027-01-01），方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
-| 隧道流式转发（大文件、SSE、WebSocket）与 ACP 工作区沙箱 | 已实现 | `specs/tunnel.qnt` Lean 任意规模证明、TLC 活性与真实代码重放 + Effect 混沌中断零泄漏审计 + 单机 7 进程集群 32 kbps 弱网下大载荷/SSE/WS 与控制面并发无阻塞实测 + 红队测试（路径穿越/双重编码/反斜杠/CRLF/Hop-by-hop/超大响应头/SVG·XML 主域 XSS/Slowloris，以及 ACP 悬空软链与 `O_NOFOLLOW` TOCTOU 沙箱）；浏览器还不能直接打开 Agent 上的网页 |
-| 监控指标与链路追踪（Effect `Metric` + `withSpan`） | 已实现（单机 `/metrics` 端点） | 网关、编排方、元数据服务均已提供 `GET /metrics`（Prometheus 文本与 `?format=json` Span 快照），并在单机 7 进程 E2E 中断言指标计数与 `rpc.submit` → `mailbox.dispatch` 父子 Span 因果链；生产环境的 Prometheus / OTel 采集与告警规则待部署时配置 |
+| 同上，直连 | 已实现 | 单机 7 进程真集群已用本地自签名 CA + TLS 直连 + `TcpChaosProxy` 中途切断回退实测过（Codex 替身）；`machine_presence.direct_url` 已跨 Pod 共享；已补齐 `directUrl` 私网/保留段封禁、拨号阶段 DNS 重绑定二次校验（`makeSafeDirectLookup`）与 302 零跟随红队测试 |
+| 大脑在 vmia 里按需启停、换节点、解绑删数据 | 已实现 | `specs/launch.qnt` / `orchestrator.qnt` / `deletion.qnt` / `wake.qnt` / `upgrade.qnt` / `recovery.qnt` 全部 Lean 任意规模证明与 TLC 活性；`test/model/deletion.test.ts` 直跑真实 `brainData.ts` + `cloudfs-metadata`；`vmia-node` 已按最严默认封死 `LAUNCH_ID` 路径穿越、配置换行注入与降权后 `0400` 环境文件加载；单机 7 进程集群实测真 OS 大脑强杀后经真实 `cloudfs-metadata` + HTTP S3 恢复快照；真实 vmia 与 Codex、假模型、模拟对象存储手工跑通（2027-01-01），方法见 [test/manual/cloud-e2e](test/manual/cloud-e2e/README.md) |
+| 隧道流式转发（大文件、SSE、WebSocket）与 ACP 工作区沙箱 | 已实现 | `specs/tunnel.qnt` Lean 任意规模证明、TLC 活性与真实代码重放 + Effect 混沌中断零泄漏审计 + 单机 7 进程集群 32 kbps 弱网下大载荷/SSE/WS 与控制面并发无阻塞实测 + 红队测试（路径穿越/双重编码/反斜杠/CRLF/Hop-by-hop/超大响应头/SVG·XML·`+xml`·`multipart/x-mixed-replace` 主域 XSS/Slowloris，以及 ACP 悬空软链与 `O_NOFOLLOW` TOCTOU 沙箱）；浏览器还不能直接打开 Agent 上的网页 |
+| 监控指标与链路追踪（Effect `Metric` + `withSpan`） | 已实现（单机 `/metrics` 端点） | 网关、编排方、元数据服务均已提供 `GET /metrics`（Prometheus 文本与 `?format=json` Span 快照），默认强制本机回环隔离或 Bearer `--metrics-token` 鉴权并脱敏 Span 中 `accountId`/`agentId`，并在单机 7 进程 E2E 中断言指标计数与 `rpc.submit` → `mailbox.dispatch` 父子 Span 因果链；生产环境的 Prometheus / OTel 采集与告警规则待部署时配置 |
 | 系统推送（APNs / FCM） | **只有判断逻辑** | 网关算出该推给谁后只存进内存数组，没有登记推送设备的接口，也没有发送 |
 | 多 Cell 切换（规范 §6.4） | 只有规范、模型与证明 | 代码尚未接入生产路由；`specs/cells.qnt` 已完成任意规模 Lean 证明（`specs/proofs/cells.lean`）与 TLC 弱公平活性检查（`cellsLiveness`） |
 

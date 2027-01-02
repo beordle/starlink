@@ -12,7 +12,7 @@
  * - `WS /southbound/data` -> Physically isolated Agent Data WSS (`OUTPUT_STREAM_FRAME` bypass streaming,
  *   zero head-of-line blocking against Control WSS!)
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import * as http from "node:http";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -25,11 +25,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import {
@@ -78,6 +80,12 @@ import {
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import {
+  authorizeMetricsRequest,
+  formatRawHttpResponseHead,
+  parseRequestUrl,
+  readBoundedBody,
+} from "@starlink/platform/httpSecurity";
 import {
   gatewayActiveNorthSessions,
   gatewayActiveSouthSessions,
@@ -130,9 +138,17 @@ const TAKEOVER_PROBE_MS = 2_000;
 const MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE = 600;
 const DEFAULT_MAX_PENDING_SOUTH_HANDSHAKES = 256;
 const MAX_PTS_JUMP_PER_BATCH = 100_000;
+const WS_TICKET_BODY_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_WS_TICKETS_PER_ACCOUNT_PER_MINUTE = 60;
+const DEFAULT_MAX_ROTATIONS_PER_AGENT_PER_HOUR = 5;
+const DEFAULT_MAX_NORTHBOUND_INFLIGHT_RPCS = 32;
+const DEFAULT_NORTHBOUND_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_NORTHBOUND_CONNS_PER_ACCOUNT = 64;
+const DEFAULT_MAX_NORTHBOUND_CONNS_GLOBAL = 4_096;
 
 const HTTP_SERVER_OPTIONS: http.ServerOptions = {
   // 默认 5 分钟内必须收完请求体，会切断大文件上传；与单条流的最长时间一致。
+  // 各 JSON 控制面 API 均在 `readBoundedBody` 中另行强制 10 秒短请求体超时防 Slowloris。
   requestTimeout: ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS,
   // 安静的 SSE 不写数据，靠它发现已经消失的调用方。
   keepAlive: true,
@@ -147,8 +163,8 @@ interface RemoteAgentControlSession {
   /** 最近一次开始核对且通过的单调时刻；只为刚核对过的连接续租。 */
   credentialCheckedAtMs: number;
   lastPongNonce: string | undefined;
-  /** 本连接握手时下发的 `nonce`，轮换新密钥时复用。 */
-  readonly handshakeNonce: string;
+  /** 本连接握手时下发的 `nonce`，每次成功轮换密钥后刷新以防重放。 */
+  handshakeNonce: string;
   readonly livenessProbes: Map<string, () => void>;
   readonly connId: string;
   readonly workerBootId: string;
@@ -225,6 +241,8 @@ export async function startLiveGatewayServer(opts: {
   readonly publicUrl?: string;
   /** 仅当前面有可信代理时开启：以它追加的最后一项 `X-Forwarded-For` 作为来源地址。 */
   readonly trustForwardedFor?: boolean;
+  /** `/metrics` 的独立访问令牌；启用 `trustForwardedFor` 后必须配置才开放 `/metrics`。 */
+  readonly metricsToken?: string;
   readonly cellRoutingChar?: string;
   readonly credentialRecheckMs?: number;
   /** 云端编排方的身份验证；未配置时不提供启动接口。 */
@@ -237,6 +255,12 @@ export async function startLiveGatewayServer(opts: {
   readonly southHandshakeTimeoutMs?: number;
   readonly maxPendingSouthHandshakes?: number;
   readonly maxSouthUpgradesPerSourcePerMinute?: number;
+  readonly maxWsTicketsPerAccountPerMinute?: number;
+  readonly maxRotationsPerAgentPerHour?: number;
+  readonly maxNorthboundInFlightRpcs?: number;
+  readonly northboundRpcTimeoutMs?: number;
+  readonly maxNorthboundConnectionsPerAccount?: number;
+  readonly maxNorthboundConnections?: number;
   readonly maxPendingEnrollments?: number;
   readonly forwardIdleCloseMs?: number;
   readonly endpointDialBudgetMs?: number;
@@ -588,6 +612,22 @@ export async function startLiveGatewayServer(opts: {
     limit: opts.maxSouthUpgradesPerSourcePerMinute ?? MAX_SOUTH_UPGRADES_PER_SOURCE_PER_MINUTE,
     windowMs: 60_000,
   });
+  const wsTicketAccountLimiter = new SourceRateLimiter({
+    limit: opts.maxWsTicketsPerAccountPerMinute ?? DEFAULT_MAX_WS_TICKETS_PER_ACCOUNT_PER_MINUTE,
+    windowMs: 60_000,
+  });
+  const credentialRotations = new SourceRateLimiter({
+    limit: opts.maxRotationsPerAgentPerHour ?? DEFAULT_MAX_ROTATIONS_PER_AGENT_PER_HOUR,
+    windowMs: 60 * 60_000,
+  });
+  const maxNorthboundInFlightRpcs =
+    opts.maxNorthboundInFlightRpcs ?? DEFAULT_MAX_NORTHBOUND_INFLIGHT_RPCS;
+  const northboundRpcTimeoutMs =
+    opts.northboundRpcTimeoutMs ?? DEFAULT_NORTHBOUND_RPC_TIMEOUT_MS;
+  const maxNorthboundConnectionsPerAccount =
+    opts.maxNorthboundConnectionsPerAccount ?? DEFAULT_MAX_NORTHBOUND_CONNS_PER_ACCOUNT;
+  const maxNorthboundConnections =
+    opts.maxNorthboundConnections ?? DEFAULT_MAX_NORTHBOUND_CONNS_GLOBAL;
   let pendingSouthHandshakes = 0;
   const sourceAddress = (req: http.IncomingMessage): string => {
     const forwarded = opts.trustForwardedFor
@@ -609,6 +649,14 @@ export async function startLiveGatewayServer(opts: {
     params: Record<string, unknown>,
   ): Effect.Effect<{ readonly hostEventLogId: string; readonly result: T }, ProtocolInvariantError> =>
     Effect.gen(function* () {
+      if (expectedAccountId !== null) {
+        const reg = kernel.registry.find(agentId);
+        if (reg && reg.accountId !== expectedAccountId) {
+          return yield* Effect.fail(
+            new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false),
+          );
+        }
+      }
       const session = controlSessions.get(agentId);
       if (!session || !session.handle.active || session.ws.readyState !== session.ws.OPEN) {
         return yield* Effect.fail(
@@ -634,6 +682,17 @@ export async function startLiveGatewayServer(opts: {
       };
       sendJson(session.ws, reqFrame);
       const res = yield* Deferred.await(replyDeferred).pipe(
+        Effect.timeoutOrElse({
+          duration: `${northboundRpcTimeoutMs} millis`,
+          orElse: () =>
+            Effect.fail(
+              new ProtocolInvariantError(
+                "AGENT_RPC_TIMEOUT",
+                `Timed out waiting for host RPC ${method}`,
+                true,
+              ),
+            ),
+        }),
         Effect.ensuring(
           Effect.sync(() => {
             session.pendingRpcs.delete(rpcId);
@@ -647,8 +706,20 @@ export async function startLiveGatewayServer(opts: {
   const readFromHost: typeof callRemoteHostRpc = (agentId, accountId, method, params) =>
     Effect.suspend(() => {
       if (accountId !== null) {
-        kernel.cloudAgents.requestWake(accountId, agentId, timers.now());
-        notifyCloudState(`wake:${agentId}`);
+        const reg = kernel.registry.find(agentId);
+        if (reg && reg.accountId !== accountId) {
+          return Effect.fail(
+            new ProtocolInvariantError("AUTH_FORBIDDEN", "Cross-account access denied", false),
+          );
+        }
+        if (reg && reg.accountId === accountId && !reg.revoked) {
+          try {
+            kernel.cloudAgents.requestWake(accountId, agentId, timers.now());
+            notifyCloudState(`wake:${agentId}`);
+          } catch {
+            // 唤醒失败不阻断正常离线/错误路径
+          }
+        }
       }
       return callRemoteHostRpc(agentId, accountId, method, params);
     });
@@ -769,32 +840,28 @@ export async function startLiveGatewayServer(opts: {
     res: http.ServerResponse,
     principal: ClientPrincipal,
   ): void => {
-    const chunks: Buffer[] = [];
-    let byteLen = 0;
-    let abortedTooLarge = false;
-    req.on("data", (chunk: Buffer) => {
-      if (abortedTooLarge) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-      byteLen += buf.byteLength;
-      if (byteLen > PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES) {
-        abortedTooLarge = true;
-        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
-        res.end(
-          JSON.stringify({
-            code: "REQUEST_BODY_TOO_LARGE",
-            message: `wsTicket request exceeds ${PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES} bytes`,
-            retryable: false,
-          }),
-        );
-        req.destroy();
-        return;
-      }
-      chunks.push(buf);
-    });
-    req.on("end", () => {
-      if (abortedTooLarge) return;
-      try {
-        const rawBody = Buffer.concat(chunks).toString("utf8");
+    if (!wsTicketAccountLimiter.tryAcquire(principal.accountId, timers.monotonic())) {
+      res.writeHead(429, {
+        "Content-Type": "application/json",
+        "Retry-After": "5",
+        Connection: "close",
+      });
+      res.end(
+        JSON.stringify({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many wsTicket requests for this account",
+          retryable: true,
+        }),
+      );
+      req.destroy();
+      return;
+    }
+    void readBoundedBody(req, {
+      maxBytes: PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES,
+      timeoutMs: WS_TICKET_BODY_TIMEOUT_MS,
+    })
+      .then((rawBody) => {
+        if (res.destroyed) return;
         const parsedRes = safeParseJsonText(rawBody, PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES);
         if (!parsedRes.ok) {
           throw new ProtocolInvariantError(
@@ -834,13 +901,28 @@ export async function startLiveGatewayServer(opts: {
           accountId: principal.accountId,
           authorizationTtlMs: Math.max(0, principal.expiresAtMs - nowMs),
         };
-        res.writeHead(200, { "Content-Type": "application/json" });
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(JSON.stringify(issued));
-      } catch (err) {
-        res.writeHead(400, { "Content-Type": "application/json" });
+      })
+      .catch((err: unknown) => {
+        if (res.destroyed || res.headersSent) return;
+        const code = err instanceof ProtocolInvariantError ? err.code : "";
+        const status =
+          code === "REQUEST_BODY_TOO_LARGE"
+            ? 413
+            : code === "REQUEST_BODY_TIMEOUT"
+              ? 408
+              : code === "TOO_MANY_REQUESTS"
+                ? 429
+                : 400;
+        res.writeHead(status, {
+          "Content-Type": "application/json",
+          Connection: "close",
+          ...(status === 429 ? { "Retry-After": "5" } : {}),
+        });
         res.end(JSON.stringify(toWireError(err)));
-      }
-    });
+        if (status === 413 || status === 408) req.destroy();
+      });
   };
 
   const agentApi = makeAgentHttpApi({
@@ -889,7 +971,12 @@ export async function startLiveGatewayServer(opts: {
   });
 
   const httpServer = http.createServer(HTTP_SERVER_OPTIONS, (req, res) => {
-    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const reqUrl = parseRequestUrl(req.url, "http://127.0.0.1");
+    if (!reqUrl) {
+      res.writeHead(400, { "Content-Type": "application/json", Connection: "close" });
+      res.end(JSON.stringify({ code: "INVALID_REQUEST", message: "Malformed request URL", retryable: false }));
+      return;
+    }
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
       if (podDrain.isDraining) {
         res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "5" });
@@ -902,6 +989,19 @@ export async function startLiveGatewayServer(opts: {
     }
 
     if (req.method === "GET" && reqUrl.pathname === "/metrics") {
+      const gate = authorizeMetricsRequest(req, {
+        metricsToken: opts.metricsToken,
+        trustForwardedFor: opts.trustForwardedFor,
+      });
+      if (!gate.allowed) {
+        res.writeHead(gate.status, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          ...(gate.status === 401 ? { "WWW-Authenticate": "Bearer" } : {}),
+        });
+        res.end(JSON.stringify({ code: gate.reason, message: gate.reason, retryable: false }));
+        return;
+      }
       const wantsJson =
         reqUrl.searchParams.get("format") === "json" ||
         String(req.headers.accept ?? "").includes("application/json");
@@ -1013,6 +1113,13 @@ export async function startLiveGatewayServer(opts: {
     session: RemoteAgentControlSession,
     proof: string,
   ): Promise<void> => {
+    if (!credentialRotations.tryAcquire(session.agentId, timers.monotonic())) {
+      throw new ProtocolInvariantError(
+        "TOO_MANY_REQUESTS",
+        "Too many credential rotations for this agent",
+        false,
+      );
+    }
     const next = await verifySelfSignedJws(proof, { type: AGENT_JWS_TYPE.rotation, audience });
     if (
       next.payload["nonce"] !== session.handshakeNonce ||
@@ -1031,6 +1138,8 @@ export async function startLiveGatewayServer(opts: {
       nextPublicKeyJwk: next.publicKeyJwk,
       nowMs: timers.now(),
     });
+    // 单次消费后立即刷新 nonce，杜绝在同一连接上重放或无限制连环轮换。
+    session.handshakeNonce = randomBytes(32).toString("base64url");
     securityGate.recordAudit(`ACCEPT rotate agent=${session.agentId} credential=${next.credentialId}`);
     sendJson(session.ws, {
       type: "SOUTH_CREDENTIAL_ROTATED",
@@ -1360,7 +1469,7 @@ export async function startLiveGatewayServer(opts: {
         yield* setGauge(gatewayActiveSouthSessions, controlSessions.size);
       }).pipe(
         Effect.withSpan("south.handshake", {
-          attributes: { agentId, connectionGeneration: handle.connectionGeneration },
+          attributes: { connectionGeneration: handle.connectionGeneration },
         }),
       ),
     );
@@ -1524,7 +1633,13 @@ export async function startLiveGatewayServer(opts: {
   httpServer.on("upgrade", (req, socket, head) => {
     // Node.js 触发 upgrade 后会摘除 httpServer 内置的 socket 错误监听；必须立即兜底防止摘流/拒连窗口 ECONNRESET 崩进程。
     socket.on("error", () => {});
-    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const reqUrl = parseRequestUrl(req.url, "http://127.0.0.1");
+    if (!reqUrl) {
+      socket.end(formatRawHttpResponseHead(400, "Bad Request", { Connection: "close" }), () =>
+        socket.destroy(),
+      );
+      return;
+    }
 
     if (reqUrl.pathname.startsWith("/a/")) {
       acceptEndpointUpgrade(req, socket, head, reqUrl);
@@ -1538,6 +1653,16 @@ export async function startLiveGatewayServer(opts: {
     }
 
     if (reqUrl.pathname === "/northbound") {
+      if (wssNorthbound.clients.size >= maxNorthboundConnections) {
+        socket.end(
+          formatRawHttpResponseHead(503, "Service Unavailable", {
+            "Retry-After": "5",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
+        );
+        return;
+      }
       const ticket = reqUrl.searchParams.get("ticket") ?? "";
       const platform = (reqUrl.searchParams.get("platform") ?? "ios") as
         | "ios"
@@ -1566,8 +1691,24 @@ export async function startLiveGatewayServer(opts: {
           },
         });
       } catch {
-        socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-        socket.destroy();
+        socket.end(formatRawHttpResponseHead(401, "Unauthorized", { Connection: "close" }), () =>
+          socket.destroy(),
+        );
+        return;
+      }
+
+      if (
+        (northboundSocketsByAccount.get(session.accountId)?.size ?? 0) >=
+        maxNorthboundConnectionsPerAccount
+      ) {
+        kernel.disconnectDevice(session);
+        socket.end(
+          formatRawHttpResponseHead(429, "Too Many Requests", {
+            "Retry-After": "5",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
+        );
         return;
       }
 
@@ -1594,9 +1735,16 @@ export async function startLiveGatewayServer(opts: {
         });
         northboundOutputRelays.set(ws, clientOutputRelay);
 
+        // 每条北向连接拥有独立 Scope + FiberSet + Semaphore：连接关闭即自动中断全部在途 RPC 与定时器。
+        const connScope = Scope.forkUnsafe(serverScope);
+        const connRpcFibers = Effect.runSync(
+          FiberSet.make<void, never>().pipe(Scope.provide(connScope)),
+        );
+        const rpcSlots = Semaphore.makeUnsafe(maxNorthboundInFlightRpcs);
+
         /** 授权到期即断开；续期后重新计时。 */
         const expiryFiber = Effect.runSync(
-          FiberHandle.make<void, never>().pipe(Scope.provide(serverScope)),
+          FiberHandle.make<void, never>().pipe(Scope.provide(connScope)),
         );
         const armExpiryTimer = (): void => {
           if (ws.readyState !== ws.OPEN) {
@@ -1623,8 +1771,11 @@ export async function startLiveGatewayServer(opts: {
 
         ws.on("close", () => {
           accSet?.delete(ws);
+          if (accSet && accSet.size === 0) {
+            northboundSocketsByAccount.delete(session.accountId);
+          }
           clientOutputRelay.close();
-          runtime.runFork(FiberHandle.clear(expiryFiber));
+          runtime.runFork(Scope.close(connScope, Exit.void));
           runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
           // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
           kernel.disconnectDevice(session);
@@ -1638,25 +1789,43 @@ export async function startLiveGatewayServer(opts: {
           if (!decoded.ok) {
             if (decoded.code === "MALFORMED_JSON" || decoded.code === "FRAME_TOO_LARGE") {
               ws.close(decoded.code === "FRAME_TOO_LARGE" ? 1009 : 1007, decoded.code);
+              return;
+            }
+            if (decoded.rpcId !== undefined) {
+              const knownMethods = new Set([
+                "ping",
+                "auth.refresh",
+                "sync.getDifference",
+                "sync.ack",
+                "timeline.getRange",
+                "chatList.loadOlder",
+                "run.getPromptDetail",
+                "recovery.getScope",
+                "recovery.resumeQueue",
+                "command.submit",
+                "mailbox.listPending",
+                "mailbox.cancel",
+                "mailbox.getOutcome",
+              ]);
+              const code =
+                decoded.method !== undefined && !knownMethods.has(decoded.method)
+                  ? "RPC_METHOD_NOT_FOUND"
+                  : decoded.method === "chatList.loadOlder"
+                    ? "INVALID_CHAT_LIST_CURSOR"
+                    : "INVALID_RPC_PARAMS";
+              sendJson(ws, {
+                type: "RPC_RES",
+                rpcId: decoded.rpcId,
+                ok: false,
+                serverNowMs: timers.now(),
+                error: { code, message: decoded.reason, retryable: false },
+              } satisfies NorthboundDownlinkFrame);
             }
             return;
           }
           const msg = decoded.value;
 
           const handleReq = Effect.gen(function* () {
-            if (
-              msg.method !== "ping" &&
-              (!("params" in msg) || !msg.params || typeof msg.params !== "object")
-            ) {
-              return yield* Effect.fail(
-                new ProtocolInvariantError(
-                  "INVALID_RPC_PARAMS",
-                  `RPC '${String((msg as { method?: unknown }).method)}' requires a params object`,
-                  false,
-                ),
-              );
-            }
-
             yield* Effect.try({
               try: () => {
                 const required = requiredScopeForRpc(msg);
@@ -1706,18 +1875,23 @@ export async function startLiveGatewayServer(opts: {
                   maxBytes: msg.params.maxBytes,
                   hotWindowLimit: msg.params.hotWindowLimit,
                 }).pipe(
-                  // 打开 App 就会同步，因此只在大脑里确有新内容时才唤醒它。
+                  // 打开 App 就会同步，因此只在本账号名下的大脑确有新内容时才唤醒它（消除跨租户侧信道）。
                   Effect.tapError((err) =>
                     Effect.sync(() => {
-                      if (
-                        err.code === "AGENT_OFFLINE" &&
-                        kernel.cloudAgents.hasNewerThan(msg.params.agentId, msg.params)
-                      ) {
-                        kernel.cloudAgents.requestWake(
-                          session.accountId,
-                          msg.params.agentId,
-                          timers.now(),
-                        );
+                      if (err.code !== "AGENT_OFFLINE") return;
+                      const reg = kernel.registry.find(msg.params.agentId);
+                      if (!reg || reg.accountId !== session.accountId || reg.revoked) return;
+                      if (kernel.cloudAgents.hasNewerThan(msg.params.agentId, msg.params)) {
+                        try {
+                          kernel.cloudAgents.requestWake(
+                            session.accountId,
+                            msg.params.agentId,
+                            timers.now(),
+                          );
+                          notifyCloudState(`wake:${msg.params.agentId}`);
+                        } catch {
+                          // 唤醒失败不覆盖原 AGENT_OFFLINE 语义
+                        }
                       }
                     }),
                   ),
@@ -1740,6 +1914,10 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "sync.ack": {
+                yield* Effect.try({
+                  try: () => kernel.registry.requireUsable(session.accountId, msg.params.agentId),
+                  catch: (err) => err as ProtocolInvariantError,
+                });
                 kernel.markSynced(
                   session,
                   msg.params.agentId,
@@ -1764,25 +1942,7 @@ export async function startLiveGatewayServer(opts: {
               }
 
               case "chatList.loadOlder": {
-                const cur = msg.params.cursor as unknown as Record<string, unknown> | null;
-                if (
-                  !cur ||
-                  typeof cur !== "object" ||
-                  typeof cur.pinOrder !== "number" ||
-                  !Number.isFinite(cur.pinOrder) ||
-                  typeof cur.lastActivityAtMs !== "number" ||
-                  !Number.isFinite(cur.lastActivityAtMs) ||
-                  typeof cur.conversationId !== "string" ||
-                  cur.conversationId.length === 0
-                ) {
-                  return yield* Effect.fail(
-                    new ProtocolInvariantError(
-                      "INVALID_CHAT_LIST_CURSOR",
-                      "chatList.loadOlder requires a valid ChatListSortTuple cursor",
-                      false,
-                    ),
-                  );
-                }
+                const cur = msg.params.cursor;
                 const { hostEventLogId, result } = yield* readFromHost(
                   msg.params.agentId,
                   session.accountId,
@@ -1840,7 +2000,8 @@ export async function startLiveGatewayServer(opts: {
                     commandId: msg.params.commandId,
                     conversationId: msg.params.conversationId,
                     expectedRecovery: msg.params.expectedRecovery,
-                    nowMs: msg.params.nowMs,
+                    // 一律使用服务端时钟，禁止采信客户端伪造的 nowMs。
+                    nowMs: timers.now(),
                   },
                 );
                 return result;
@@ -1890,7 +2051,7 @@ export async function startLiveGatewayServer(opts: {
           const spanName = msg.method === "command.submit" ? "rpc.submit" : `rpc.${msg.method}`;
           const instrumentedReq = Effect.gen(function* () {
             yield* incrementCounter(gatewayRpcRequestsTotal);
-            return yield* handleReq;
+            return yield* rpcSlots.withPermits(1)(handleReq);
           }).pipe(
             Effect.tapError(() => incrementCounter(gatewayRpcErrorsTotal)),
             Effect.ensuring(
@@ -1899,14 +2060,13 @@ export async function startLiveGatewayServer(opts: {
               ),
             ),
             Effect.withSpan(spanName, {
-              attributes: { method: msg.method, accountId: session.accountId },
+              attributes: { method: msg.method },
             }),
           );
 
-          void runtime
-            .runPromise(Effect.exit(instrumentedReq))
-            .then((exit) => {
-              if (blackholedNorthboundSockets.has(ws)) {
+          const dispatchRpc = Effect.exit(instrumentedReq).pipe(
+            Effect.map((exit) => {
+              if (blackholedNorthboundSockets.has(ws) || ws.readyState !== ws.OPEN) {
                 return;
               }
               if (exit._tag === "Success") {
@@ -1918,7 +2078,7 @@ export async function startLiveGatewayServer(opts: {
                   result: exit.value,
                 };
                 sendJson(ws, resFrame);
-              } else {
+              } else if (!Cause.hasInterruptsOnly(exit.cause)) {
                 const resFrame: NorthboundDownlinkFrame = {
                   type: "RPC_RES",
                   rpcId: msg.rpcId,
@@ -1928,8 +2088,10 @@ export async function startLiveGatewayServer(opts: {
                 };
                 sendJson(ws, resFrame);
               }
-            })
-            .catch(() => {});
+            }),
+          );
+
+          runtime.runFork(FiberSet.run(connRpcFibers, dispatchRpc));
         });
       });
       return;
@@ -1937,20 +2099,26 @@ export async function startLiveGatewayServer(opts: {
 
     if (reqUrl.pathname.startsWith("/southbound/")) {
       if (!southUpgrades.tryAcquire(sourceAddress(req), timers.monotonic())) {
-        socket.write(
-          "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",
+        socket.end(
+          formatRawHttpResponseHead(429, "Too Many Requests", {
+            "Retry-After": "30",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
         );
-        socket.destroy();
         return;
       }
       if (pendingSouthHandshakes >= maxPendingSouthHandshakes) {
         securityGate.recordAudit(
           `REJECT south_handshake_cap pending=${pendingSouthHandshakes} source=${sourceAddress(req)}`,
         );
-        socket.write(
-          "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n",
+        socket.end(
+          formatRawHttpResponseHead(503, "Service Unavailable", {
+            "Retry-After": "5",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
         );
-        socket.destroy();
         return;
       }
     }
@@ -1968,10 +2136,13 @@ export async function startLiveGatewayServer(opts: {
     if (reqUrl.pathname === "/southbound/control") {
       if (podDrain.isDraining) {
         podDrain.registerConnection(`draining_rej_${++nextSouthConnSeq}`, "draining");
-        socket.write(
-          "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n",
+        socket.end(
+          formatRawHttpResponseHead(503, "Service Unavailable", {
+            "Retry-After": "5",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
         );
-        socket.destroy();
         return;
       }
 
@@ -2000,7 +2171,13 @@ export async function startLiveGatewayServer(opts: {
 
     if (reqUrl.pathname === "/southbound/machine") {
       if (podDrain.isDraining) {
-        socket.end("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n");
+        socket.end(
+          formatRawHttpResponseHead(503, "Service Unavailable", {
+            "Retry-After": "5",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
+        );
         return;
       }
       const releaseSlot = acquireHandshakeSlot();
@@ -2029,10 +2206,13 @@ export async function startLiveGatewayServer(opts: {
     if (reqUrl.pathname === "/southbound/data") {
       if (podDrain.isDraining) {
         podDrain.registerConnection(`draining_drej_${++nextSouthConnSeq}`, "draining");
-        socket.write(
-          "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n",
+        socket.end(
+          formatRawHttpResponseHead(503, "Service Unavailable", {
+            "Retry-After": "5",
+            Connection: "close",
+          }),
+          () => socket.destroy(),
         );
-        socket.destroy();
         return;
       }
 

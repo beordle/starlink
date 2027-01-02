@@ -8,9 +8,10 @@
  * `FiberSet` + `FiberHandle` 托管，对端断连或端点关闭时零残留 socket 与定时器。
  */
 import { randomBytes } from "node:crypto";
+import * as dns from "node:dns";
 import * as http from "node:http";
 import * as https from "node:https";
-import type { Socket } from "node:net";
+import type { LookupFunction, Socket } from "node:net";
 
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -26,6 +27,7 @@ import {
   ProtocolInvariantError,
   forwardableHeaders,
   gatewayAudience,
+  isBlockedDirectIp,
   isLoopbackOrigin,
   machineConnectPath,
   machineDirectOrigin,
@@ -33,6 +35,7 @@ import {
   type MachineTicketGrant,
 } from "@starlink/gateway-contracts";
 import type { Platform } from "@starlink/platform";
+import { formatRawHttpResponseHead } from "@starlink/platform/httpSecurity";
 import { exponentialBackoffSchedule, makeBackoffStepper } from "@starlink/platform/schedules";
 import { safeParseJsonText } from "@starlink/platform/wireSchemas";
 
@@ -43,6 +46,57 @@ const MAX_ERROR_BYTES = 4 * 1024;
 /** 引擎断线后约每 100ms 重试一次；机器迟迟不在线时替它放慢，免得反复领票。 */
 const RETRY_BASE_MS = 100;
 const RETRY_MAX_MS = 2_000;
+const SAFE_REASON_CODE = /^[A-Z0-9_]{1,64}$/;
+
+/** 为直连拨号构造防 DNS 重绑定的 lookup：每次建连前对所有解析出的落地 IP 执行最严封禁校验。 */
+export function makeSafeDirectLookup(opts: {
+  readonly allowLoopback: boolean;
+  readonly allowPrivate?: boolean;
+  readonly resolver?: typeof dns.lookup;
+}): LookupFunction {
+  const resolver = opts.resolver ?? dns.lookup;
+  return (hostname, options, callback) => {
+    const cb = typeof options === "function" ? options : callback;
+    const lookupOpts =
+      typeof options === "function" ? { all: true as const } : { ...options, all: true as const };
+    resolver(hostname, lookupOpts, (err, addresses) => {
+      if (err) {
+        (cb as (e: NodeJS.ErrnoException | null) => void)(err);
+        return;
+      }
+      const list = Array.isArray(addresses) ? addresses : [];
+      if (list.length === 0) {
+        (cb as (e: NodeJS.ErrnoException | null) => void)(
+          new Error(`DNS returned no addresses for ${hostname}`) as NodeJS.ErrnoException,
+        );
+        return;
+      }
+      for (const entry of list) {
+        if (
+          isBlockedDirectIp(entry.address, {
+            allowLoopback: opts.allowLoopback,
+            allowPrivate: opts.allowPrivate ?? false,
+          })
+        ) {
+          (cb as (e: NodeJS.ErrnoException | null) => void)(
+            new ProtocolInvariantError(
+              "MACHINE_DIRECT_URL_INVALID",
+              `Direct host resolved to blocked address ${entry.address}`,
+              false,
+            ) as unknown as NodeJS.ErrnoException,
+          );
+          return;
+        }
+      }
+      if (typeof options === "object" && options !== null && options.all) {
+        (cb as (e: null, addrs: dns.LookupAddress[]) => void)(null, list);
+      } else {
+        const first = list[0]!;
+        (cb as (e: null, address: string, family: number) => void)(null, first.address, first.family);
+      }
+    });
+  };
+}
 
 export type MachineRoute = "direct" | "relay";
 
@@ -100,8 +154,17 @@ export async function startEngineEndpoint(opts: {
     if (code !== lastRefusal) opts.onRefused?.({ code, message });
     lastRefusal = code;
     lastRoute = null;
-    engine.end(`HTTP/1.1 ${status} ${code}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    const safeCode = SAFE_REASON_CODE.test(code) ? code : "MACHINE_UNREACHABLE";
+    engine.end(
+      formatRawHttpResponseHead(status, safeCode, { Connection: "close", "Content-Length": "0" }),
+    );
   };
+
+  const allowLoopbackDirect = isLoopbackOrigin(relay);
+  const directLookup = makeSafeDirectLookup({
+    allowLoopback: allowLoopbackDirect,
+    allowPrivate: false,
+  });
 
   /** 先直连，不成再走中转。两处验的是同一张票据，所以直连失败的原因不必区分：中转会给出准确的答复。 */
   const reachMachine = (
@@ -109,10 +172,11 @@ export async function startEngineEndpoint(opts: {
     headers: http.OutgoingHttpHeaders,
   ): Effect.Effect<Upgraded, Unreachable> =>
     Effect.gen(function* () {
-      const dialAt = (origin: string, connectTimeoutMs: number) =>
+      const dialAt = (origin: string, connectTimeoutMs: number, lookup?: LookupFunction) =>
         dialEffect(opts.platform, new URL(machineConnectPath(machineId), origin), {
           headers: { ...headers, authorization: `Bearer ${ticket}` },
           connectTimeoutMs,
+          lookup,
         });
       let directFailure: string | undefined;
       const connected = (route: MachineRoute): Effect.Effect<void> =>
@@ -127,13 +191,16 @@ export async function startEngineEndpoint(opts: {
         let safeDirectOrigin: string | null = null;
         try {
           safeDirectOrigin = machineDirectOrigin(directUrl, {
-            allowLoopback: isLoopbackOrigin(relay),
+            allowLoopback: allowLoopbackDirect,
+            allowPrivate: false,
           });
         } catch (err) {
           directFailure = err instanceof Error ? err.message : String(err);
         }
         if (safeDirectOrigin !== null) {
-          const directExit = yield* Effect.exit(dialAt(safeDirectOrigin, DIRECT_CONNECT_TIMEOUT_MS));
+          const directExit = yield* Effect.exit(
+            dialAt(safeDirectOrigin, DIRECT_CONNECT_TIMEOUT_MS, directLookup),
+          );
           if (directExit._tag === "Success") {
             yield* connected("direct");
             return directExit.value;
@@ -168,7 +235,7 @@ export async function startEngineEndpoint(opts: {
         );
 
         if (req.url !== path) {
-          engine.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+          engine.end(formatRawHttpResponseHead(404, "Not Found", { Connection: "close" }));
           yield* waitSocketClosed(engine);
           return;
         }
@@ -196,11 +263,12 @@ export async function startEngineEndpoint(opts: {
           const { machine } = upgraded;
           yield* Effect.acquireRelease(
             Effect.sync(() => {
-              const headers = Object.entries(upgraded.headers).flatMap(([name, value]) =>
-                (typeof value === "string" ? [value] : value).map((item) => `${name}: ${item}\r\n`),
-              );
               engine.write(
-                `HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n${headers.join("")}\r\n`,
+                formatRawHttpResponseHead(101, "Switching Protocols", {
+                  Connection: "Upgrade",
+                  Upgrade: "websocket",
+                  ...upgraded.headers,
+                }),
               );
               if (upgraded.first.byteLength > 0) engine.write(upgraded.first);
               if (first.byteLength > 0) machine.write(first);
@@ -289,6 +357,7 @@ const dialEffect = (
   opts: {
     readonly headers: http.OutgoingHttpHeaders;
     readonly connectTimeoutMs: number;
+    readonly lookup?: LookupFunction;
   },
 ): Effect.Effect<Upgraded, Unreachable> =>
   Effect.scoped(
@@ -301,6 +370,7 @@ const dialEffect = (
         Effect.sync(() =>
           (secure ? https : http).request(url, {
             agent: network.agent ?? false,
+            lookup: opts.lookup,
             headers: { ...opts.headers, connection: "Upgrade", upgrade: "websocket" },
           }),
         ),

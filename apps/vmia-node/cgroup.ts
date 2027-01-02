@@ -10,6 +10,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const CGROUP2_MAGIC = 0x63677270;
 const POLL_MS = 50;
+const CGROUP_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+function assertCgroupName(name: string): void {
+  if (!CGROUP_NAME.test(name)) {
+    throw new Error(`Invalid cgroup launch id "${name}"`);
+  }
+}
 
 export class BrainCgroups {
   private readonly root: string;
@@ -38,6 +45,7 @@ export class BrainCgroups {
 
   /** 已存在时报错：同一次启动不能运行两遍。 */
   create(name: string): void {
+    assertCgroupName(name);
     const dir = path.join(this.root, name);
     fs.mkdirSync(dir);
     if (this.memoryMaxBytes !== undefined) {
@@ -48,20 +56,24 @@ export class BrainCgroups {
   }
 
   remove(name: string): void {
+    assertCgroupName(name);
     fs.rmdirSync(path.join(this.root, name));
   }
 
   /** 把自己的进程号写进这个文件，就进入了这个 cgroup。 */
   procsFile(name: string): string {
+    assertCgroupName(name);
     return path.join(this.root, name, "cgroup.procs");
   }
 
   isPopulated(name: string): boolean {
+    assertCgroupName(name);
     return /^populated 1$/m.test(fs.readFileSync(path.join(this.root, name, "cgroup.events"), "utf8"));
   }
 
   /** 请最上层的进程自行退出；限期内没有退完就全部强制结束。返回时确已没有进程。 */
   async stop(name: string, graceMs: number, killTimeoutMs: number): Promise<void> {
+    assertCgroupName(name);
     for (const pid of this.topmostProcesses(name)) {
       try {
         process.kill(pid, "SIGTERM");

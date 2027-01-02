@@ -1694,8 +1694,10 @@ export class StatelessAgentGateway {
     deviceId: string;
     nowMs: number;
     ttlMs?: number;
+    maxActiveTickets?: number;
   }): { ticket: string; expiresAtMs: number } {
     const ttlMs = input.ttlMs ?? PROTOCOL_LIMITS.WS_TICKET_TTL_MS;
+    const maxActiveTickets = input.maxActiveTickets ?? 10_000;
     const entropyHex = randomBytes(16).toString("hex");
     const ticket = `wst_${++this.wsTicketSeq}_${entropyHex}`;
     // 票据不能比换取它的凭证活得更久。
@@ -1705,6 +1707,16 @@ export class StatelessAgentGateway {
       this.controlDb
         .prepare("DELETE FROM ws_tickets WHERE expires_at_ms < ?")
         .run(input.nowMs);
+      const { count } = this.controlDb
+        .prepare("SELECT COUNT(*) AS count FROM ws_tickets")
+        .get() as { count: number };
+      if (Number(count) >= maxActiveTickets) {
+        throw new ProtocolInvariantError(
+          "TOO_MANY_REQUESTS",
+          "Active wsTicket table is at capacity; try again shortly",
+          true,
+        );
+      }
       this.controlDb
         .prepare(
           `INSERT INTO ws_tickets (
@@ -1793,13 +1805,18 @@ export class StatelessAgentGateway {
     );
   }
 
-  /** 记录这条连接已同步到的位置，下一批可以直接推送。 */
+  /** 记录这条连接已同步到的位置，下一批可以直接推送。限制单连接记录数防止无界键膨胀。 */
   markSynced(
     session: ConnectedDeviceSession,
     agentId: string,
     eventLogId: string,
     ackedPts: number,
   ): void {
+    const MAX_SYNC_WAIT_AGENTS_PER_SESSION = 1_024;
+    if (!session.syncWaitByAgent.has(agentId) && session.syncWaitByAgent.size >= MAX_SYNC_WAIT_AGENTS_PER_SESSION) {
+      const oldest = session.syncWaitByAgent.keys().next().value;
+      if (oldest !== undefined) session.syncWaitByAgent.delete(oldest);
+    }
     session.syncWaitByAgent.set(agentId, { syncWait: true, eventLogId, ackedPts });
   }
 
@@ -1849,6 +1866,7 @@ export class StatelessAgentGateway {
   }
 
   private evaluateAndDispatchPush(signal: PushSignal): void {
+    const MAX_SENT_SYSTEM_PUSHES = 10_000;
     if (this.dispatchedPushDedupe.has(signal.pushId)) return;
     const focusKey = `${signal.agentId}:${signal.conversationId}`;
     const onlineAccountDevices = [...this.deviceConnections].filter(
@@ -1895,6 +1913,9 @@ export class StatelessAgentGateway {
         audibleAlert: !isStaleNormalCompletion,
         coalescedTitle,
       });
+      if (this.sentSystemPushes.length > MAX_SENT_SYSTEM_PUSHES) {
+        this.sentSystemPushes.splice(0, this.sentSystemPushes.length - MAX_SENT_SYSTEM_PUSHES);
+      }
     }
     this.recordDispatchedPushId(signal.pushId);
   }

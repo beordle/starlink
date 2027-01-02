@@ -22,6 +22,7 @@ import {
 } from "@starlink/gateway-contracts";
 
 import type { Timers } from "@starlink/platform";
+import { parseRequestUrl, readBoundedBody } from "@starlink/platform/httpSecurity";
 import { safeParseJsonText } from "@starlink/platform/wireSchemas";
 import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
 import type { AgentRegistry } from "./agentRegistry.ts";
@@ -31,6 +32,7 @@ import { toView, type MachineBindings } from "./machineBindings.ts";
 import type { OrchestratorPrincipal } from "./orchestratorAuth.ts";
 
 const MAX_BODY_BYTES = 8 * 1024;
+const BODY_TIMEOUT_MS = 10_000;
 
 /** 状态由多个网关副本写入，没有跨副本的通知，因此等待期间定时重算。 */
 const CLOUD_STATE_POLL_MS = 500;
@@ -45,6 +47,7 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   AGENT_NOT_FOUND: 404,
   MACHINE_NOT_FOUND: 404,
   ENROLLMENT_NOT_FOUND: 404,
+  REQUEST_BODY_TIMEOUT: 408,
   AGENT_OWNED_BY_OTHER_ACCOUNT: 409,
   WORKSPACE_IN_USE: 409,
   MACHINE_BINDING_LIMIT: 409,
@@ -89,16 +92,11 @@ const BindMachineRequestSchema = Schema.Struct({
 });
 
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.byteLength;
-    if (size > MAX_BODY_BYTES) {
-      throw new ProtocolInvariantError("REQUEST_BODY_TOO_LARGE", "Request body too large", false);
-    }
-    chunks.push(chunk);
-  }
-  const parsed = safeParseJsonText(Buffer.concat(chunks).toString("utf8"), MAX_BODY_BYTES);
+  const rawText = await readBoundedBody(req, {
+    maxBytes: MAX_BODY_BYTES,
+    timeoutMs: BODY_TIMEOUT_MS,
+  });
+  const parsed = safeParseJsonText(rawText, MAX_BODY_BYTES);
   if (!parsed.ok) {
     if (parsed.code === "FRAME_TOO_LARGE") {
       throw new ProtocolInvariantError("REQUEST_BODY_TOO_LARGE", "Request body too large", false);
@@ -292,7 +290,7 @@ export function makeAgentHttpApi(deps: {
     res: http.ServerResponse,
     { orchestratorId }: OrchestratorPrincipal,
   ): Promise<CloudAgentStates> => {
-    const since = new URL(req.url ?? "/", "http://gateway").searchParams.get("since");
+    const since = parseRequestUrl(req.url, "http://gateway")?.searchParams.get("since") ?? null;
     const abandoned = new AbortController();
     res.once("close", () => abandoned.abort());
     const signal = AbortSignal.any([abandoned.signal, deps.stopping]);

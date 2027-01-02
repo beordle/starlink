@@ -255,6 +255,9 @@ export function loadOlderConversations(ctx: HostKernelContext, input: {
   beforeTuple: ChatListSortTuple;
   limit: number;
 }): { conversations: ConversationSummaryView[]; nextHole: ChatListSortTuple | null } {
+  const safeLimit = Number.isFinite(input.limit)
+    ? Math.max(1, Math.min(200, Math.floor(input.limit)))
+    : 50;
   const rows = ctx.db
     .prepare(
       `SELECT conversation_id FROM conversations
@@ -275,10 +278,10 @@ export function loadOlderConversations(ctx: HostKernelContext, input: {
       input.beforeTuple.pinOrder,
       input.beforeTuple.lastActivityAtMs,
       input.beforeTuple.conversationId,
-      input.limit + 1,
+      safeLimit + 1,
     ) as { conversation_id: string }[];
-  const hasMore = rows.length > input.limit;
-  const slice = hasMore ? rows.slice(0, input.limit) : rows;
+  const hasMore = rows.length > safeLimit;
+  const slice = hasMore ? rows.slice(0, safeLimit) : rows;
   const conversations = slice.map((r) => ctx.buildSummaryView(r.conversation_id));
   const last = conversations.at(-1);
   return {
@@ -301,14 +304,18 @@ export function getDifference(ctx: HostKernelContext, input: {
   maxBytes?: number;
   hotWindowLimit?: number;
 }): GetDifferenceResponse {
-  const maxBytes = input.maxBytes ?? PROTOCOL_LIMITS.MAX_DIFF_BATCH_BYTES;
-  if (maxBytes < PROTOCOL_LIMITS.MAX_PTS_BATCH_BYTES) {
+  const rawMaxBytes = input.maxBytes ?? PROTOCOL_LIMITS.MAX_DIFF_BATCH_BYTES;
+  if (!Number.isFinite(rawMaxBytes) || rawMaxBytes < PROTOCOL_LIMITS.MAX_PTS_BATCH_BYTES) {
     throw new ProtocolInvariantError(
       "INVALID_MAX_BYTES_BUDGET",
-      `maxBytes (${maxBytes}) must be >= MAX_PTS_BATCH_BYTES (${PROTOCOL_LIMITS.MAX_PTS_BATCH_BYTES})`,
+      `maxBytes (${rawMaxBytes}) must be >= MAX_PTS_BATCH_BYTES (${PROTOCOL_LIMITS.MAX_PTS_BATCH_BYTES})`,
     );
   }
-  const hotLimit = input.hotWindowLimit ?? PROTOCOL_LIMITS.HOT_WINDOW_TOP_CONVERSATIONS;
+  const maxBytes = Math.min(rawMaxBytes, PROTOCOL_LIMITS.MAX_DIFF_BATCH_BYTES * 2);
+  const rawHotLimit = input.hotWindowLimit ?? PROTOCOL_LIMITS.HOT_WINDOW_TOP_CONVERSATIONS;
+  const hotLimit = Number.isFinite(rawHotLimit)
+    ? Math.max(1, Math.min(200, Math.floor(rawHotLimit)))
+    : PROTOCOL_LIMITS.HOT_WINDOW_TOP_CONVERSATIONS;
   const meta = ctx.syncMeta;
 
   if (
@@ -671,7 +678,8 @@ export function getTimelineRange(ctx: HostKernelContext, input: {
     .prepare(
       `SELECT * FROM timeline_items
        WHERE conversation_id = ? AND conv_seq >= ? AND conv_seq <= ?
-       ORDER BY conv_seq ASC`,
+       ORDER BY conv_seq ASC
+       LIMIT 200`,
     )
     .all(input.conversationId, input.fromSeq, input.toSeq) as Record<string, unknown>[];
   return {

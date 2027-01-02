@@ -22,7 +22,22 @@ const INTERNAL_V4 = [
   "198.18.0.0/15",
   "224.0.0.0/3",
 ];
-const INTERNAL_V6 = ["::/96", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "fc00::/7", "fe80::/10", "ff00::/8"];
+const INTERNAL_V6 = [
+  "::/128",
+  "::/96",
+  "::ffff:0:0/96",
+  "::ffff:0:0:0/96",
+  "64:ff9b::/96",
+  "64:ff9b:1::/48",
+  "100::/64",
+  "2001:db8::/32",
+  "2002::/16",
+  "fc00::/7",
+  "fe80::/10",
+  "ff00::/8",
+];
+
+const MAX_LINUX_UID = 2_147_483_647;
 
 export interface BrainFirewallOptions {
   readonly uidBase: number;
@@ -32,15 +47,31 @@ export interface BrainFirewallOptions {
 }
 
 export function brainFirewallRules({ uidBase, uidCount, allow }: BrainFirewallOptions): string {
+  if (
+    !Number.isSafeInteger(uidBase) ||
+    uidBase < 1 ||
+    !Number.isSafeInteger(uidCount) ||
+    uidCount < 1 ||
+    uidBase + uidCount - 1 > MAX_LINUX_UID
+  ) {
+    throw new Error(`Invalid uid range: uidBase=${String(uidBase)} uidCount=${String(uidCount)}`);
+  }
   const exceptions = allow.map((endpoint) => {
     const at = /^(?:\[([^\]]+)\]|([^:]+)):(\d{1,5})$/.exec(endpoint);
     const address = at?.[1] ?? at?.[2] ?? "";
+    const port = Number(at?.[3]);
     const family = isIP(address);
-    if (!family || (family === 6) !== (at?.[1] !== undefined)) {
-      throw new Error(`Expected ADDRESS:PORT, got "${endpoint}"`);
+    if (
+      !family ||
+      (family === 6) !== (at?.[1] !== undefined) ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65_535
+    ) {
+      throw new Error(`Expected ADDRESS:PORT (port 1-65535), got "${endpoint}"`);
     }
     const match = `${family === 4 ? "ip" : "ip6"} daddr ${address}`;
-    return `    ${match} meta l4proto { tcp, udp } th dport ${at![3]} accept`;
+    return `    ${match} meta l4proto { tcp, udp } th dport ${port} accept`;
   });
   // 先声明再删除，表不存在时也成立；整段是一个事务，更新时没有空档。
   return [

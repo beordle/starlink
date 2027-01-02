@@ -17,12 +17,14 @@ import * as FiberHandle from "effect/FiberHandle";
 import * as Scope from "effect/Scope";
 
 import {
+  CODEX_VERSION_HEADER,
   ENDPOINT_STREAM_LIMITS,
   forwardableHeaders,
   machineConnectPath,
   type EndpointResponseHead,
 } from "@starlink/gateway-contracts";
 import type { Platform } from "@starlink/platform";
+import { formatRawHttpResponseHead } from "@starlink/platform/httpSecurity";
 import type { LocalRequestHead } from "@starlink/tunnel-forward/localEndpoint";
 import type { InboundTunnelStream } from "@starlink/tunnel-forward/transport";
 
@@ -37,9 +39,11 @@ export interface DirectListenOptions {
 
 const MAX_CONNECTIONS = 256;
 const HEADERS_TIMEOUT_MS = 10_000;
+/** 升级未通过验票前的短截止线，防未认证连接长期占满 256 个连接槽位。 */
+const ADMISSION_TIMEOUT_MS = 10_000;
 const KEEP_ALIVE_MS = 30_000;
-/** 拒绝之后等对端读完原因的时间。 */
-const REFUSAL_LINGER_MS = 5_000;
+/** 拒绝之后等对端读完原因的短暂宽限。 */
+const REFUSAL_LINGER_MS = 1_000;
 const CERT_RELOAD_MS = 60 * 60_000;
 
 const isLoopback = (host: string): boolean => ["127.0.0.1", "::1", "localhost"].includes(host);
@@ -131,33 +135,49 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
       ),
     );
 
-    armDeadline(ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS);
+    // 验票通过前仅给予短截止线，通过 101 后才升级为流最大生命周期。
+    armDeadline(ADMISSION_TIMEOUT_MS);
 
     if (req.url !== machineConnectPath(opts.machineId)) {
-      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", () => socket.destroy());
+      socket.end(
+        formatRawHttpResponseHead(404, "Not Found", { Connection: "close" }),
+        () => socket.destroy(),
+      );
       return;
     }
     if (first.byteLength > 0) socket.unshift(first);
     const head: LocalRequestHead = {
       method: "GET",
       path: "/",
-      headers: forwardableHeaders(req.headers, () => true),
+      headers: forwardableHeaders(
+        req.headers,
+        (name) =>
+          name === "authorization" ||
+          name === CODEX_VERSION_HEADER ||
+          name.startsWith("sec-websocket-"),
+      ),
       upgrade: true,
     };
     const respond = (answer: object): void => {
       const { status, headers } = answer as EndpointResponseHead;
       const accepted = status === 101;
-      if (!accepted) {
+      if (accepted) {
+        armDeadline(ENDPOINT_STREAM_LIMITS.MAX_LIFETIME_MS);
+      } else {
         armDeadline(REFUSAL_LINGER_MS);
       }
-      const lines = Object.entries(headers).flatMap(([name, value]) =>
-        (typeof value === "string" ? [value] : value).map((item) => `${name}: ${item}\r\n`),
-      );
-      socket.write(
-        `HTTP/1.1 ${status} ${http.STATUS_CODES[status] ?? ""}\r\n` +
-          (accepted ? "Connection: Upgrade\r\nUpgrade: websocket\r\n" : "Connection: close\r\n") +
-          `${lines.join("")}\r\n`,
-      );
+      try {
+        const rawHead = formatRawHttpResponseHead(
+          status,
+          http.STATUS_CODES[status] ?? "",
+          accepted
+            ? { Connection: "Upgrade", Upgrade: "websocket", ...headers }
+            : { Connection: "close", ...headers },
+        );
+        socket.write(rawHead);
+      } catch {
+        socket.destroy();
+      }
     };
     opts.onStream(Object.assign(socket, { head, respond }), head);
   };

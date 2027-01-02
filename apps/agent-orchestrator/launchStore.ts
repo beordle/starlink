@@ -109,8 +109,32 @@ export class LaunchStore {
   // ---------------------------------------------------------------- 云端 Agent
 
   /** 先记下，再去网关创建；应答丢失后以同一 `requestId` 重试，得到同一个 `creationId`。 */
-  beginAgent(accountId: string, requestId: string, displayName: string | null, nowMs: number) {
+  beginAgent(
+    accountId: string,
+    requestId: string,
+    displayName: string | null,
+    nowMs: number,
+    maxAgentsPerAccount = 32,
+  ) {
     return this.inTx(() => {
+      const existing = this.db
+        .prepare("SELECT creation_id, display_name FROM cloud_agents WHERE account_id = ? AND request_id = ?")
+        .get(accountId, requestId) as { creation_id: string; display_name: string | null } | undefined;
+      if (existing) {
+        return { creationId: existing.creation_id, displayName: existing.display_name };
+      }
+      const { count } = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM cloud_agents WHERE account_id = ? AND data_deleted_at_ms IS NULL",
+        )
+        .get(accountId) as { count: number };
+      if (Number(count) >= maxAgentsPerAccount) {
+        throw new ProtocolInvariantError(
+          "CLOUD_AGENT_QUOTA_EXCEEDED",
+          `Account has reached the maximum of ${maxAgentsPerAccount} cloud agents`,
+          false,
+        );
+      }
       this.db
         .prepare(
           `INSERT INTO cloud_agents (account_id, request_id, creation_id, display_name, created_at_ms)

@@ -379,19 +379,197 @@ export function decodeSouthboundDataFrame(raw: string): WireDecodeResult<Southbo
 
 // ---------------- 5. 北向客户端 RPC 请求（Client -> Gateway） ----------------
 
-export const NorthboundRpcEnvelopeSchema = Schema.Struct({
-  type: Schema.Literal("RPC_REQ"),
-  rpcId: NonEmptyId,
-  method: NonEmptyId,
-  params: Schema.optionalKey(Schema.Unknown),
+const NonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const BoundedPositiveLimit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }));
+const BoundedDiffMaxBytes = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 256 * 1024 }));
+const BoundedHotWindowLimit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }));
+const RunIdStr = Schema.String.check(Schema.isMinLength(1)).check(Schema.isMaxLength(4096));
+const AccessTokenStr = Schema.String.check(Schema.isMinLength(1)).check(
+  Schema.isMaxLength(16 * 1024),
+);
+const FolderSchema = Schema.Literals(["primary", "automation", "archived"]);
+const ChatListCursorSchema = Schema.Struct({
+  pinOrder: FiniteNum,
+  lastActivityAtMs: FiniteNum,
+  agentId: Schema.optionalKey(NonEmptyId),
+  conversationId: NonEmptyId,
+});
+const ExpectedRecoveryScopeSchema = Schema.Struct({
+  log: NonEmptyId,
+  ids: Schema.Array(NonEmptyId).check(Schema.isMaxLength(WIRE_LIMITS.MAX_ARRAY_LENGTH)),
+  blockingAttemptIds: Schema.optionalKey(
+    Schema.Array(NonEmptyId).check(Schema.isMaxLength(WIRE_LIMITS.MAX_ARRAY_LENGTH)),
+  ),
+  scopeDigest: Schema.optionalKey(NonEmptyId),
 });
 
-export function decodeNorthboundRpcRequest(raw: string): WireDecodeResult<NorthboundRpcRequest> {
-  return decodeWithSchema<NorthboundRpcRequest>(
-    raw,
-    WIRE_LIMITS.MAX_CONTROL_FRAME_BYTES,
-    NorthboundRpcEnvelopeSchema,
-  );
+export const NorthboundRpcEnvelopeSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("ping"),
+    params: Schema.optionalKey(PlainObject),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("auth.refresh"),
+    params: Schema.Struct({
+      accessToken: AccessTokenStr,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("sync.getDifference"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      eventLogId: Schema.NullOr(NonEmptyId),
+      afterPts: Schema.NullOr(NonNegInt),
+      maxBytes: Schema.optionalKey(BoundedDiffMaxBytes),
+      hotWindowLimit: Schema.optionalKey(BoundedHotWindowLimit),
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("sync.ack"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      eventLogId: NonEmptyId,
+      toPts: NonNegInt,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("timeline.getRange"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      conversationId: NonEmptyId,
+      fromSeq: NonNegInt,
+      toSeq: NonNegInt,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("chatList.loadOlder"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      folder: FolderSchema,
+      cursor: ChatListCursorSchema,
+      limit: BoundedPositiveLimit,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("run.getPromptDetail"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      conversationId: NonEmptyId,
+      runId: RunIdStr,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("recovery.getScope"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      conversationId: NonEmptyId,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("recovery.resumeQueue"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      conversationId: NonEmptyId,
+      commandId: NonEmptyId,
+      expectedRecovery: Schema.optionalKey(ExpectedRecoveryScopeSchema),
+      nowMs: Schema.optionalKey(NonNegInt),
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("command.submit"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      clientCommandId: NonEmptyId,
+      submittedEventLogId: Schema.NullOr(NonEmptyId),
+      clientElapsedMs: Schema.optionalKey(NonNegInt),
+      command: PlainObject,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("mailbox.listPending"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("mailbox.cancel"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      clientCommandId: NonEmptyId,
+    }),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("RPC_REQ"),
+    rpcId: NonEmptyId,
+    method: Schema.Literal("mailbox.getOutcome"),
+    params: Schema.Struct({
+      agentId: NonEmptyId,
+      clientCommandId: NonEmptyId,
+      expectedPayloadSha256: Schema.optionalKey(NonEmptyId),
+    }),
+  }),
+]);
+
+export type NorthboundRpcDecodeResult =
+  | { readonly ok: true; readonly value: NorthboundRpcRequest }
+  | {
+      readonly ok: false;
+      readonly code: WireDecodeFailureCode;
+      readonly reason: string;
+      readonly rpcId?: string;
+      readonly method?: string;
+    };
+
+export function decodeNorthboundRpcRequest(raw: string): NorthboundRpcDecodeResult {
+  const parsed = safeParseJsonText(raw, WIRE_LIMITS.MAX_CONTROL_FRAME_BYTES);
+  if (!parsed.ok) return parsed;
+  const decoded = Schema.decodeUnknownOption(NorthboundRpcEnvelopeSchema)(parsed.value);
+  if (Option.isSome(decoded)) {
+    return { ok: true, value: decoded.value as unknown as NorthboundRpcRequest };
+  }
+  const obj =
+    parsed.value !== null && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+      ? (parsed.value as Record<string, unknown>)
+      : null;
+  const rpcId =
+    obj && obj["type"] === "RPC_REQ" && typeof obj["rpcId"] === "string" && obj["rpcId"].length > 0 && obj["rpcId"].length <= WIRE_LIMITS.MAX_ID_LENGTH
+      ? obj["rpcId"]
+      : undefined;
+  const method =
+    obj && typeof obj["method"] === "string" && obj["method"].length > 0 && obj["method"].length <= WIRE_LIMITS.MAX_ID_LENGTH
+      ? obj["method"]
+      : undefined;
+  return {
+    ok: false,
+    code: "INVALID_FRAME",
+    reason: "Northbound RPC failed schema validation",
+    ...(rpcId !== undefined ? { rpcId } : {}),
+    ...(method !== undefined ? { method } : {}),
+  };
 }
 
 // ---------------- 6. 网关 -> 机器端帧（Gateway -> Machine Connector） ----------------

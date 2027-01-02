@@ -6,6 +6,7 @@
   "exports": {
     ".": "./index.ts",
     "./domainErrors": "./domainErrors.ts",
+    "./httpSecurity": "./httpSecurity.ts",
     "./observability": "./observability.ts",
     "./requestJson": "./requestJson.ts",
     "./schedules": "./schedules.ts",

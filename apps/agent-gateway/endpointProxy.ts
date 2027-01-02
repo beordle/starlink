@@ -93,7 +93,9 @@ export function makeEndpointProxy(opts: EndpointProxyOptions) {
       typeof targetHeader === "string" ? targetHeader : undefined;
     const requestIdHeader = req.headers["x-request-id"];
     const requestId =
-      typeof requestIdHeader === "string" ? requestIdHeader : `epreq_${randomUUID()}`;
+      typeof requestIdHeader === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(requestIdHeader)
+        ? requestIdHeader
+        : `epreq_${randomUUID()}`;
 
     const precheck = opts.kernel.authorizeLiveEndpointPrecheck({
       path: reqUrl.pathname,

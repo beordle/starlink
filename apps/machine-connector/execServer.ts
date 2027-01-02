@@ -159,6 +159,11 @@ export const startExecServerScoped = (
       }),
     );
 
+    // 启动监听地址已解析且原 data 监听器已由 Scope 摘除：必须持续排空 stdout/stderr，
+    // 防止子进程后续日志写满 64 KiB OS 管道缓冲区而永久阻塞死锁。
+    child.stdout.resume();
+    child.stderr.resume();
+
     return {
       origin,
       authorization: `Bearer ${token}`,
