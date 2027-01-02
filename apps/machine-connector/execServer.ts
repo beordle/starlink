@@ -27,9 +27,6 @@ const MAX_LOG_BYTES = 4 * 1024;
 /** 子进程都会继承它；脱离进程组的后台命令靠它找到。 */
 const OWNER_ENV = "STARLINK_EXEC_OWNER";
 
-/** 无状态默认执行运行时，用于把 `ExecProcess` 的回调边界桥接到 `Deferred`/`Scope`。 */
-const execBridgeRuntime = ManagedRuntime.make(Layer.empty);
-
 export interface StartExecServerOptions {
   readonly codexPath: string;
   readonly machineId: string;
@@ -68,7 +65,7 @@ const stopChildProcess = (
  */
 export const startExecServerScoped = (
   opts: StartExecServerOptions,
-): Effect.Effect<ExecProcess, Error, Scope.Scope> =>
+): Effect.Effect<ExecProcess & { readonly stopEffect: Effect.Effect<void> }, Error, Scope.Scope> =>
   Effect.gen(function* () {
     const startTimeoutMs = opts.startTimeoutMs ?? START_TIMEOUT_MS;
     const stopGraceMs = opts.stopGraceMs ?? STOP_GRACE_MS;
@@ -78,7 +75,7 @@ export const startExecServerScoped = (
     const owner = `${opts.machineId}/${randomUUID()}`;
 
     const exitedDeferred = yield* Deferred.make<void>();
-    const exited = execBridgeRuntime.runPromise(Deferred.await(exitedDeferred));
+    const exitedWaiter = Promise.withResolvers<void>();
 
     const child = yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -103,6 +100,7 @@ export const startExecServerScoped = (
         );
         const markExited = (): void => {
           Deferred.doneUnsafe(exitedDeferred, Exit.void);
+          exitedWaiter.resolve();
         };
         proc.once("exit", markExited);
         proc.once("error", markExited);
@@ -169,17 +167,22 @@ export const startExecServerScoped = (
     child.stdout.resume();
     child.stderr.resume();
 
+    const stopEffect = stopChildProcess(child, exitedDeferred, owner, stopGraceMs);
     return {
       origin,
       authorization: `Bearer ${token}`,
-      exited,
-      stop: () => execBridgeRuntime.runPromise(stopChildProcess(child, exitedDeferred, owner, stopGraceMs)),
+      exited: exitedWaiter.promise,
+      stopEffect,
+      stop: () => {
+        const stopRuntime = ManagedRuntime.make(Layer.empty);
+        return stopRuntime.runPromise(stopEffect).finally(() => stopRuntime.dispose());
+      },
     };
   });
 
 export async function startExecServer(opts: StartExecServerOptions): Promise<ExecProcess> {
   const runtime = ManagedRuntime.make(Layer.empty);
-  const scope = runtime.runSync(Scope.make());
+  const scope = Scope.makeUnsafe();
   try {
     const proc = await runtime.runPromise(Scope.provide(scope)(startExecServerScoped(opts)));
     return {

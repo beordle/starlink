@@ -182,10 +182,11 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
 }[] = [
   {
     file: "apps/agent-gateway/southHandshake.ts",
-    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /Queue\.unbounded/, /Effect\.timeoutOption/],
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /Queue\.bounded/, /Effect\.timeoutOption/],
     mustNotContain: [
       [/\bcancelTimeout\b/, "用 Effect.timeoutOption 替代手工 cancelTimeout"],
       [/\brejectEarlyFrame\b/, "用 Scope 内早到帧纤程替代手工 ws.off 补丁"],
+      [/\bQueue\.unbounded\b/, "握手队列必须使用有界 Queue.bounded 防止异步验签期间洪泛堆积"],
     ],
   },
   {
@@ -222,9 +223,9 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
   },
   {
     file: "packages/tunnel-forward/webSocketTunnel.ts",
-    mustContain: [/Effect\.acquireRelease/, /Scope\.makeUnsafe/, /Scope\.close/],
+    mustContain: [/Effect\.acquireRelease/, /releaseResources/, /detachSocketListener/],
     mustNotContain: [
-      [/\bstopTicking\b/, "用 Scope + Effect.acquireRelease 托管心跳定时器与 socket 监听器"],
+      [/\bstopTicking\b/, "用集中清理表与 openWebSocketTunnelScoped (Effect.acquireRelease) 托管心跳定时器与 socket 监听器"],
     ],
   },
   {

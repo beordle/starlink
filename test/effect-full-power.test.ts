@@ -12,12 +12,15 @@
  * 9. TypeScript AST 静态分析器（`scripts/effect-ast-lint.ts`）负例自检：确认 8 类反模式全部必被拦截。
  */
 import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import WebSocket from "ws";
 
@@ -41,11 +44,18 @@ import * as TxHashMap from "effect/TxHashMap";
 
 import { makeJwtClientAuthenticator } from "@starlink/access-tokens";
 import { startLiveGatewayServer } from "@starlink/agent-gateway";
+import { StatelessAgentGateway } from "@starlink/agent-gateway/kernel";
 import { loadMailboxCipherFromFile } from "../apps/agent-gateway/mailboxCipher.ts";
-import { CONTROL_PROTOCOL_VERSION } from "@starlink/gateway-contracts";
+import { startSouthHandshake } from "../apps/agent-gateway/southHandshake.ts";
+import { SessionConflict, SessionStore } from "../apps/cloudfs-metadata/sessionStore.ts";
+import { BrainSessions } from "../apps/machine-connector/brainSessions.ts";
+import { startDirectServer } from "../apps/machine-connector/directServer.ts";
+import { readMachineIdentity } from "../apps/machine-connector/identity.ts";
+import { CONTROL_PROTOCOL_VERSION, type BrainSecrets } from "@starlink/gateway-contracts";
 import { createTestIdentityProvider } from "@starlink/gateway-testkit";
 import { decodeIssueWsTicketResponse } from "../packages/gateway-client-runtime/wireSchemas.ts";
-import { platformLive } from "@starlink/platform";
+import { makeMachineTicketSigner, verifyMachineTicket } from "@starlink/machine-link";
+import { livePlatform, platformLive } from "@starlink/platform";
 import {
   loadConfigFromRecord,
   makeStarlinkLoggerLayer,
@@ -64,6 +74,10 @@ import {
   jsonHttpResponse,
   routerToHttpApp,
 } from "@starlink/platform/effectHttp";
+import {
+  readBoundedFetchJson,
+  readBoundedFetchText,
+} from "@starlink/platform/httpSecurity";
 import { makeInMemorySpanRecorder, provideSpanRecorder } from "@starlink/platform/observability";
 import {
   exponentialBackoffSchedule,
@@ -754,6 +768,30 @@ test("10. AST 静态分析器负例自检：11 类规则与解构/方括号/别�
       code: `// @ts-ignore\nconst x: number = "bad";`,
       rule: "NO_TYPE_ESCAPE_HATCH",
     },
+    {
+      name: "外联 HTTP 客户端裸调 res.json() 读取无界响应体",
+      file: "packages/platform/requestJson.ts",
+      code: `async function f(res: Response) { return await res.json(); }`,
+      rule: "NO_UNBOUNDED_FETCH_BODY",
+    },
+    {
+      name: "外联 HTTP 客户端裸调 res.text() 读取无界响应体",
+      file: "apps/agent-orchestrator/brainData.ts",
+      code: `async function f(res: Response) { return await res.text(); }`,
+      rule: "NO_UNBOUNDED_FETCH_BODY",
+    },
+    {
+      name: "模块顶层创建永不 dispose 的 ManagedRuntime.make",
+      file: "apps/machine-connector/execServer.ts",
+      code: `import * as ManagedRuntime from "effect/ManagedRuntime";\nconst rt = ManagedRuntime.make(Layer.empty);`,
+      rule: "NO_MODULE_LEVEL_MANAGED_RUNTIME",
+    },
+    {
+      name: "解构别名在模块顶层创建 ManagedRuntime",
+      file: "apps/agent-gateway/index.ts",
+      code: `import { make as mkRt } from "effect/ManagedRuntime";\nconst rt = mkRt(Layer.empty);`,
+      rule: "NO_MODULE_LEVEL_MANAGED_RUNTIME",
+    },
   ];
 
   for (const c of cases) {
@@ -763,6 +801,13 @@ test("10. AST 静态分析器负例自检：11 类规则与解构/方括号/别�
       `AST 静态分析器必须拦截反例「${c.name}」(${c.rule})，实际：${JSON.stringify(res.violations)}`,
     );
   }
+
+  // 在函数作用域内创建按实例 dispose 的 ManagedRuntime 绝不误报
+  const scopedRuntimeOk = analyzeEffectAstSource(
+    `import * as ManagedRuntime from "effect/ManagedRuntime";\nexport function start() { const rt = ManagedRuntime.make(Layer.empty); return rt; }`,
+    "apps/machine-connector/execServer.ts",
+  );
+  assert.equal(scopedRuntimeOk.violations.length, 0, "函数内按实例创建的 ManagedRuntime 不得误报");
 
   // 普通注释中提到禁止词（不含 @ts-ignore/@ts-expect-error 指令）绝不误报
   const commentOnly = analyzeEffectAstSource(
@@ -906,4 +951,281 @@ test("13. 客户端 decodeIssueWsTicketResponse 严格拦截缺失字段、NaN/�
     ).ok,
     false,
   );
+});
+
+test("14. readBoundedFetchText / readBoundedFetchJson 阻断 Content-Length 炸弹、流式超长体与原型污染", async () => {
+  // 1) Content-Length 超限立刻拒绝
+  const declaredHuge = new Response("ok", { headers: { "content-length": "999999" } });
+  await assert.rejects(() => readBoundedFetchText(declaredHuge, 64), { code: "RESPONSE_TOO_LARGE" });
+
+  // 2) 无 Content-Length 的 chunked 流式超限立刻截断 cancel
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(40));
+      controller.enqueue(new Uint8Array(40));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(() => readBoundedFetchText(new Response(stream), 64), {
+    code: "RESPONSE_TOO_LARGE",
+  });
+  assert.equal(cancelled, true, "流式超长响应必须主动 cancel 底层流");
+
+  // 3) 合法 JSON 通过，带 __proto__ 原型污染的 JSON 必被拦截
+  const valid = new Response(JSON.stringify({ ok: true, count: 3 }));
+  assert.deepEqual(await readBoundedFetchJson(valid, 1024), { ok: true, count: 3 });
+
+  const poisoned = new Response('{"ok":true,"__proto__":{"polluted":true}}');
+  await assert.rejects(() => readBoundedFetchJson(poisoned, 1024), { code: "INVALID_JSON_RESPONSE" });
+});
+
+test("15. verifyMachineTicket 与 BrainSessions 双重围栏：阻断畸形/NaN authorityEpoch 永久污染 floor", async () => {
+  const signer = await makeMachineTicketSigner();
+  const nowMs = 1_700_000_000_000;
+
+  // 签发非法 authorityEpoch = 0 或带控制字符 workspaceDir 的票据，验票层必须直接拒绝
+  const badEpochTicket = await signer.sign(
+    {
+      aud: "mc-1",
+      agentId: "ag-1",
+      bindingId: "bind-1",
+      workspaceDir: "/tmp/work",
+      authorityEpoch: 0,
+    },
+    nowMs,
+  );
+  await assert.rejects(
+    () => verifyMachineTicket(badEpochTicket, { publicKey: signer.publicKey, machineId: "mc-1", nowMs }),
+    { code: "MACHINE_TICKET_INVALID" },
+  );
+
+  const badWorkspaceTicket = await signer.sign(
+    {
+      aud: "mc-1",
+      agentId: "ag-1",
+      bindingId: "bind-1",
+      workspaceDir: "/tmp/work\x00evil",
+      authorityEpoch: 1,
+    },
+    nowMs,
+  );
+  await assert.rejects(
+    () => verifyMachineTicket(badWorkspaceTicket, { publicKey: signer.publicKey, machineId: "mc-1", nowMs }),
+    { code: "MACHINE_TICKET_INVALID" },
+  );
+
+  // 超长票据直接拒绝
+  await assert.rejects(
+    () => verifyMachineTicket("a".repeat(9_000), { publicKey: signer.publicKey, machineId: "mc-1", nowMs }),
+    { code: "MACHINE_TICKET_INVALID" },
+  );
+
+  // BrainSessions 侧：NaN authorityEpoch 绝不能绕过 `< floor` 或把 floor 污染成 NaN
+  const sessions = new BrainSessions({
+    start: async () => ({
+      origin: new URL("http://127.0.0.1:1"),
+      authorization: "Bearer t",
+      exited: new Promise<void>(() => {}),
+      stop: async () => {},
+    }),
+    schedule: () => () => {},
+  });
+  sessions.applyAccess({
+    bindings: [{ agentId: "ag-1", bindingId: "bind-1", authorityEpoch: 5 }],
+  });
+  await assert.rejects(
+    () =>
+      sessions.connect(
+        { agentId: "ag-1", bindingId: "bind-1", authorityEpoch: Number.NaN, workspaceDir: "/w" },
+        () => {},
+      ),
+    { code: "MACHINE_ACCESS_DENIED" },
+  );
+  // 旧代次 4 仍被严格拒绝（证明 floor 未被 NaN 污染）
+  await assert.rejects(
+    () =>
+      sessions.connect(
+        { agentId: "ag-1", bindingId: "bind-1", authorityEpoch: 4, workspaceDir: "/w" },
+        () => {},
+      ),
+    { code: "MACHINE_ACCESS_DENIED" },
+  );
+  await sessions.close();
+});
+
+test("16. cloudfs-metadata SessionStore.packs 拒绝已永久结束的会话（防 version=0 绕过）", () => {
+  const store = new SessionStore(":memory:");
+  try {
+    store.open("sess-ended");
+    store.end("sess-ended", Date.now());
+    assert.throws(
+      () => store.packs("sess-ended", "0", 0, 10),
+      (err) => err instanceof SessionConflict && err.reason === "stale_term",
+      "已永久结束的会话即使传 version=0 也必须抛出 stale_term",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("17. machine-connector 身份文件 0600/结构校验与 directServer TLS 私钥 0600 + 升级方法/头校验", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starlink-mc-sec-"));
+  try {
+    const idFile = path.join(dir, "identity.json");
+    fs.writeFileSync(idFile, JSON.stringify({ machineId: "mc-1", accountId: "acc-1" }), { mode: 0o644 });
+    fs.chmodSync(idFile, 0o644);
+    assert.throws(() => readMachineIdentity(dir), { code: "MACHINE_IDENTITY_FILE_EXPOSED" });
+
+    fs.chmodSync(idFile, 0o600);
+    fs.writeFileSync(idFile, JSON.stringify({ machineId: "", accountId: "acc-1" }), { mode: 0o600 });
+    assert.throws(() => readMachineIdentity(dir), { code: "MACHINE_IDENTITY_CORRUPT" });
+
+    // directServer 拒绝宽松权限 TLS 私钥
+    const certFile = path.join(dir, "cert.pem");
+    const keyFile = path.join(dir, "key.pem");
+    execFileSync(
+      "openssl",
+      `req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -days 1 -keyout ${keyFile} -out ${certFile}`.split(" "),
+      { stdio: "ignore" },
+    );
+    fs.chmodSync(keyFile, 0o644);
+    await assert.rejects(
+      () =>
+        startDirectServer({
+          timers: livePlatform.timers,
+          network: livePlatform.network,
+          machineId: "mc-1",
+          listen: {
+            publicUrl: "https://localhost:7443",
+            host: "127.0.0.1",
+            port: 0,
+            tls: { certFile, keyFile },
+          },
+          onStream: () => {},
+        }),
+      /chmod 600/,
+    );
+
+    // 校验非 GET 升级被拒（405）
+    const srv = await startDirectServer({
+      timers: livePlatform.timers,
+      network: livePlatform.network,
+      machineId: "mc-1",
+      listen: { publicUrl: "http://127.0.0.1:0", host: "127.0.0.1", port: 0 },
+      onStream: () => {
+        throw new Error("非法升级方法绝不应进入 onStream");
+      },
+    });
+    try {
+      const responseHead = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ host: "127.0.0.1", port: srv.port });
+        let buf = "";
+        sock.once("connect", () => {
+          sock.write("POST /m/mc-1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+        });
+        sock.on("data", (d) => {
+          buf += d.toString("utf8");
+        });
+        sock.once("end", () => resolve(buf));
+        sock.once("error", reject);
+      });
+      assert.match(responseHead, /^HTTP\/1\.1 405 Method Not Allowed/);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("18. southHandshake 畸形/超大帧必触发 onRejected 审计且 BrainReconciler 取消启动透传 AbortSignal", async () => {
+  // 1) southHandshake：HELLO_TOO_LARGE / MALFORMED_JSON 必触发 onRejected
+  const db = new DatabaseSync(":memory:");
+  const kernel = new StatelessAgentGateway(db, { now: Date.now });
+  try {
+    for (const [payload, expectedReason] of [
+      ["{not-json", "MALFORMED_JSON"],
+      ["x".repeat(12_000), "HELLO_TOO_LARGE"],
+    ] as const) {
+      const ws = new EventEmitter() as EventEmitter & {
+        readyState: number;
+        OPEN: number;
+        send: (data: string) => void;
+        close: (code?: number, reason?: string) => void;
+      };
+      ws.OPEN = 1;
+      ws.readyState = 1;
+      ws.send = () => {};
+      let closeReason = "";
+      ws.close = (_code, reason) => {
+        closeReason = reason ?? "";
+        ws.readyState = 3;
+      };
+      const rejected: string[] = [];
+      const fiber = startSouthHandshake(ws as unknown as WebSocket, {
+        registry: kernel.registry,
+        pool: "control",
+        helloType: "SOUTH_HELLO",
+        audience: "http://127.0.0.1:8080",
+        timers: livePlatform.timers,
+        routedAgentId: null,
+        onAccepted: () => {},
+        onRejected: (reason) => rejected.push(reason),
+        fork: (eff) => Effect.runFork(eff),
+      });
+      assert.ok(fiber !== null);
+      await new Promise((r) => setImmediate(r));
+      ws.emit("message", payload);
+      await Effect.runPromise(Fiber.await(fiber));
+      assert.equal(closeReason, expectedReason);
+      assert.deepEqual(rejected, [expectedReason]);
+    }
+  } finally {
+    db.close();
+  }
+
+  // 2) BrainReconciler：取消启动时向 runner.start 透传 AbortSignal
+  const runtime = ManagedRuntime.make(platformLive);
+  const scope = runtime.runSync(Scope.make());
+  try {
+    const actionFibers = runtime.runSync(FiberMap.make<string, void, never>().pipe(Scope.provide(scope)));
+    let observedSignal: AbortSignal | undefined;
+    const startEntered = Promise.withResolvers<void>();
+    const reconciler = new BrainReconciler(
+      {
+        list: () => [],
+        start: async (_launch, _secrets, signal) => {
+          observedSignal = signal;
+          startEntered.resolve();
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) resolve();
+            else signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+        stop: async () => {},
+        forget: () => {},
+      },
+      async () => ({} as BrainSecrets),
+      () => {},
+      (key, eff, runOpts) => {
+        runtime.runFork(FiberMap.run(actionFibers, key, eff, runOpts));
+      },
+    );
+
+    reconciler.apply([{ launchId: "lch_cancel_1", dataSession: "s1", imageDigest: "a".repeat(64), action: "start" }]);
+    await startEntered.promise;
+    assert.ok(observedSignal !== undefined);
+    assert.equal(observedSignal.aborted, false);
+
+    // 编排方撤回启动指令：必须立即触发 AbortSignal
+    reconciler.apply([{ launchId: "lch_cancel_1", dataSession: "s1", imageDigest: "a".repeat(64), action: "stop" }]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(observedSignal.aborted, true, "取消在途启动必须触发 AbortSignal");
+  } finally {
+    await runtime.runPromise(Scope.close(scope, Exit.void));
+    await runtime.dispose();
+  }
 });

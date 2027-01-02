@@ -62,10 +62,15 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
     throw new Error("Direct connections need --tls-cert and --tls-key unless listening on loopback");
   }
   const notFound: http.RequestListener = (_req, res) => void res.writeHead(404).end();
-  const loadCertificate = (files: NonNullable<typeof tls>) => ({
-    cert: fs.readFileSync(files.certFile),
-    key: fs.readFileSync(files.keyFile),
-  });
+  const loadCertificate = (files: NonNullable<typeof tls>) => {
+    if (process.platform !== "win32" && (fs.statSync(files.keyFile).mode & 0o077) !== 0) {
+      throw new Error(`${files.keyFile} holds TLS private key and must not be accessible to other users (chmod 600)`);
+    }
+    return {
+      cert: fs.readFileSync(files.certFile),
+      key: fs.readFileSync(files.keyFile),
+    };
+  };
   const secure = tls && https.createServer(loadCertificate(tls), notFound);
   const server: http.Server | https.Server = secure ?? http.createServer(notFound);
   server.maxConnections = MAX_CONNECTIONS;
@@ -144,6 +149,20 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
     // 验票通过前仅给予短截止线，通过 101 后才升级为流最大生命周期。
     armDeadline(ADMISSION_TIMEOUT_MS);
 
+    if (req.method !== "GET") {
+      socket.end(
+        formatRawHttpResponseHead(405, "Method Not Allowed", { Connection: "close" }),
+        () => socket.destroy(),
+      );
+      return;
+    }
+    if (typeof req.headers.upgrade !== "string" || req.headers.upgrade.toLowerCase() !== "websocket") {
+      socket.end(
+        formatRawHttpResponseHead(400, "Bad Request", { Connection: "close" }),
+        () => socket.destroy(),
+      );
+      return;
+    }
     if (req.url !== machineConnectPath(opts.machineId)) {
       socket.end(
         formatRawHttpResponseHead(404, "Not Found", { Connection: "close" }),

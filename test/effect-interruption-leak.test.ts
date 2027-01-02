@@ -232,7 +232,9 @@ describe("Effect 混沌中断与零资源泄漏测试套件", () => {
           await new Promise((r) => setTimeout(r, 2_000));
         },
         onRejected: () => {},
+        fork: (eff) => Effect.runFork(eff),
       });
+      assert.ok(fiber !== null);
 
       await new Promise((r) => setImmediate(r));
       if (point === "after_malformed_hello") {

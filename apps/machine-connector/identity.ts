@@ -1,4 +1,5 @@
 /** 这台机器的身份与密钥都保存在一个目录里，只有所有者可读（规范 §6.6、§6.7）。 */
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,12 +30,41 @@ export const machineKeyStore = (stateDir: string): HostKeyStore =>
 const identityFile = (stateDir: string): string => path.join(stateDir, "identity.json");
 
 export function readMachineIdentity(stateDir: string): MachineIdentity | null {
+  const file = identityFile(stateDir);
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(identityFile(stateDir), "utf8")) as MachineIdentity;
+    if (process.platform !== "win32" && (fs.statSync(file).mode & 0o077) !== 0) {
+      throw new ProtocolInvariantError(
+        "MACHINE_IDENTITY_FILE_EXPOSED",
+        `${file} must be readable only by its owner (chmod 600)`,
+        false,
+      );
+    }
+    text = fs.readFileSync(file, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
   }
+  const parsed = JSON.parse(text) as unknown;
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof (parsed as Record<string, unknown>)["machineId"] !== "string" ||
+    ((parsed as Record<string, unknown>)["machineId"] as string).length === 0 ||
+    typeof (parsed as Record<string, unknown>)["accountId"] !== "string" ||
+    ((parsed as Record<string, unknown>)["accountId"] as string).length === 0
+  ) {
+    throw new ProtocolInvariantError(
+      "MACHINE_IDENTITY_CORRUPT",
+      `${file} is not a valid machine identity record`,
+      false,
+    );
+  }
+  return {
+    machineId: (parsed as Record<string, string>)["machineId"]!,
+    accountId: (parsed as Record<string, string>)["accountId"]!,
+  };
 }
 
 export function requireMachineIdentity(stateDir: string): MachineIdentity {
@@ -66,8 +96,18 @@ export async function enrollMachine(
         accountId: enrolled.accountId,
       };
       const file = identityFile(stateDir);
-      fs.writeFileSync(`${file}.tmp`, JSON.stringify(identity), { mode: 0o600, flush: true });
-      fs.renameSync(`${file}.tmp`, file);
+      const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      const fd = fs.openSync(tmp, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(identity), "utf8");
+        fs.fsyncSync(fd);
+      } catch (err) {
+        fs.closeSync(fd);
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+      fs.closeSync(fd);
+      fs.renameSync(tmp, file);
     },
   });
   return { machineId, accountId };

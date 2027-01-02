@@ -105,6 +105,7 @@ test("S1：southHandshake 在 onAccepted 异步收尾前收到合法首帧业务
       onRejected: (reason) => {
         rejectedReason = reason;
       },
+      fork: (eff) => Effect.runFork(eff),
     });
   });
 
@@ -491,6 +492,7 @@ test("S5：machine-connector 收到非法 JSON 帧时不得抛出未捕获异常
   fs.writeFileSync(
     path.join(dir, "identity.json"),
     JSON.stringify({ machineId: "mc_s5", accountId: "acc-1" }),
+    { mode: 0o600 },
   );
   const key = await generateHostKey(1_000);
   const keyStore = makeMemoryHostKeyStore(key);
@@ -523,7 +525,15 @@ test("S5：machine-connector 收到非法 JSON 帧时不得抛出未捕获异常
   const onUncaught = (err: unknown) => uncaught.push(err);
   process.on("uncaughtException", onUncaught);
 
-  const connector = await startMachineConnector({
+  let connector: Awaited<ReturnType<typeof startMachineConnector>> | null = null;
+  t.after(async () => {
+    process.off("uncaughtException", onUncaught);
+    await connector?.close();
+    await new Promise<void>((r) => wss.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  connector = await startMachineConnector({
     gatewayUrl: `http://127.0.0.1:${port}`,
     stateDir: dir,
     keyStore,
@@ -534,13 +544,6 @@ test("S5：machine-connector 收到非法 JSON 帧时不得抛出未捕获异常
         throw new Error("unused");
       },
     },
-  });
-
-  t.after(async () => {
-    process.off("uncaughtException", onUncaught);
-    await connector.close();
-    await new Promise<void>((r) => wss.close(() => r()));
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   await waitForCondition(

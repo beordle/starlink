@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 
 import { makeOptionalSecret, timingSafeEqualSecret, type SecretString } from "./secrets.ts";
+import { safeParseJsonText } from "./wireSchemas.ts";
 
 const DEFAULT_BODY_TIMEOUT_MS = 10_000;
 const MAX_REQUEST_URL_BYTES = 16 * 1024;
@@ -118,16 +119,69 @@ export function readBoundedBodyEffect(
 }
 
 /**
- * 兼容 Promise 边界的有界读取包装；内部完全委托给 `readBoundedBodyEffect`。
+ * 有界读取 `fetch` `Response` 文本体：先校验 `Content-Length`，再流式累加字节并立即 `cancel()` 超长响应，
+ * 防止恶意或异常上游返回超大载荷触发客户端/编排方 OOM。
  */
-export function readBoundedBody(
-  req: http.IncomingMessage,
-  opts: {
-    readonly maxBytes: number;
-    readonly timeoutMs?: number;
-  },
-): Promise<string> {
-  return Effect.runPromise(readBoundedBodyEffect(req, opts));
+export function readBoundedFetchText(res: Response, maxBytes: number): Promise<string> {
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    const cancel = res.body?.cancel().catch(() => {}) ?? Promise.resolve();
+    return cancel.then(() => {
+      throw new ProtocolInvariantError("RESPONSE_TOO_LARGE", `Response exceeds ${maxBytes} bytes`, true);
+    });
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const pump = (): Promise<string> =>
+      reader.read().then(({ done, value }) => {
+        if (done) return Buffer.concat(chunks).toString("utf8");
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            return reader
+              .cancel()
+              .catch(() => {})
+              .then(() => {
+                throw new ProtocolInvariantError(
+                  "RESPONSE_TOO_LARGE",
+                  `Response exceeds ${maxBytes} bytes`,
+                  true,
+                );
+              });
+          }
+          chunks.push(value);
+        }
+        return pump();
+      });
+    return pump().finally(() => {
+      reader.releaseLock();
+    });
+  }
+  return res.text().then((text) => {
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new ProtocolInvariantError("RESPONSE_TOO_LARGE", `Response exceeds ${maxBytes} bytes`, true);
+    }
+    return text;
+  });
+}
+
+/**
+ * 有界读取并安全解析 `fetch` JSON 响应：串联字节上限、`safeParseJsonText`（防原型污染与嵌套深度炸弹）。
+ */
+export function readBoundedFetchJson(res: Response, maxBytes: number): Promise<unknown> {
+  return readBoundedFetchText(res, maxBytes).then((text) => {
+    const parsed = safeParseJsonText(text, maxBytes);
+    if (!parsed.ok) {
+      throw new ProtocolInvariantError(
+        parsed.code === "FRAME_TOO_LARGE" ? "RESPONSE_TOO_LARGE" : "INVALID_JSON_RESPONSE",
+        parsed.reason,
+        true,
+      );
+    }
+    return parsed.value;
+  });
 }
 
 /**

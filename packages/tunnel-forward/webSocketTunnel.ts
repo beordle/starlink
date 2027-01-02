@@ -7,7 +7,6 @@
 import { Duplex } from "node:stream";
 
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 
 import {
@@ -121,7 +120,7 @@ class WebSocketTunnel implements TunnelConnection {
   private readonly mux: FourTierStreamMux;
   private readonly socketBufferBytes: number;
   private readonly streams = new Map<number, MuxStream>();
-  private readonly scope: Scope.Closeable = Scope.makeUnsafe();
+  private readonly cleanups: Array<() => void> = [];
   private open = true;
   private lastOpenedId = 0;
   private lastAcceptedId = 0;
@@ -167,29 +166,34 @@ class WebSocketTunnel implements TunnelConnection {
     const heard = (): void => void (this.lastHeardAtMs = this.timers.monotonic());
     const onClose = (): void => this.shutdown(null);
 
-    // 所有监听器与周期心跳统一登记到隧道 Scope，关闭或中止时由 Effect.acquireRelease 一次性释放，零残留。
-    const bindResources = Effect.gen({ self: this }, function* () {
-      yield* Effect.acquireRelease(
-        Effect.sync(() => this.timers.every(TICK_MS, () => this.tick())),
-        (stop) => Effect.sync(() => stop()),
-      );
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          this.socket.on("message", onMessage);
-          this.socket.on("ping", heard);
-          this.socket.on("pong", heard);
-          this.socket.once("close", onClose);
-        }),
-        () =>
-          Effect.sync(() => {
-            detachSocketListener(this.socket, "message", onMessage);
-            detachSocketListener(this.socket, "ping", heard);
-            detachSocketListener(this.socket, "pong", heard);
-            detachSocketListener(this.socket, "close", onClose);
-          }),
-      );
-    });
-    Effect.runSync(Scope.provide(this.scope)(bindResources));
+    try {
+      const stopTick = this.timers.every(TICK_MS, () => this.tick());
+      this.cleanups.push(stopTick);
+      this.socket.on("message", onMessage);
+      this.socket.on("ping", heard);
+      this.socket.on("pong", heard);
+      this.socket.once("close", onClose);
+      this.cleanups.push(() => {
+        detachSocketListener(this.socket, "message", onMessage);
+        detachSocketListener(this.socket, "ping", heard);
+        detachSocketListener(this.socket, "pong", heard);
+        detachSocketListener(this.socket, "close", onClose);
+      });
+    } catch (err) {
+      this.releaseResources();
+      throw err;
+    }
+  }
+
+  private releaseResources(): void {
+    while (this.cleanups.length > 0) {
+      const cleanup = this.cleanups.pop()!;
+      try {
+        cleanup();
+      } catch {
+        // 幂等释放时忽略个别清理异常
+      }
+    }
   }
 
   get isOpen(): boolean {
@@ -251,6 +255,9 @@ class WebSocketTunnel implements TunnelConnection {
   }
 
   sendCredit(id: number, bytes: number): void {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > 0xffff_ffff) {
+      throw new ProtocolInvariantError("PROTOCOL_ERROR", `Invalid credit bytes: ${String(bytes)}`, false);
+    }
     const payload = Buffer.allocUnsafe(4);
     payload.writeUInt32BE(bytes);
     this.sendFrame(FRAME.CREDIT, id, payload);
@@ -373,7 +380,7 @@ class WebSocketTunnel implements TunnelConnection {
   private shutdown(reason: ProtocolInvariantError | null): void {
     if (!this.open) return;
     this.open = false;
-    Effect.runSync(Scope.close(this.scope, Exit.void));
+    this.releaseResources();
     for (const { streamId, status } of this.mux.abortEntireTunnelOnTransportBreakSync()) {
       const stream = this.streams.get(streamId);
       // 数据已经到齐、只是还没读完的流不受断线影响。

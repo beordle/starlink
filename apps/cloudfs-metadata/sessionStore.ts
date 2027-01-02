@@ -124,9 +124,12 @@ export class SessionStore {
     });
   }
 
-  /** 按提交顺序列出当前版本的包。别的版本已经不存在。 */
+  /** 按提交顺序列出当前版本的包。别的版本已经不存在；已永久结束的会话一律拒绝。 */
   packs(session: string, version: string, first: number, count: number): Pack[] {
     return this.inTx(() => {
+      if (this.db.prepare("SELECT 1 FROM ended_sessions WHERE session = ?").get(session)) {
+        throw new SessionConflict("stale_term");
+      }
       if (String(this.find(session)?.version ?? 0) !== version) {
         throw new SessionConflict("stale_version");
       }

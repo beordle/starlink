@@ -17,7 +17,11 @@
  * 8. `NO_RAW_JSON_PARSE`：全网络边界禁止裸调 `JSON.parse(...)`，必须走 `effect/Schema` 严格解码器；
  * 9. `NO_NEW_RAW_ASYNC_RATCHET`：全仓 `async` 逃逸函数/箭头数量不得突破基线棘轮上限，防止新代码回退到裸 Promise/async；
  * 10. `NO_SCHEMA_UNKNOWN_AT_API_BOUNDARY`：HTTP API 边界与北向 RPC 禁止使用 `Schema.Unknown` 后门；
- * 11. `NO_UNSAFE_FETCH_REDIRECT`：生产级外联 `fetch` 调用必须显式传 `redirect: "error"` 阻断 302 令牌泄露/SSRF。
+ * 11. `NO_UNSAFE_FETCH_REDIRECT`：生产级外联 `fetch` 调用必须显式传 `redirect: "error"` 阻断 302 令牌泄露/SSRF；
+ * 12. `NO_RAW_TIMER_OUTSIDE_PLATFORM`：OS 边界外禁止直接调用 `setTimeout`/`setInterval`（含 `globalThis` 与解构别名）；
+ * 13. `NO_TYPE_ESCAPE_HATCH`：全仓禁止 `as any`、`@ts-ignore`、`@ts-expect-error` 绕过品牌类型与 `Redacted` 隔离；
+ * 14. `NO_UNBOUNDED_FETCH_BODY`：生产外联 HTTP 客户端禁止裸调 `.json()`/`.text()`/`.arrayBuffer()`/`.bytes()`/`.blob()`，必须走 `readBoundedFetchJson`/`readBoundedFetchText`；
+ * 15. `NO_MODULE_LEVEL_MANAGED_RUNTIME`：禁止在模块顶层创建永不 `dispose()` 的 `ManagedRuntime.make(...)`。
  *
  * 可直接运行：`npm run lint:effect`；同时也由 `test/architecture.test.ts` 在每次测试与 CI 中强制执行。
  */
@@ -39,7 +43,9 @@ export type AstLintRuleId =
   | "NO_SCHEMA_UNKNOWN_AT_API_BOUNDARY"
   | "NO_UNSAFE_FETCH_REDIRECT"
   | "NO_RAW_TIMER_OUTSIDE_PLATFORM"
-  | "NO_TYPE_ESCAPE_HATCH";
+  | "NO_TYPE_ESCAPE_HATCH"
+  | "NO_UNBOUNDED_FETCH_BODY"
+  | "NO_MODULE_LEVEL_MANAGED_RUNTIME";
 
 export interface AstLintViolation {
   readonly rule: AstLintRuleId;
@@ -84,6 +90,7 @@ export const ZERO_NEW_PROMISE_FILES = new Set([
   "packages/access-tokens/index.ts",
   "packages/agent-host-runtime/index.ts",
   "packages/agent-host-runtime/cloudHost.ts",
+  "packages/agent-host-runtime/realAcpProvider.ts",
   "packages/agent-host-runtime/t3EffectAcpProvider.ts",
   "packages/gateway-client-runtime/core.ts",
   "packages/gateway-client-runtime/driver.ts",
@@ -104,6 +111,7 @@ export const ZERO_NEW_PROMISE_FILES = new Set([
 export const ZERO_EFFECT_RUN_FILES = new Set([
   "apps/agent-gateway/index.ts",
   "apps/agent-gateway/agentHttpApi.ts",
+  "apps/agent-gateway/southHandshake.ts",
   "apps/agent-gateway/tunnelRelay.ts",
   "apps/agent-orchestrator/index.ts",
   "apps/cloudfs-metadata/index.ts",
@@ -121,11 +129,13 @@ export const ZERO_EFFECT_RUN_FILES = new Set([
   "packages/platform/config.ts",
   "packages/platform/domainErrors.ts",
   "packages/platform/effectHttp.ts",
+  "packages/platform/httpSecurity.ts",
   "packages/platform/observability.ts",
   "packages/platform/schedules.ts",
   "packages/platform/secrets.ts",
   "packages/tunnel-forward/localEndpoint.ts",
   "packages/tunnel-forward/outputRelay.ts",
+  "packages/tunnel-forward/webSocketTunnel.ts",
 ]);
 
 /** 禁止裸 `JSON.parse(...)` 的全网络边界文件。 */
@@ -168,7 +178,7 @@ export const API_SCHEMA_BOUNDARY_FILES = new Set([
   "apps/agent-orchestrator/index.ts",
 ]);
 
-/** 生产外联 HTTP `fetch` 必须显式传入 `redirect: "error"` 的文件。 */
+/** 生产外联 HTTP `fetch` 必须显式传入 `redirect: "error"` 且禁止无界读体的文件。 */
 export const STRICT_FETCH_REDIRECT_FILES = new Set([
   "packages/access-tokens/index.ts",
   "packages/platform/requestJson.ts",
@@ -179,8 +189,8 @@ export const STRICT_FETCH_REDIRECT_FILES = new Set([
 
 /** 全仓棘轮上限：只允许随后续重构继续下降，绝不允许回涨。 */
 export const AST_RATCHET_CAPS = {
-  maxNewPromise: 23,
-  maxEffectRun: 15,
+  maxNewPromise: 19,
+  maxEffectRun: 11,
   maxAsync: 130,
   maxHttpCreateServer: 7,
 } as const;
@@ -235,10 +245,31 @@ const EFFECT_RUN_METHOD_RE = /^run(?:Promise|Sync|Fork|Callback)/;
 const HTTP_MODULES = new Set(["node:http", "http", "node:https", "https"]);
 const EFFECT_MODULES = new Set(["effect/Effect", "effect"]);
 const SCHEMA_MODULES = new Set(["effect/Schema", "effect"]);
+const MANAGED_RUNTIME_MODULES = new Set(["effect/ManagedRuntime", "effect"]);
 const TIMER_MODULES = new Set(["node:timers", "timers", "node:timers/promises", "timers/promises"]);
 const GLOBAL_CONTAINERS = new Set(["globalThis", "window", "self", "global"]);
 const UNSAFE_SCHEMA_PROPS = new Set(["Unknown", "Any", "Object"]);
 const RAW_TIMER_NAMES = new Set(["setTimeout", "setInterval"]);
+const UNBOUNDED_FETCH_BODY_METHODS = new Set(["json", "text", "arrayBuffer", "bytes", "blob"]);
+
+function isInsideFunctionLike(node: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (
+      ts.isFunctionDeclaration(cur) ||
+      ts.isFunctionExpression(cur) ||
+      ts.isArrowFunction(cur) ||
+      ts.isMethodDeclaration(cur) ||
+      ts.isConstructorDeclaration(cur) ||
+      ts.isGetAccessorDeclaration(cur) ||
+      ts.isSetAccessorDeclaration(cur)
+    ) {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
 
 function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -335,6 +366,8 @@ interface AliasTracker {
   readonly effectRunAliases: Set<string>;
   readonly schemaNamespaces: Set<string>;
   readonly schemaUnsafeAliases: Set<string>;
+  readonly managedRuntimeNamespaces: Set<string>;
+  readonly managedRuntimeMakeAliases: Set<string>;
   readonly jsonParseAliases: Set<string>;
   readonly promiseCtorAliases: Set<string>;
   readonly timerNamespaces: Set<string>;
@@ -349,6 +382,8 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
     effectRunAliases: new Set(),
     schemaNamespaces: new Set(["Schema"]),
     schemaUnsafeAliases: new Set(),
+    managedRuntimeNamespaces: new Set(["ManagedRuntime"]),
+    managedRuntimeMakeAliases: new Set(),
     jsonParseAliases: new Set(),
     promiseCtorAliases: new Set(["Promise"]),
     timerNamespaces: new Set(),
@@ -364,6 +399,7 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           if (HTTP_MODULES.has(spec)) tracker.httpNamespaces.add(clause.name.text);
           if (spec === "effect/Effect") tracker.effectNamespaces.add(clause.name.text);
           if (spec === "effect/Schema") tracker.schemaNamespaces.add(clause.name.text);
+          if (spec === "effect/ManagedRuntime") tracker.managedRuntimeNamespaces.add(clause.name.text);
           if (TIMER_MODULES.has(spec)) tracker.timerNamespaces.add(clause.name.text);
         }
         const bindings = clause.namedBindings;
@@ -371,6 +407,7 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           if (HTTP_MODULES.has(spec)) tracker.httpNamespaces.add(bindings.name.text);
           if (spec === "effect/Effect") tracker.effectNamespaces.add(bindings.name.text);
           if (spec === "effect/Schema") tracker.schemaNamespaces.add(bindings.name.text);
+          if (spec === "effect/ManagedRuntime") tracker.managedRuntimeNamespaces.add(bindings.name.text);
           if (TIMER_MODULES.has(spec)) tracker.timerNamespaces.add(bindings.name.text);
         } else if (bindings && ts.isNamedImports(bindings)) {
           for (const el of bindings.elements) {
@@ -386,6 +423,12 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
             if (SCHEMA_MODULES.has(spec)) {
               if (imported === "Schema") tracker.schemaNamespaces.add(local);
               if (UNSAFE_SCHEMA_PROPS.has(imported)) tracker.schemaUnsafeAliases.add(local);
+            }
+            if (MANAGED_RUNTIME_MODULES.has(spec)) {
+              if (imported === "ManagedRuntime") tracker.managedRuntimeNamespaces.add(local);
+              if (spec === "effect/ManagedRuntime" && imported === "make") {
+                tracker.managedRuntimeMakeAliases.add(local);
+              }
             }
             if (TIMER_MODULES.has(spec) && RAW_TIMER_NAMES.has(imported)) {
               tracker.rawTimerAliases.add(local);
@@ -418,6 +461,9 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           if (tracker.schemaNamespaces.has(src) && UNSAFE_SCHEMA_PROPS.has(prop)) {
             tracker.schemaUnsafeAliases.add(local);
           }
+          if (tracker.managedRuntimeNamespaces.has(src) && prop === "make") {
+            tracker.managedRuntimeMakeAliases.add(local);
+          }
           if (src === "JSON" && prop === "parse") {
             tracker.jsonParseAliases.add(local);
           }
@@ -433,6 +479,9 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
         if (ts.isIdentifier(init)) {
           if (tracker.promiseCtorAliases.has(init.text)) tracker.promiseCtorAliases.add(local);
           if (tracker.rawTimerAliases.has(init.text)) tracker.rawTimerAliases.add(local);
+          if (tracker.managedRuntimeMakeAliases.has(init.text)) {
+            tracker.managedRuntimeMakeAliases.add(local);
+          }
         }
         const member = getStaticMemberAccess(init, sourceFile);
         if (member) {
@@ -444,6 +493,9 @@ function collectAliases(sourceFile: ts.SourceFile): AliasTracker {
           }
           if (tracker.schemaNamespaces.has(member.object) && UNSAFE_SCHEMA_PROPS.has(member.property)) {
             tracker.schemaUnsafeAliases.add(local);
+          }
+          if (tracker.managedRuntimeNamespaces.has(member.object) && member.property === "make") {
+            tracker.managedRuntimeMakeAliases.add(local);
           }
           if (member.object === "JSON" && member.property === "parse") {
             tracker.jsonParseAliases.add(local);
@@ -705,6 +757,35 @@ export function analyzeEffectAstSource(sourceText: string, relativePath: string)
           file: normalized,
           line: lineOf(sourceFile, node),
           message: `生产外联 ${callee} 必须显式指定 redirect: "error"，禁止自动跟随 3xx 重定向`,
+        });
+      }
+
+      if (
+        STRICT_FETCH_REDIRECT_FILES.has(normalized) &&
+        member !== null &&
+        UNBOUNDED_FETCH_BODY_METHODS.has(member.property) &&
+        node.arguments.length === 0
+      ) {
+        violations.push({
+          rule: "NO_UNBOUNDED_FETCH_BODY",
+          file: normalized,
+          line: lineOf(sourceFile, node),
+          message: `生产外联 HTTP 客户端禁止裸调 .${member.property}() 读取无界响应体，请改用 @starlink/platform/httpSecurity 的 readBoundedFetchJson/readBoundedFetchText`,
+        });
+      }
+
+      const isManagedRuntimeMake =
+        (member !== null &&
+          aliases.managedRuntimeNamespaces.has(member.object) &&
+          member.property === "make") ||
+        (ts.isIdentifier(expr) && aliases.managedRuntimeMakeAliases.has(expr.text));
+
+      if (isManagedRuntimeMake && !isInsideFunctionLike(node)) {
+        violations.push({
+          rule: "NO_MODULE_LEVEL_MANAGED_RUNTIME",
+          file: normalized,
+          line: lineOf(sourceFile, node),
+          message: "禁止在模块顶层创建永不 dispose() 的 ManagedRuntime.make(...)，请在实例生命周期内创建并在 close() 中释放",
         });
       }
 
