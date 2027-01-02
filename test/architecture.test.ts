@@ -375,6 +375,7 @@ test("HTTP 服务端边界禁止裸调 new URL(req.url)、禁止裸拼原始 HTT
 
   const rawSocketHttpFiles = [
     "apps/agent-gateway/index.ts",
+    "apps/agent-gateway/tunnelRelay.ts",
     "apps/machine-connector/directServer.ts",
     "packages/machine-link/engineEndpoint.ts",
   ];

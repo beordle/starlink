@@ -268,8 +268,9 @@ export class BrainHost {
     const safeEnv = serializeSafeEngineEnv(secrets.engineEnv);
     writeSecret(dirs.engineEnvFile, safeEnv.script);
 
+    const remoteFile = path.join(dirs.store, "remote");
     fs.writeFileSync(
-      path.join(dirs.store, "remote"),
+      remoteFile,
       [
         `session ${dataSession}`,
         `metadata ${metadataUrl}`,
@@ -279,7 +280,9 @@ export class BrainHost {
         `credentials ${dirs.storageCredentials}`,
         "",
       ].join("\n"),
+      { mode: 0o600 },
     );
+    fs.chownSync(remoteFile, uid, uid);
     writeSecret(
       dirs.storageCredentials,
       [

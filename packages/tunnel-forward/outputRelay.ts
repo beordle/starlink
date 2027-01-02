@@ -11,6 +11,8 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -68,7 +70,8 @@ export class BoundedOutputRelay<T extends OutputStreamPayload> {
   private readonly lowWaterBytes: number;
   private readonly drainPollMs: number;
 
-  private readonly scope = Effect.runSync(Scope.make());
+  private readonly runtime: ManagedRuntime.ManagedRuntime<never, never>;
+  private readonly scope = Scope.makeUnsafe();
   private readonly wake: Queue.Queue<boolean>;
   private readonly pending = new Map<string, QueuedEntry<T>>();
   private closed = false;
@@ -100,7 +103,8 @@ export class BoundedOutputRelay<T extends OutputStreamPayload> {
       Math.min(this.highWaterBytes, opts.lowWaterBytes ?? Math.floor(this.highWaterBytes / 2)),
     );
     this.drainPollMs = Math.max(1, opts.drainPollMs ?? 15);
-    this.wake = Effect.runSync(Queue.sliding<boolean>(1));
+    this.runtime = ManagedRuntime.make(Layer.succeed(Clock.Clock, this.clock));
+    this.wake = this.runtime.runSync(Queue.sliding<boolean>(1));
 
     const drainPending: Effect.Effect<void> = Effect.gen({ self: this }, function* () {
       while (!this.closed && this.pending.size > 0) {
@@ -121,10 +125,9 @@ export class BoundedOutputRelay<T extends OutputStreamPayload> {
     const drainStream = Stream.fromQueue(this.wake).pipe(
       Stream.takeWhile((cont) => cont && !this.closed),
       Stream.runForEach(() => drainPending),
-      Effect.provideService(Clock.Clock, this.clock),
     );
 
-    Effect.runSync(Effect.forkIn(drainStream, this.scope));
+    this.runtime.runSync(Effect.forkIn(drainStream, this.scope));
   }
 
   get stats(): OutputRelayStats {
@@ -177,7 +180,10 @@ export class BoundedOutputRelay<T extends OutputStreamPayload> {
     this.closed = true;
     this.clear();
     Queue.offerUnsafe(this.wake, false);
-    void Effect.runPromise(Scope.close(this.scope, Exit.void)).catch(() => {});
+    void this.runtime
+      .runPromise(Scope.close(this.scope, Exit.void))
+      .finally(() => this.runtime.dispose())
+      .catch(() => {});
   }
 
   private mergeIntoQueue(key: string, incoming: T): void {

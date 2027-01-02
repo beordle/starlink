@@ -224,10 +224,15 @@ export const runLocalEndpointExchange = (
 export const makeLocalEndpointServer = (
   origin: URL,
   network: Platform["network"],
+  fork: (effect: Effect.Effect<void>) => Fiber.Fiber<void> | null,
 ): EndpointServer => (stream, head) => {
-  const fiber = Effect.runFork(runLocalEndpointExchange(origin, network, stream, head));
+  const fiber = fork(runLocalEndpointExchange(origin, network, stream, head));
+  if (!fiber) {
+    stream.destroy(new ProtocolInvariantError("STREAM_INTERRUPTED", "Endpoint host is shutting down", true));
+    return;
+  }
   const onClose = (): void => {
-    void Effect.runFork(Fiber.interrupt(fiber));
+    fiber.interruptUnsafe();
   };
   stream.once("close", onClose);
   fiber.addObserver(() => {

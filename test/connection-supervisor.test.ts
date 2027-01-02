@@ -422,7 +422,7 @@ test("真实驱动：升级握手迟迟没有应答时，拨号按时失败，�
   const upgradeReceived = Deferred.makeUnsafe<void>();
   const socketClosed = Deferred.makeUnsafe<void>();
   const server = http.createServer((_req, res) => {
-    res.end(JSON.stringify({ ticket: "t", accountId: "acc-1", authorizationTtlMs: 600_000 }));
+    res.end(JSON.stringify({ ticket: "t", expiresAtMs: 60_000, accountId: "acc-1", authorizationTtlMs: 600_000 }));
   });
   server.on("upgrade", (_req, socket) => {
     socket.on("error", () => {});
@@ -474,7 +474,7 @@ test("真实驱动：1 秒没有下行帧即探活，慢请求不断线，半开
   let connections = 0;
   let pings = 0;
   const server = http.createServer((_req, res) => {
-    res.end(JSON.stringify({ ticket: "t", accountId: "acc-1", authorizationTtlMs: 600_000 }));
+    res.end(JSON.stringify({ ticket: "t", expiresAtMs: 60_000, accountId: "acc-1", authorizationTtlMs: 600_000 }));
   });
   const wss = new WebSocketServer({ server });
   wss.on("connection", (ws) => {

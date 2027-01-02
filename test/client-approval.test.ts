@@ -356,7 +356,7 @@ test("回归：真实驱动静默看门狗在墙钟回拨时收到下行帧，�
   const sendPong = Deferred.makeUnsafe<void>();
 
   const server = http.createServer((_req, res) => {
-    res.end(JSON.stringify({ ticket: "t", accountId: "acc-1", authorizationTtlMs: 600_000 }));
+    res.end(JSON.stringify({ ticket: "t", expiresAtMs: 60_000, accountId: "acc-1", authorizationTtlMs: 600_000 }));
   });
   const wss = new WebSocketServer({ server });
   wss.on("connection", (ws) => {

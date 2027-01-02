@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as FiberSet from "effect/FiberSet";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
@@ -216,10 +217,19 @@ export async function startAgentHostDaemon(opts: {
   readonly platform?: PlatformLayer;
 }): Promise<AgentHostDaemonHandle> {
   const platform = opts.platform ?? platformLive;
-  const services = await Effect.runPromise(Effect.provide(openPlatform, platform));
+  const runtime = ManagedRuntime.make(platform);
+  const services = await runtime.runPromise(openPlatform);
   const { timers, network, random } = services;
+  const lifecycleScope = Scope.makeUnsafe();
+  const shutdownSignal = Deferred.makeUnsafe<void>();
+  const isStopping = (): boolean => Deferred.isDoneUnsafe(shutdownSignal);
+  const endpointFibers = await runtime.runPromise(
+    FiberSet.make<void, never>().pipe(Scope.provide(lifecycleScope)),
+  );
   const serveEndpoint = opts.endpointOrigin
-    ? makeLocalEndpointServer(parseEndpointOrigin(opts.endpointOrigin), network)
+    ? makeLocalEndpointServer(parseEndpointOrigin(opts.endpointOrigin), network, (eff) =>
+        isStopping() ? null : runtime.runSync(FiberSet.run(endpointFibers, eff)),
+      )
     : endpointNotConfigured;
 
   const unlockData = lockHostData(opts.dbPath);
@@ -233,6 +243,7 @@ export async function startAgentHostDaemon(opts: {
   } catch (err) {
     db?.close();
     unlockData();
+    await runtime.dispose();
     throw err;
   }
 
@@ -258,6 +269,7 @@ export async function startAgentHostDaemon(opts: {
   } catch (err) {
     db.close();
     unlockData();
+    await runtime.dispose();
     throw err;
   }
   const { agentId, accountId } = enrollment.identity;
@@ -269,10 +281,6 @@ export async function startAgentHostDaemon(opts: {
   /** 当前 Control 连接使用的密钥；Data 连接与之相同。 */
   let sessionKey: HostKey | null = enrollment.key;
 
-  const runtime = ManagedRuntime.make(platform);
-  const lifecycleScope = Effect.runSync(Scope.make());
-  const shutdownSignal = Deferred.makeUnsafe<void>();
-  const isStopping = (): boolean => Deferred.isDoneUnsafe(shutdownSignal);
   const hostLock = Semaphore.makeUnsafe(1);
   const dataDialLock = Semaphore.makeUnsafe(1);
   const workerWakeQueue = await runtime.runPromise(Queue.unbounded<boolean>());
@@ -326,18 +334,30 @@ export async function startAgentHostDaemon(opts: {
 
   /** 等到每条连接都不会再有回调。对方不配合关闭握手时直接切断。 */
   const closeSockets = async (): Promise<void> => {
-    await Promise.all(
-      [...openSockets].map(
+    await runtime.runPromise(
+      Effect.forEach(
+        [...openSockets],
         (ws) =>
-          new Promise<void>((resolve) => {
-            const cancel = timers.after(CLOSE_TIMEOUT_MS, () => ws.terminate());
-            ws.once("close", () => {
-              cancel();
-              resolve();
-            });
+          Effect.callback<void>((resume) => {
+            if (ws.readyState === ws.CLOSED) {
+              resume(Effect.void);
+              return;
+            }
+            const onClose = (): void => resume(Effect.void);
+            ws.once("close", onClose);
             ws.on("error", () => {});
             ws.close();
-          }),
+            return Effect.sync(() => {
+              ws.off("close", onClose);
+            });
+          }).pipe(
+            Effect.timeoutOption(`${CLOSE_TIMEOUT_MS} millis`),
+            Effect.tap((opt) =>
+              opt._tag === "None" ? Effect.sync(() => ws.terminate()) : Effect.void,
+            ),
+            Effect.asVoid,
+          ),
+        { concurrency: "unbounded" },
       ),
     );
   };

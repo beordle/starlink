@@ -154,7 +154,21 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
   private writePersistedSession(nativeThreadRef: string, realSessionId: string): void {
     const cur = this.readPersistedSessionMap();
     cur[nativeThreadRef] = realSessionId;
-    fs.writeFileSync(this.sessionMapPath, JSON.stringify(cur, null, 2));
+    const tmp = `${this.sessionMapPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const payload = JSON.stringify(cur, null, 2);
+    try {
+      const fd = fs.openSync(tmp, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, payload, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.sessionMapPath);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      throw err;
+    }
   }
 
   private recordTranscript(direction: "host->acp" | "acp->host", frame: unknown): void {
@@ -209,10 +223,16 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
       this.resolveInitReady = resolve;
     });
 
+    const MAX_ACP_LINE_BYTES = 16 * 1024 * 1024;
     const decoder = new StringDecoder("utf8");
     let lineBuffer = "";
     proc.stdout.on("data", (chunk: Buffer) => {
       lineBuffer += decoder.write(chunk);
+      if (Buffer.byteLength(lineBuffer, "utf8") > MAX_ACP_LINE_BYTES) {
+        lineBuffer = "";
+        proc.kill("SIGKILL");
+        return;
+      }
       let idx = lineBuffer.indexOf("\n");
       while (idx !== -1) {
         const line = lineBuffer.slice(0, idx).trim();
@@ -255,7 +275,14 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
   }
 
   private handleInboundJsonLine(line: string): void {
-    const frame = JSON.parse(line) as AcpJsonRpcFrame;
+    let frame: AcpJsonRpcFrame;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+      frame = parsed as AcpJsonRpcFrame;
+    } catch {
+      return;
+    }
     this.recordTranscript("acp->host", frame);
 
     // Intercept control responses (`initialize`, `session/new`) allocated from `rawRpcIdSeq`:

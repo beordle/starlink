@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -233,13 +234,11 @@ export class AmgClientService extends Context.Service<
         });
 
         let disposed = false;
-        let snapshotRef: SubscriptionRef.SubscriptionRef<AmgClientUiSnapshot> | null = null;
+        const snapshotQueue = yield* Queue.sliding<AmgClientUiSnapshot>(64);
         const emitSnapshot = () => {
           if (disposed) return;
           cachedSnapshot = buildSnapshot(connection.state());
-          if (snapshotRef !== null) {
-            Effect.runSync(SubscriptionRef.set(snapshotRef, cachedSnapshot));
-          }
+          Queue.offerUnsafe(snapshotQueue, cachedSnapshot);
           for (const fn of listeners) fn();
         };
 
@@ -303,7 +302,14 @@ export class AmgClientService extends Context.Service<
           onChange: () => emitSnapshot(),
         });
         let cachedSnapshot = buildSnapshot(connection.state());
-        snapshotRef = yield* SubscriptionRef.make(cachedSnapshot);
+        const snapshotRef = yield* SubscriptionRef.make(cachedSnapshot);
+        yield* Effect.forkScoped(
+          Effect.forever(
+            Queue.take(snapshotQueue).pipe(
+              Effect.flatMap((snap) => SubscriptionRef.set(snapshotRef, snap)),
+            ),
+          ),
+        );
 
         // 推送触发的同步由本服务持有：服务关闭时先中断它们，再关连接，最后关数据库。
         const runBackground = yield* FiberSet.makeRuntime<never, void, never>();

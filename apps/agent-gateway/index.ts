@@ -874,7 +874,7 @@ export async function startLiveGatewayServer(opts: {
   };
 
   const relayThroughTunnel = makeTunnelRelay({
-    fork: (effect) => runtime.runFork(effect),
+    fork: (effect) => (closingServer ? null : runtime.runFork(effect)),
     responseHeadTimeoutMs: opts.endpointResponseHeadTimeoutMs,
     maxLifetimeMs: opts.endpointMaxLifetimeMs,
   });
@@ -1656,8 +1656,20 @@ export async function startLiveGatewayServer(opts: {
   ): void => {
     const res = responseForUpgrade(req, socket);
     if (!res) return;
+    if (closingServer || podDrain.isDraining) {
+      reportFailure(
+        res,
+        new ProtocolInvariantError(
+          "GATEWAY_DRAINING",
+          "Gateway Pod is draining; retry against healthy Pod",
+          true,
+        ),
+      );
+      return;
+    }
     machines.authenticateBrain(req.headers.authorization, machineId).then(
-      () =>
+      () => {
+        if (closingServer || socket.destroyed) return;
         relayThroughTunnel({
           connect: machines
             .connectionTo(machineId)
@@ -1671,8 +1683,15 @@ export async function startLiveGatewayServer(opts: {
           req,
           res,
           upgrade: { socket, first },
-        }),
-      (err: unknown) => reportFailure(res, toProtocolError(err)),
+        });
+      },
+      (err: unknown) => {
+        try {
+          reportFailure(res, toProtocolError(err));
+        } catch {
+          socket.destroy();
+        }
+      },
     );
   };
 
@@ -1699,7 +1718,7 @@ export async function startLiveGatewayServer(opts: {
     }
 
     if (reqUrl.pathname === "/northbound") {
-      if (wssNorthbound.clients.size >= maxNorthboundConnections) {
+      if (closingServer || podDrain.isDraining || wssNorthbound.clients.size >= maxNorthboundConnections) {
         socket.end(
           formatRawHttpResponseHead(503, "Service Unavailable", {
             "Retry-After": "5",

@@ -84,7 +84,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private readonly onStreamOutput: (ev: StreamOutputCallbackInput) => void;
 
   private readonly runtime: ManagedRuntime.ManagedRuntime<PlatformServices, never>;
-  private readonly lifecycleScope = Effect.runSync(Scope.make());
+  private readonly lifecycleScope = Scope.makeUnsafe();
   private readonly connectionLock = Semaphore.makeUnsafe(1);
   private readonly exitWatcherHandle: FiberHandle.FiberHandle<void, never>;
   private readonly turnFibers: FiberSet.FiberSet<void, never>;
@@ -149,23 +149,43 @@ export class T3EffectAcpProvider implements ProviderAdapter {
   private readPersistedSessionMap(): Record<string, string> {
     try {
       if (!fs.existsSync(this.sessionMapPath)) return {};
-      return JSON.parse(fs.readFileSync(this.sessionMapPath, "utf8")) as Record<string, string>;
+      const parsed = JSON.parse(fs.readFileSync(this.sessionMapPath, "utf8")) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+      return parsed as Record<string, string>;
     } catch {
       return {};
+    }
+  }
+
+  private writePersistedSessionMapAtomic(map: Record<string, string>): void {
+    const tmp = `${this.sessionMapPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const payload = JSON.stringify(map, null, 2);
+    try {
+      const fd = fs.openSync(tmp, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, payload, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.sessionMapPath);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      throw err;
     }
   }
 
   private writePersistedSession(nativeThreadRef: string, realSessionId: string): void {
     const cur = this.readPersistedSessionMap();
     cur[nativeThreadRef] = realSessionId;
-    fs.writeFileSync(this.sessionMapPath, JSON.stringify(cur, null, 2));
+    this.writePersistedSessionMapAtomic(cur);
   }
 
   private deletePersistedSession(nativeThreadRef: string): void {
     const cur = this.readPersistedSessionMap();
     if (nativeThreadRef in cur) {
       delete cur[nativeThreadRef];
-      fs.writeFileSync(this.sessionMapPath, JSON.stringify(cur, null, 2));
+      this.writePersistedSessionMapAtomic(cur);
     }
   }
 
@@ -212,9 +232,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     this.promptLocksBySessionId.clear();
     for (const [ixId, waiter] of this.permissionWaiters.entries()) {
       this.permissionWaiters.delete(ixId);
-      Effect.runSync(
-        Deferred.succeed(waiter.deferred, { outcome: { outcome: "cancelled" } }),
-      );
+      Deferred.doneUnsafe(waiter.deferred, Exit.succeed({ outcome: { outcome: "cancelled" } }));
     }
     return deadScope;
   }
@@ -810,9 +828,7 @@ export class T3EffectAcpProvider implements ProviderAdapter {
       const waiter = this.permissionWaiters.get(ixId);
       if (waiter && waiter.runId === input.runId) {
         this.permissionWaiters.delete(ixId);
-        Effect.runSync(
-          Deferred.succeed(waiter.deferred, { outcome: { outcome: "cancelled" } }),
-        );
+        Deferred.doneUnsafe(waiter.deferred, Exit.succeed({ outcome: { outcome: "cancelled" } }));
       }
     }
     const sessionId =
@@ -892,8 +908,9 @@ export class T3EffectAcpProvider implements ProviderAdapter {
     const waiter = this.permissionWaiters.get(input.interactionId);
     if (!waiter) return;
     this.permissionWaiters.delete(input.interactionId);
-    Effect.runSync(
-      Deferred.succeed(waiter.deferred, {
+    Deferred.doneUnsafe(
+      waiter.deferred,
+      Exit.succeed({
         outcome: { outcome: "selected", optionId: input.optionId },
       }),
     );
