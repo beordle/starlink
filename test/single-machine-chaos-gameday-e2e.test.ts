@@ -242,6 +242,10 @@ test("场景 B：审批挂起期间并发灾难演练（Pod1 摘流 + 大脑 SIG
     // 多留 350ms 确保最新提交写入 S3
     await new Promise((r) => setTimeout(r, 350));
 
+    const snapBeforeTurn2 = cluster.nodes
+      .flatMap((n) => n.events)
+      .filter((e) => e.tag === "BRAIN_SNAPSHOT").length;
+
     // 2. 发起需要在线审批的 turn 2，等审批卡到达手机 QuickJS
     const apprLog = path.join(cluster.workspaceDir, "appr.log");
     await cluster.phone.submitMailboxCommand({
@@ -271,6 +275,18 @@ test("场景 B：审批挂起期间并发灾难演练（Pod1 摘流 + 大脑 SIG
       15_000,
       200,
     );
+
+    // 确保含待审批 turn 2 的状态已落盘到 cloudfs-metadata + S3，再注入并发灾难，保证恢复必进入 unknown + queueHeld
+    await waitForCondition(
+      "snapshot containing pending approval turn 2 committed",
+      () =>
+        cluster.nodes.flatMap((n) => n.events).filter((e) => e.tag === "BRAIN_SNAPSHOT").length >
+        snapBeforeTurn2,
+      Boolean,
+      8_000,
+      100,
+    );
+    await new Promise((r) => setTimeout(r, 150));
 
     // 3. 并发灾难注入：手机 TCP 半开黑洞 + Pod1 SIGUSR1 摘流 + 大脑 SIGKILL + 编排方 SIGKILL 原地重启
     const oldBrains = cluster.allTrackedPids().filter((p) => p.label.startsWith("brain:"));
@@ -349,7 +365,7 @@ test("场景 B：审批挂起期间并发灾难演练（Pod1 摘流 + 大脑 SIG
         return Boolean(unknownRun && conv?.queueHeld === true);
       },
       Boolean,
-      15_000,
+      25_000,
       200,
     );
 
