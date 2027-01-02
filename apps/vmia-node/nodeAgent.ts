@@ -51,7 +51,7 @@ type NoticeError = (code: string, err: unknown) => void;
 /** 让本机的大脑与应有列表一致。除了正在停止的，不另存状态。 */
 export class BrainReconciler {
   private readonly runner: BrainRunner;
-  private readonly fetchSecrets: (launchId: string) => Promise<BrainSecrets>;
+  private readonly fetchSecrets: (launchId: string, signal?: AbortSignal) => Promise<BrainSecrets>;
   private readonly notice: NoticeError;
   /** 节点程序重启后会丢失；应有列表会再次要求停止。 */
   private readonly stopping = new Set<string>();
@@ -65,7 +65,7 @@ export class BrainReconciler {
 
   constructor(
     runner: BrainRunner,
-    fetchSecrets: (launchId: string) => Promise<BrainSecrets>,
+    fetchSecrets: (launchId: string, signal?: AbortSignal) => Promise<BrainSecrets>,
     notice: NoticeError,
     runAction?: (
       key: string,
@@ -122,7 +122,7 @@ export class BrainReconciler {
   private cancelInFlightStart(launchId: string): void {
     this.starting.delete(launchId);
     if (this.runAction) {
-      // 覆盖同一 launchId 键以立即中断仍在拉取密钥/启动中的纤程。
+      // 覆盖同一 launchId 键以立即中断仍在拉取密钥/启动中的纤程，并触发 AbortSignal。
       this.runAction(launchId, Effect.void);
     }
   }
@@ -132,9 +132,11 @@ export class BrainReconciler {
     this.starting.add(launchId);
     if (this.runAction) {
       const task = Effect.tryPromise({
-        try: () =>
-          this.runner.start({ launchId, dataSession, imageDigest }, () =>
-            this.fetchSecrets(launchId),
+        try: (signal) =>
+          this.runner.start(
+            { launchId, dataSession, imageDigest },
+            () => this.fetchSecrets(launchId, signal),
+            signal,
           ),
         catch: (err) => err,
       }).pipe(
@@ -194,6 +196,7 @@ export function startNodeAgent(opts: {
     Layer.mergeAll(opts.platform ?? platformLive, makeStarlinkLoggerLayer({ mode: "silent" })),
   );
   const scope = runtime.runSync(Scope.make());
+  let closing = false;
   const notice: NoticeError = (code, err) =>
     opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
 
@@ -214,13 +217,21 @@ export function startNodeAgent(opts: {
     eff: Effect.Effect<void>,
     runOpts?: { readonly onlyIfMissing?: boolean },
   ): void => {
+    if (closing) return;
     runtime.runFork(FiberMap.run(actionFibers, key, eff, runOpts));
   };
 
   const brains = new BrainReconciler(
     opts.runner,
-    (launchId) =>
-      runtime.runPromise(call<BrainSecrets>(`launches/${encodeURIComponent(launchId)}/secrets`, {})),
+    (launchId, signal) => {
+      if (closing || signal?.aborted) {
+        return Promise.reject(new ProtocolInvariantError("NODE_CLOSING", "Node agent is closing", true));
+      }
+      return runtime.runPromise(
+        call<BrainSecrets>(`launches/${encodeURIComponent(launchId)}/secrets`, {}),
+        signal ? { signal } : undefined,
+      );
+    },
     notice,
     runAction,
   );
@@ -274,6 +285,7 @@ export function startNodeAgent(opts: {
 
   return {
     close: async () => {
+      closing = true;
       await runtime.runPromise(Scope.close(scope, Exit.void));
       wipeSecret(redactedToken);
       await runtime.dispose();

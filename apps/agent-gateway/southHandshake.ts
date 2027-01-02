@@ -87,22 +87,30 @@ export async function verifySouthProof(input: {
   return { agentId: agent.agentId, accountId: agent.accountId, credentialId, workerBootId };
 }
 
-export function startSouthHandshake<Hello extends { readonly type: string; readonly proof: string }>(
+export interface SouthHandshakeOptions<Hello extends { readonly type: string; readonly proof: string }> {
+  readonly registry: AgentRegistry;
+  readonly pool: SouthProofClaims["pool"];
+  readonly helloType: Hello["type"];
+  readonly audience: string;
+  readonly timers: Timers;
+  readonly timeoutMs?: number;
+  /** 边缘层选路用的提示；不作为身份依据，但必须与签名一致。 */
+  readonly routedAgentId: string | null;
+  readonly onAccepted: (identity: SouthIdentity, hello: Hello, nonce: string) => Promise<void> | void;
+  readonly onRejected: (reason: string) => void;
+  readonly onSettled?: () => void;
+}
+
+const MAX_HANDSHAKE_QUEUE_EVENTS = 8;
+
+/**
+ * 构造纯 Effect 南向握手程序：调用方通过自身 `ManagedRuntime` + `FiberSet` / `Scope` 托管，
+ * 服务关闭时自动中断在途握手并摘除全部 WS 监听器。
+ */
+export function makeSouthHandshakeEffect<Hello extends { readonly type: string; readonly proof: string }>(
   ws: WebSocket,
-  opts: {
-    readonly registry: AgentRegistry;
-    readonly pool: SouthProofClaims["pool"];
-    readonly helloType: Hello["type"];
-    readonly audience: string;
-    readonly timers: Timers;
-    readonly timeoutMs?: number;
-    /** 边缘层选路用的提示；不作为身份依据，但必须与签名一致。 */
-    readonly routedAgentId: string | null;
-    readonly onAccepted: (identity: SouthIdentity, hello: Hello, nonce: string) => Promise<void> | void;
-    readonly onRejected: (reason: string) => void;
-    readonly onSettled?: () => void;
-  },
-): Fiber.Fiber<void, never> {
+  opts: SouthHandshakeOptions<Hello>,
+): Effect.Effect<void, never> {
   const nonce = randomBytes(32).toString("base64url");
   const timeoutMs = opts.timeoutMs ?? HANDSHAKE_TIMEOUT_MS;
   const reject = (err: unknown): void => opts.onRejected(closeSouthSocket(ws, err));
@@ -111,11 +119,14 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
   // 因此进入 onAccepted 后从结构上不可能残留握手拦截器（根治 S1）。
   const handshakePhase = Effect.scoped(
     Effect.gen(function* () {
-      const events = yield* Queue.unbounded<HandshakeSocketEvent>();
+      const events = yield* Queue.bounded<HandshakeSocketEvent>(MAX_HANDSHAKE_QUEUE_EVENTS);
       yield* Effect.acquireRelease(
         Effect.sync(() => {
           const onMessage = (raw: unknown): void => {
-            Queue.offerUnsafe(events, { kind: "message", raw: String(raw) });
+            if (!Queue.offerUnsafe(events, { kind: "message", raw: String(raw) })) {
+              ws.close(1008, "HANDSHAKE_INCOMPLETE");
+              opts.onRejected("HANDSHAKE_INCOMPLETE");
+            }
           };
           const onClose = (): void => {
             Queue.offerUnsafe(events, { kind: "closed" });
@@ -151,8 +162,10 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
       if (!decoded.ok) {
         if (decoded.code === "FRAME_TOO_LARGE") {
           ws.close(1009, "HELLO_TOO_LARGE");
+          opts.onRejected("HELLO_TOO_LARGE");
         } else if (decoded.code === "MALFORMED_JSON") {
           ws.close(1007, "MALFORMED_JSON");
+          opts.onRejected("MALFORMED_JSON");
         } else {
           reject(invalidProof());
         }
@@ -166,6 +179,7 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
           const next = yield* Queue.take(events);
           if (next.kind === "message") {
             ws.close(1008, "HANDSHAKE_INCOMPLETE");
+            opts.onRejected("HANDSHAKE_INCOMPLETE");
           }
         }),
       );
@@ -183,13 +197,14 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
       const buffered = yield* Queue.clear(events);
       if (buffered.some((ev) => ev.kind === "message")) {
         ws.close(1008, "HANDSHAKE_INCOMPLETE");
+        opts.onRejected("HANDSHAKE_INCOMPLETE");
         return null;
       }
       return { identity, hello };
     }),
   );
 
-  const program = Effect.gen(function* () {
+  return Effect.gen(function* () {
     const verified = yield* handshakePhase;
     if (!verified || ws.readyState !== ws.OPEN) return;
     yield* Effect.tryPromise({
@@ -201,6 +216,19 @@ export function startSouthHandshake<Hello extends { readonly type: string; reado
     Effect.ensuring(Effect.sync(() => opts.onSettled?.())),
     Effect.provideService(Clock.Clock, opts.timers.clock),
   );
+}
 
-  return Effect.runFork(program);
+export function startSouthHandshake<Hello extends { readonly type: string; readonly proof: string }>(
+  ws: WebSocket,
+  opts: SouthHandshakeOptions<Hello> & {
+    readonly fork: (effect: Effect.Effect<void, never>) => Fiber.Fiber<void, never> | null;
+  },
+): Fiber.Fiber<void, never> | null {
+  const fiber = opts.fork(makeSouthHandshakeEffect(ws, opts));
+  if (fiber === null) {
+    ws.close(WS_CLOSE_TRY_AGAIN_LATER, "GATEWAY_DRAINING");
+    opts.onRejected("GATEWAY_DRAINING");
+    opts.onSettled?.();
+  }
+  return fiber;
 }

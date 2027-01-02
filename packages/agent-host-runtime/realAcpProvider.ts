@@ -15,6 +15,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Option from "effect/Option";
+
 import { AcpLifecycleNormalizer, type AcpJsonRpcFrame } from "./acpNormalizer.ts";
 import type {
   AbortStartingTurnResult,
@@ -219,9 +224,9 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
     });
     this.child = proc;
 
-    this.initReadyPromise = new Promise<void>((resolve) => {
-      this.resolveInitReady = resolve;
-    });
+    const initDeferred = Promise.withResolvers<void>();
+    this.initReadyPromise = initDeferred.promise;
+    this.resolveInitReady = initDeferred.resolve;
 
     const MAX_ACP_LINE_BYTES = 16 * 1024 * 1024;
     const decoder = new StringDecoder("utf8");
@@ -245,10 +250,7 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
     });
 
     proc.once("close", () => {
-      for (const waiter of this.pendingRpcResolvers.values()) {
-        waiter.reject(new Error("ACP subprocess closed"));
-      }
-      this.pendingRpcResolvers.clear();
+      this.failAllPendingRpcWaiters(new Error("ACP subprocess closed"));
       this.child = null;
       this.initReadyPromise = null;
     });
@@ -258,7 +260,9 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
       resolve: () => {
         this.resolveInitReady?.();
       },
-      reject: () => {},
+      reject: (err) => {
+        initDeferred.reject(err);
+      },
     });
     this.writeFrameToChild({
       jsonrpc: "2.0",
@@ -271,7 +275,43 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
       },
     });
 
-    return this.initReadyPromise;
+    return this.awaitWithTimeout(initDeferred.promise, 30_000, "ACP initialize timed out", () => {
+      this.pendingRpcResolvers.delete(initId);
+    });
+  }
+
+  private failAllPendingRpcWaiters(err: Error): void {
+    for (const waiter of this.pendingRpcResolvers.values()) {
+      waiter.reject(err);
+    }
+    this.pendingRpcResolvers.clear();
+    const restoreWaiter = this.sessionRestoreWaiter;
+    this.sessionRestoreWaiter = null;
+    restoreWaiter?.();
+  }
+
+  private awaitWithTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    message: string,
+    onTimeout?: () => void,
+  ): Promise<T> {
+    const runtime = ManagedRuntime.make(Layer.empty);
+    return runtime
+      .runPromise(
+        Effect.tryPromise({
+          try: () => promise,
+          catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+        }).pipe(Effect.timeoutOption(`${timeoutMs} millis`)),
+      )
+      .then((result) => {
+        if (Option.isNone(result)) {
+          onTimeout?.();
+          throw new Error(message);
+        }
+        return result.value;
+      })
+      .finally(() => runtime.dispose());
   }
 
   private handleInboundJsonLine(line: string): void {
@@ -408,28 +448,44 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
 
     if (!realSessionId) {
       const newSessRpcId = this.rawRpcIdSeq++;
-      const res = await new Promise<Record<string, unknown>>((resolve, reject) => {
-        this.pendingRpcResolvers.set(newSessRpcId, { resolve, reject });
-        this.writeFrameToChild({
-          jsonrpc: "2.0",
-          id: newSessRpcId,
-          method: "session/new",
-          params: { cwd: this.workspaceDir, mcpServers: [] },
-        });
+      const deferred = Promise.withResolvers<Record<string, unknown>>();
+      this.pendingRpcResolvers.set(newSessRpcId, deferred);
+      this.writeFrameToChild({
+        jsonrpc: "2.0",
+        id: newSessRpcId,
+        method: "session/new",
+        params: { cwd: this.workspaceDir, mcpServers: [] },
       });
+      const res = await this.awaitWithTimeout(
+        deferred.promise,
+        30_000,
+        "ACP session/new timed out",
+        () => {
+          this.pendingRpcResolvers.delete(newSessRpcId);
+        },
+      );
       realSessionId = String(res.sessionId);
       this.writePersistedSession(binding.nativeThreadRef, realSessionId);
       this.loadedSessionsInCurrentProcess.add(realSessionId);
     } else if (!this.loadedSessionsInCurrentProcess.has(realSessionId)) {
       // Restarted after crash/SIGKILL -> invoke real ACP `session/load` through `SessionLoadGate`!
-      await new Promise<void>((resolve) => {
-        this.sessionRestoreWaiter = resolve;
-        this.normalizer.beginRestoreSession({
-          sessionId: realSessionId!,
-          cwd: this.workspaceDir,
-        });
-        this.flushNormalizerOutgoing();
+      const restoreDeferred = Promise.withResolvers<void>();
+      this.sessionRestoreWaiter = restoreDeferred.resolve;
+      this.normalizer.beginRestoreSession({
+        sessionId: realSessionId,
+        cwd: this.workspaceDir,
       });
+      this.flushNormalizerOutgoing();
+      await this.awaitWithTimeout(
+        restoreDeferred.promise,
+        30_000,
+        "ACP session/load timed out",
+        () => {
+          if (this.sessionRestoreWaiter === restoreDeferred.resolve) {
+            this.sessionRestoreWaiter = null;
+          }
+        },
+      );
       this.loadedSessionsInCurrentProcess.add(realSessionId);
     }
 
@@ -559,19 +615,21 @@ export class RealOpenCodeAcpProvider implements ProviderAdapter {
   }
 
   async shutdown(): Promise<void> {
-    if (this.child?.pid !== undefined) {
-      const proc = this.child;
-      const pid = proc.pid!;
+    this.failAllPendingRpcWaiters(new Error("ACP provider shutdown"));
+    const proc = this.child;
+    const pid = proc?.pid;
+    if (proc && pid !== undefined) {
       this.child = null;
       this.initReadyPromise = null;
       killProcessGroup(pid, "SIGKILL");
-      await new Promise<void>((resolve) => {
-        if (proc.exitCode !== null || proc.signalCode !== null) {
-          resolve();
-          return;
-        }
-        proc.once("close", () => resolve());
-      });
+      if (proc.exitCode === null && proc.signalCode === null) {
+        const closed = Promise.withResolvers<void>();
+        const onClose = (): void => closed.resolve();
+        proc.once("close", onClose);
+        await this.awaitWithTimeout(closed.promise, 2_000, "ACP shutdown timed out", () => {
+          proc.off("close", onClose);
+        }).catch(() => {});
+      }
     }
   }
 }

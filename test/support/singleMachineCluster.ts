@@ -215,6 +215,8 @@ function generateLocalTlsMaterial(dir: string): {
     extFile,
   ], { stdio: "ignore" });
 
+  fs.chmodSync(caKey, 0o600);
+  fs.chmodSync(srvKey, 0o600);
   return { caCertFile: caCert, serverCertFile: srvCert, serverKeyFile: srvKey };
 }
 

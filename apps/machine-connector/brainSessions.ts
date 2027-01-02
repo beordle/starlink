@@ -80,6 +80,7 @@ export class BrainSessions {
     const previous = new Map(this.permissions);
     this.permissions.clear();
     for (const { agentId, bindingId, authorityEpoch } of access.bindings) {
+      if (!Number.isSafeInteger(authorityEpoch) || authorityEpoch < 0) continue;
       const floor = Math.max(previous.get(agentId)?.floor ?? 0, authorityEpoch);
       this.permissions.set(agentId, { bindingId, floor });
     }
@@ -92,6 +93,9 @@ export class BrainSessions {
     onEnded: (reason: ProtocolInvariantError) => void,
   ): Promise<BrainConnection> {
     const { agentId } = brain;
+    if (!Number.isSafeInteger(brain.authorityEpoch) || brain.authorityEpoch < 1) {
+      throw denied("Invalid authorityEpoch");
+    }
     const permission = this.permissions.get(agentId);
     if (permission?.bindingId !== brain.bindingId) {
       throw denied("This agent is not assigned to this machine");

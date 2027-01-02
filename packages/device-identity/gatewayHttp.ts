@@ -1,8 +1,10 @@
 /** 宿主机调用网关 HTTP 接口：区分“网关明确拒绝”与“暂时连不上”。 */
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
 import type { Platform } from "@starlink/platform";
+import { readBoundedFetchJson } from "@starlink/platform/httpSecurity";
 
 const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_GATEWAY_RESPONSE_BYTES = 256 * 1024;
 
 export async function gatewayRequest<T>(
   { network, timers }: Platform,
@@ -22,7 +24,7 @@ export async function gatewayRequest<T>(
         redirect: "error",
         signal,
       });
-      return [answered, await answered.json()] as const;
+      return [answered, await readBoundedFetchJson(answered, MAX_GATEWAY_RESPONSE_BYTES)] as const;
     });
   } catch (err) {
     throw new ProtocolInvariantError(

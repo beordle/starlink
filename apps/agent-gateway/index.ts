@@ -432,6 +432,9 @@ export async function startLiveGatewayServer(opts: {
   const southHeartbeatFibers = await runtime.runPromise(
     FiberMap.make<string, void, never>().pipe(Scope.provide(serverScope)),
   );
+  const handshakeFibers = await runtime.runPromise(
+    FiberSet.make<void, never>().pipe(Scope.provide(serverScope)),
+  );
   const northboundConnCountsTx = await runtime.runPromise(TxHashMap.make<string, number>());
   if (redactedMetricsToken) {
     await runtime.runPromise(
@@ -443,6 +446,8 @@ export async function startLiveGatewayServer(opts: {
   }
 
   let closingServer = false;
+  const forkHandshake = (effect: Effect.Effect<void, never>) =>
+    closingServer ? null : runtime.runSync(FiberSet.run(handshakeFibers, effect));
   const retireControlSession = (
     session: RemoteAgentControlSession,
     err: ProtocolInvariantError,
@@ -2274,13 +2279,14 @@ export async function startLiveGatewayServer(opts: {
               `REJECT south_handshake pool=control reason=${reason} source=${sourceAddress(req)}`,
             ),
           onSettled: releaseSlot,
+          fork: forkHandshake,
         });
       });
       return;
     }
 
     if (reqUrl.pathname === "/southbound/machine") {
-      if (podDrain.isDraining) {
+      if (closingServer || podDrain.isDraining) {
         socket.end(
           formatRawHttpResponseHead(503, "Service Unavailable", {
             "Retry-After": "5",
@@ -2308,13 +2314,14 @@ export async function startLiveGatewayServer(opts: {
               `REJECT south_handshake pool=machine reason=${reason} source=${sourceAddress(req)}`,
             ),
           onSettled: releaseSlot,
+          fork: forkHandshake,
         });
       });
       return;
     }
 
     if (reqUrl.pathname === "/southbound/data") {
-      if (podDrain.isDraining) {
+      if (closingServer || podDrain.isDraining) {
         podDrain.registerConnection(`draining_drej_${++nextSouthConnSeq}`, "draining");
         socket.end(
           formatRawHttpResponseHead(503, "Service Unavailable", {
@@ -2344,6 +2351,7 @@ export async function startLiveGatewayServer(opts: {
               `REJECT south_handshake pool=forward reason=${reason} source=${sourceAddress(req)}`,
             ),
           onSettled: releaseSlot,
+          fork: forkHandshake,
         });
       });
       return;

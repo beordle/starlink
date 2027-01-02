@@ -45,6 +45,7 @@ const FORBIDDEN_ENV_NAMES = new Set([
   "ZDOTDIR",
 ]);
 const DEFAULT_STOP_GRACE_MS = 60_000;
+const DEFAULT_START_TIMEOUT_MS = 30_000;
 const KILL_TIMEOUT_MS = 10_000;
 
 export function assertValidLaunchId(launchId: string): void {
@@ -104,6 +105,7 @@ export interface BrainHostOptions {
   readonly localDataLimit: string;
   readonly memoryMaxBytes?: number;
   readonly stopGraceMs?: number;
+  readonly startTimeoutMs?: number;
 }
 
 export interface BrainLaunch {
@@ -140,10 +142,14 @@ export class BrainHost {
     }
     this.opts = opts;
     this.cgroups = new BrainCgroups(opts.cgroupRoot, opts.memoryMaxBytes);
-    // 整台机器重启后 cgroup 都没有了，磁盘上还留着当时的目录。
+    // 整机重启或节点进程异常重启后，清理没有对应 cgroup 的孤儿工作目录与 tmpfs 凭据目录。
     const known = new Set(this.cgroups.list());
-    for (const name of fs.readdirSync(opts.workDir)) {
-      if (!known.has(name)) fs.rmSync(path.join(opts.workDir, name), { recursive: true });
+    for (const rootDir of [opts.workDir, opts.secretsDir]) {
+      for (const name of fs.readdirSync(rootDir)) {
+        if (!known.has(name)) {
+          fs.rmSync(path.join(rootDir, name), { recursive: true, force: true });
+        }
+      }
     }
   }
 
@@ -157,15 +163,22 @@ export class BrainHost {
 
   /**
    * 启动一次。`secrets` 在目录准备好之后才调用，因为启动授权很快过期。
-   * 失败时抛出，这次启动随即成为 `exited`；同一 `launchId` 不能再启动。
+   * 失败时抛出并立即擦除 tmpfs 凭据目录，这次启动随即成为 `exited`；同一 `launchId` 不能再启动。
    */
-  async start(launch: BrainLaunch, secrets: () => Promise<BrainSecrets>): Promise<void> {
+  async start(
+    launch: BrainLaunch,
+    secrets: () => Promise<BrainSecrets>,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const { launchId } = launch;
     assertValidLaunchId(launchId);
     if (!DATA_SESSION.test(launch.dataSession)) {
       throw new Error(`Invalid data session "${launch.dataSession}"`);
     }
     if (!IMAGE_DIGEST.test(launch.imageDigest)) throw new Error("Invalid image digest");
+    if (signal?.aborted) {
+      throw new Error(`${launchId} start aborted before launch`);
+    }
     const image = path.join(this.opts.imagesDir, launch.imageDigest);
 
     this.cgroups.create(launchId);
@@ -173,7 +186,15 @@ export class BrainHost {
     try {
       if (!fs.existsSync(image)) throw new Error(`Image ${launch.imageDigest} is not on this node`);
       const dirs = this.prepareDirectories(launch);
-      await this.run(launch, image, dirs, await secrets());
+      const resolvedSecrets = await secrets();
+      if (signal?.aborted) {
+        throw new Error(`${launchId} start aborted after fetching secrets`);
+      }
+      await this.run(launch, image, dirs, resolvedSecrets, signal);
+    } catch (err) {
+      // 启动失败或被取消时立刻清除 tmpfs 上的明文凭据（engine.env / storage / grant），不等编排方 forget。
+      fs.rmSync(path.join(this.opts.secretsDir, launchId), { recursive: true, force: true });
+      throw err;
     } finally {
       this.starting.delete(launchId);
     }
@@ -246,6 +267,7 @@ export class BrainHost {
     image: string,
     dirs: ReturnType<BrainHost["prepareDirectories"]>,
     secrets: BrainSecrets,
+    signal?: AbortSignal,
   ): Promise<void> {
     const { uid } = dirs;
     const writeSecret = (file: string, text: string): void => {
@@ -311,6 +333,7 @@ export class BrainHost {
       this.opts.gatewayUrl,
     ];
     const log = fs.openSync(this.logFile(launchId), "a", 0o600);
+    const startTimeoutMs = this.opts.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
     try {
       // 先进入 cgroup 并由 setpriv 彻底降权（root 进程不接触任何 engineEnv），降权后再载入并立即删除 engine.env。
       const child = spawn(
@@ -336,11 +359,29 @@ export class BrainHost {
       );
       child.unref();
       await once(child, "spawn");
+      const deadline = performance.now() + startTimeoutMs;
       while (!this.cgroups.isPopulated(launchId)) {
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(`${launchId} ended at once, see ${this.logFile(launchId)}`);
         }
+        if (signal?.aborted || performance.now() >= deadline) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // 进程刚好退出
+          }
+          await this.cgroups.stop(launchId, 0, KILL_TIMEOUT_MS).catch(() => {});
+          throw new Error(
+            signal?.aborted
+              ? `${launchId} start aborted while entering cgroup`
+              : `${launchId} did not enter cgroup within ${startTimeoutMs}ms`,
+          );
+        }
         await sleep(10);
+      }
+      if (signal?.aborted) {
+        await this.cgroups.stop(launchId, 0, KILL_TIMEOUT_MS).catch(() => {});
+        throw new Error(`${launchId} start aborted after entering cgroup`);
       }
     } finally {
       fs.closeSync(log);

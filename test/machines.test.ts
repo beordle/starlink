@@ -349,6 +349,7 @@ test("直连地址的证书不受信任时不送出票据，改走中转；明�
     `req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost -days 1 -keyout ${keyFile} -out ${certFile}`.split(" "),
     { stdio: "ignore" },
   );
+  fs.chmodSync(keyFile!, 0o600);
   const network = track(await openNetwork());
   const machine = await startMachine("box", {
     direct: {

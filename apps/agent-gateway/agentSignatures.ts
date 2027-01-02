@@ -44,11 +44,21 @@ function publicPart(jwk: unknown): AgentPublicJwk {
 export const credentialIdOf = (jwk: AgentPublicJwk): Promise<string> =>
   calculateJwkThumbprint(jwk, "sha256");
 
+const MAX_AGENT_JWS_BYTES = 16 * 1024;
+
+function requireBoundedJws(jws: unknown): string {
+  if (typeof jws !== "string" || jws.length === 0 || Buffer.byteLength(jws, "utf8") > MAX_AGENT_JWS_BYTES) {
+    throw invalidProof();
+  }
+  return jws;
+}
+
 /** `kid`，即签名者声称使用的凭证；验签前不可信。 */
 export function claimedCredentialId(jws: unknown): string {
+  const token = requireBoundedJws(jws);
   try {
-    const { kid } = decodeProtectedHeader(jws as string);
-    if (typeof kid === "string" && kid.length > 0) return kid;
+    const { kid } = decodeProtectedHeader(token);
+    if (typeof kid === "string" && kid.length > 0 && kid.length <= 128) return kid;
   } catch {
     // 统一报告为签名无效。
   }
@@ -59,12 +69,17 @@ export async function verifyAgentJws(
   jws: unknown,
   opts: { readonly type: AgentJwsType; readonly audience: string; readonly publicKey: AgentPublicJwk },
 ): Promise<JWTPayload> {
+  const token = requireBoundedJws(jws);
   try {
-    const key = await importJWK(opts.publicKey, opts.publicKey.kty === "OKP" ? "EdDSA" : "ES256");
-    const { payload } = await jwtVerify(jws as string, key, {
+    const expectedAlg = opts.publicKey.kty === "OKP" ? "EdDSA" : "ES256";
+    if (!AGENT_KEY_ALGORITHMS.includes(expectedAlg)) {
+      throw invalidProof();
+    }
+    const key = await importJWK(opts.publicKey, expectedAlg);
+    const { payload } = await jwtVerify(token, key, {
       typ: opts.type,
       audience: opts.audience,
-      algorithms: [...AGENT_KEY_ALGORITHMS],
+      algorithms: [expectedAlg],
     });
     return payload;
   } catch {
@@ -81,12 +96,13 @@ export async function verifySelfSignedJws(
   readonly publicKeyJwk: AgentPublicJwk;
   readonly credentialId: string;
 }> {
+  const token = requireBoundedJws(jws);
   let publicKeyJwk: AgentPublicJwk;
   try {
-    publicKeyJwk = publicPart(decodeProtectedHeader(jws as string).jwk);
+    publicKeyJwk = publicPart(decodeProtectedHeader(token).jwk);
   } catch {
     throw invalidProof();
   }
-  const payload = await verifyAgentJws(jws, { ...opts, publicKey: publicKeyJwk });
+  const payload = await verifyAgentJws(token, { ...opts, publicKey: publicKeyJwk });
   return { payload, publicKeyJwk, credentialId: await credentialIdOf(publicKeyJwk) };
 }

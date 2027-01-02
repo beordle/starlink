@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 
 import type { AmgMobileWebSdk } from "@starlink/gateway-contracts";
 import { Network, platformLive, type PlatformLayer } from "@starlink/platform";
+import { readBoundedFetchJson } from "@starlink/platform/httpSecurity";
 
 import {
   AmgClientService,
@@ -28,6 +29,8 @@ import {
   type OpenClientSqlite,
   type SqliteDatabase,
 } from "./core.ts";
+
+const MAX_CLIENT_HTTP_RESPONSE_BYTES = 256 * 1024;
 
 export const openNodeSqlite: OpenClientSqlite = ({ dbDir, scopeName }) => {
   if (dbDir) {
@@ -67,7 +70,7 @@ export const nodeClientHttpLayer: Layer.Layer<ClientHttp, never, Network> = Laye
         return {
           ok: res.ok,
           status: res.status,
-          json: () => res.json(),
+          json: () => readBoundedFetchJson(res, MAX_CLIENT_HTTP_RESPONSE_BYTES),
         };
       },
     }),

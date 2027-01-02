@@ -13,8 +13,10 @@ import * as Layer from "effect/Layer";
 import { endSessionToken } from "@starlink/cloudfs-metadata/sessionToken";
 import type { BrainStorage } from "@starlink/gateway-contracts";
 import { Network } from "@starlink/platform";
+import { readBoundedFetchText } from "@starlink/platform/httpSecurity";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_OBJECT_STORAGE_RESPONSE_BYTES = 4 * 1024 * 1024;
 /** 空正文的 SHA-256；部分兼容 S3 的服务不接受不签正文。 */
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const PLAIN_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
@@ -47,7 +49,11 @@ export const brainDataLayer = ({
       const request = (send: (signal: AbortSignal) => Promise<Response>) =>
         Effect.tryPromise(async (signal) => {
           const res = await send(signal);
-          return { ok: res.ok, status: res.status, text: await res.text() };
+          return {
+            ok: res.ok,
+            status: res.status,
+            text: await readBoundedFetchText(res, MAX_OBJECT_STORAGE_RESPONSE_BYTES),
+          };
         }).pipe(
           Effect.timeout(REQUEST_TIMEOUT_MS),
           Effect.catch((err) => fail(String(err.cause ?? err.message))),
