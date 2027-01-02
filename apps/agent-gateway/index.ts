@@ -25,14 +25,17 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
+import * as PartitionedSemaphore from "effect/PartitionedSemaphore";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as TxHashMap from "effect/TxHashMap";
 
 import {
   AGENT_JWS_TYPE,
@@ -80,11 +83,18 @@ import {
 import type { TunnelConnection } from "@starlink/tunnel-forward/transport";
 import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/machine-link";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import { makeStarlinkLoggerLayer } from "@starlink/platform/config";
 import {
-  authorizeMetricsRequest,
+  HttpRouter,
+  acquireEffectHttpServer,
+  jsonHttpResponse,
+  makeMetricsHttpHandler,
+  routerToHttpApp,
+} from "@starlink/platform/effectHttp";
+import {
   formatRawHttpResponseHead,
   parseRequestUrl,
-  readBoundedBody,
+  readBoundedBodyEffect,
 } from "@starlink/platform/httpSecurity";
 import {
   gatewayActiveNorthSessions,
@@ -96,12 +106,15 @@ import {
   incrementCounter,
   makeInMemorySpanRecorder,
   recordHistogram,
-  renderPrometheusMetricsEffect,
   setGauge,
-  snapshotMetricsEffect,
   type InMemorySpanRecorder,
 } from "@starlink/platform/observability";
 import { pollSchedule } from "@starlink/platform/schedules";
+import {
+  makeOptionalSecret,
+  wipeSecret,
+  type SecretString,
+} from "@starlink/platform/secrets";
 import {
   decodeNorthboundRpcRequest,
   decodeSouthboundControlHostToGatewayFrame,
@@ -241,8 +254,8 @@ export async function startLiveGatewayServer(opts: {
   readonly publicUrl?: string;
   /** 仅当前面有可信代理时开启：以它追加的最后一项 `X-Forwarded-For` 作为来源地址。 */
   readonly trustForwardedFor?: boolean;
-  /** `/metrics` 的独立访问令牌；启用 `trustForwardedFor` 后必须配置才开放 `/metrics`。 */
-  readonly metricsToken?: string;
+  /** `/metrics` 的独立访问令牌（支持 `Redacted<string>`）；启用 `trustForwardedFor` 后必须配置才开放 `/metrics`。 */
+  readonly metricsToken?: string | SecretString;
   readonly cellRoutingChar?: string;
   readonly credentialRecheckMs?: number;
   /** 云端编排方的身份验证；未配置时不提供启动接口。 */
@@ -283,8 +296,15 @@ export async function startLiveGatewayServer(opts: {
 }): Promise<LiveGatewayServerHandle> {
   const platform = opts.platform ?? platformLive;
   const spanRecorder = makeInMemorySpanRecorder();
-  const runtime = ManagedRuntime.make(Layer.provideMerge(spanRecorder.layer)(platform));
-  const { timers, network, random } = await runtime.runPromise(openPlatform);
+  const redactedMetricsToken = makeOptionalSecret(opts.metricsToken, "metricsToken");
+  const runtime = ManagedRuntime.make(
+    Layer.mergeAll(
+      platform,
+      spanRecorder.layer,
+      makeStarlinkLoggerLayer({ mode: "silent" }),
+    ),
+  );
+  const { timers, random } = await runtime.runPromise(openPlatform);
   const cloudStatePubSub = Effect.runSync(PubSub.sliding<string>(256));
   const notifyCloudState = (reason: string): void => {
     PubSub.publishUnsafe(cloudStatePubSub, reason);
@@ -402,11 +422,24 @@ export async function startLiveGatewayServer(opts: {
   const drainCutoffFiber = await runtime.runPromise(
     FiberHandle.make<void, never>().pipe(Scope.provide(serverScope)),
   );
+  const southHeartbeatFibers = await runtime.runPromise(
+    FiberMap.make<string, void, never>().pipe(Scope.provide(serverScope)),
+  );
+  const northboundConnCountsTx = await runtime.runPromise(TxHashMap.make<string, number>());
+  if (redactedMetricsToken) {
+    await runtime.runPromise(
+      Scope.addFinalizer(
+        serverScope,
+        Effect.sync(() => wipeSecret(redactedMetricsToken)),
+      ),
+    );
+  }
 
   const retireControlSession = (
     session: RemoteAgentControlSession,
     err: ProtocolInvariantError,
   ): void => {
+    void runtime.runFork(FiberMap.remove(southHeartbeatFibers, session.agentId));
     void runtime.runFork(Scope.close(session.scope, Exit.void));
     session.handle.active = false;
     failPendingRpcs(session, err);
@@ -622,6 +655,10 @@ export async function startLiveGatewayServer(opts: {
   });
   const maxNorthboundInFlightRpcs =
     opts.maxNorthboundInFlightRpcs ?? DEFAULT_MAX_NORTHBOUND_INFLIGHT_RPCS;
+  // 按账号分区的公平信号量：高负载租户无法饿死其他租户的北向 RPC 调度。
+  const northboundRpcGate = PartitionedSemaphore.makeUnsafe<string>({
+    permits: Math.max(maxNorthboundInFlightRpcs * 8, 64),
+  });
   const northboundRpcTimeoutMs =
     opts.northboundRpcTimeoutMs ?? DEFAULT_NORTHBOUND_RPC_TIMEOUT_MS;
   const maxNorthboundConnectionsPerAccount =
@@ -856,10 +893,13 @@ export async function startLiveGatewayServer(opts: {
       req.destroy();
       return;
     }
-    void readBoundedBody(req, {
-      maxBytes: PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES,
-      timeoutMs: WS_TICKET_BODY_TIMEOUT_MS,
-    })
+    void runtime
+      .runPromise(
+        readBoundedBodyEffect(req, {
+          maxBytes: PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES,
+          timeoutMs: WS_TICKET_BODY_TIMEOUT_MS,
+        }),
+      )
       .then((rawBody) => {
         if (res.destroyed) return;
         const parsedRes = safeParseJsonText(rawBody, PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES);
@@ -970,93 +1010,52 @@ export async function startLiveGatewayServer(opts: {
     audit: (line) => securityGate.recordAudit(line),
   });
 
-  const httpServer = http.createServer(HTTP_SERVER_OPTIONS, (req, res) => {
-    const reqUrl = parseRequestUrl(req.url, "http://127.0.0.1");
-    if (!reqUrl) {
-      res.writeHead(400, { "Content-Type": "application/json", Connection: "close" });
-      res.end(JSON.stringify({ code: "INVALID_REQUEST", message: "Malformed request URL", retryable: false }));
-      return;
-    }
-    if (req.method === "GET" && reqUrl.pathname === "/healthz") {
-      if (podDrain.isDraining) {
-        res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "5" });
-        res.end(JSON.stringify({ ok: false, draining: true, nowMs: timers.now() }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, draining: false, nowMs: timers.now() }));
-      return;
-    }
+  const gatewayHttpRouter = await runtime.runPromise(
+    Effect.gen(function* () {
+      const router = yield* HttpRouter.make;
+      yield* router.add("GET", "/healthz", () =>
+        Effect.sync(() =>
+          podDrain.isDraining
+            ? jsonHttpResponse(
+                { ok: false, draining: true, nowMs: timers.now() },
+                { status: 503, headers: { "retry-after": "5" } },
+              )
+            : jsonHttpResponse({ ok: true, draining: false, nowMs: timers.now() }),
+        ),
+      );
+      yield* router.add(
+        "GET",
+        "/metrics",
+        makeMetricsHttpHandler({
+          spanRecorder,
+          nowMs: () => timers.now(),
+          ...(redactedMetricsToken !== undefined ? { metricsToken: redactedMetricsToken } : {}),
+          ...(opts.trustForwardedFor !== undefined
+            ? { trustForwardedFor: opts.trustForwardedFor }
+            : {}),
+        }),
+      );
+      return router;
+    }),
+  );
 
-    if (req.method === "GET" && reqUrl.pathname === "/metrics") {
-      const gate = authorizeMetricsRequest(req, {
-        metricsToken: opts.metricsToken,
-        trustForwardedFor: opts.trustForwardedFor,
-      });
-      if (!gate.allowed) {
-        res.writeHead(gate.status, {
-          "Content-Type": "application/json",
-          "Cache-Control": "no-store",
-          ...(gate.status === 401 ? { "WWW-Authenticate": "Bearer" } : {}),
-        });
-        res.end(JSON.stringify({ code: gate.reason, message: gate.reason, retryable: false }));
-        return;
-      }
-      const wantsJson =
-        reqUrl.searchParams.get("format") === "json" ||
-        String(req.headers.accept ?? "").includes("application/json");
-      if (wantsJson) {
-        void runtime
-          .runPromise(snapshotMetricsEffect())
-          .then((metrics) => {
-            if (res.destroyed) return;
-            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-            res.end(JSON.stringify({ metrics, spans: spanRecorder.snapshot(), nowMs: timers.now() }));
-          })
-          .catch(() => {
-            if (!res.destroyed && !res.headersSent) {
-              res.writeHead(500, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ error: "METRICS_UNAVAILABLE" }));
-            }
-          });
-      } else {
-        void runtime
-          .runPromise(renderPrometheusMetricsEffect())
-          .then((text) => {
-            if (res.destroyed) return;
-            res.writeHead(200, {
-              "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
-              "Cache-Control": "no-store",
-            });
-            res.end(text);
-          })
-          .catch(() => {
-            if (!res.destroyed && !res.headersSent) {
-              res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-              res.end("# metrics unavailable\n");
-            }
-          });
-      }
-      return;
-    }
-
+  const gatewayRawIntercept = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    reqUrl: URL,
+  ): boolean => {
     if (reqUrl.pathname.startsWith("/a/")) {
       withPrincipal(req, res, "agent.endpoint", (principal) =>
         proxyEndpointRequest(req, res, reqUrl, principal.accountId),
       );
-      return;
+      return true;
     }
-
     if (req.method === "POST" && reqUrl.pathname === "/v1/ws-tickets") {
       withPrincipal(req, res, null, (principal) => issueTicketFor(req, res, principal));
-      return;
+      return true;
     }
-
-    if (agentApi(req, res, reqUrl.pathname)) return;
-
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Not Found" }));
-  });
+    return agentApi(req, res, reqUrl.pathname);
+  };
 
   /** 同一凭证的旧进程若仍在运行，则保留旧连接；没有应答才由新进程接管。 */
   const assertNoOtherProcessRunning = async (identity: SouthIdentity): Promise<void> => {
@@ -1225,7 +1224,9 @@ export async function startLiveGatewayServer(opts: {
 
     if (southHeartbeatIntervalMs > 0) {
       runtime.runFork(
-        Effect.forkIn(
+        FiberMap.run(
+          southHeartbeatFibers,
+          agentId,
           Effect.forever(
             Effect.andThen(
               Effect.sleep(`${southHeartbeatIntervalMs} millis`),
@@ -1256,7 +1257,6 @@ export async function startLiveGatewayServer(opts: {
               }),
             ),
           ),
-          sessionScope,
         ),
       );
     }
@@ -1630,7 +1630,7 @@ export async function startLiveGatewayServer(opts: {
     );
   };
 
-  httpServer.on("upgrade", (req, socket, head) => {
+  const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer): void => {
     // Node.js 触发 upgrade 后会摘除 httpServer 内置的 socket 错误监听；必须立即兜底防止摘流/拒连窗口 ECONNRESET 崩进程。
     socket.on("error", () => {});
     const reqUrl = parseRequestUrl(req.url, "http://127.0.0.1");
@@ -1721,6 +1721,18 @@ export async function startLiveGatewayServer(opts: {
           northboundSocketsByAccount.set(session.accountId, accSet);
         }
         accSet.add(ws);
+        runtime.runFork(
+          Effect.tx(
+            Effect.gen(function* () {
+              const cur = yield* TxHashMap.get(northboundConnCountsTx, session.accountId);
+              yield* TxHashMap.set(
+                northboundConnCountsTx,
+                session.accountId,
+                Option.isSome(cur) ? cur.value + 1 : 1,
+              );
+            }),
+          ),
+        );
         runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
         const clientOutputRelay = new BoundedOutputRelay<OutputStreamFrame>({
           clock: timers.clock,
@@ -1774,6 +1786,18 @@ export async function startLiveGatewayServer(opts: {
           if (accSet && accSet.size === 0) {
             northboundSocketsByAccount.delete(session.accountId);
           }
+          runtime.runFork(
+            Effect.tx(
+              Effect.gen(function* () {
+                const cur = yield* TxHashMap.get(northboundConnCountsTx, session.accountId);
+                if (Option.isSome(cur) && cur.value > 1) {
+                  yield* TxHashMap.set(northboundConnCountsTx, session.accountId, cur.value - 1);
+                } else {
+                  yield* TxHashMap.remove(northboundConnCountsTx, session.accountId);
+                }
+              }),
+            ),
+          );
           clientOutputRelay.close();
           runtime.runFork(Scope.close(connScope, Exit.void));
           runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
@@ -2051,7 +2075,9 @@ export async function startLiveGatewayServer(opts: {
           const spanName = msg.method === "command.submit" ? "rpc.submit" : `rpc.${msg.method}`;
           const instrumentedReq = Effect.gen(function* () {
             yield* incrementCounter(gatewayRpcRequestsTotal);
-            return yield* rpcSlots.withPermits(1)(handleReq);
+            return yield* northboundRpcGate.withPermit(session.accountId)(
+              rpcSlots.withPermits(1)(handleReq),
+            );
           }).pipe(
             Effect.tapError(() => incrementCounter(gatewayRpcErrorsTotal)),
             Effect.ensuring(
@@ -2240,9 +2266,23 @@ export async function startLiveGatewayServer(opts: {
     }
 
     socket.destroy();
-  });
+  };
 
-  const port = await network.listen(httpServer, { host: "127.0.0.1", port: opts.port ?? 0 });
+  const { port } = await runtime.runPromise(
+    acquireEffectHttpServer({
+      host: "127.0.0.1",
+      port: opts.port ?? 0,
+      serverOptions: HTTP_SERVER_OPTIONS,
+      app: routerToHttpApp(gatewayHttpRouter, { error: "Not Found" }),
+      rawIntercept: gatewayRawIntercept,
+      onUpgrade: handleUpgrade,
+      malformedUrlBody: {
+        code: "INVALID_REQUEST",
+        message: "Malformed request URL",
+        retryable: false,
+      },
+    }).pipe(Scope.provide(serverScope)),
+  );
 
   audience = gatewayAudience(opts.publicUrl ?? `http://127.0.0.1:${port}`);
 
@@ -2322,7 +2362,6 @@ export async function startLiveGatewayServer(opts: {
       runtime.runPromise(callRemoteHostRpc(agentId, accountId, method, params)),
     close: async () => {
       stopping.abort();
-      await runtime.runPromise(Scope.close(serverScope, Exit.void));
       for (const pool of forwardPoolsByAgent.values()) {
         await runtime.runPromise(pool.shutdown()).catch(() => {});
       }
@@ -2333,7 +2372,7 @@ export async function startLiveGatewayServer(opts: {
       for (const ws of wssSouthControl.clients) ws.terminate();
       for (const ws of wssSouthData.clients) ws.terminate();
       for (const ws of wssSouthMachine.clients) ws.terminate();
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await runtime.runPromise(Scope.close(serverScope, Exit.void));
       await runtime.dispose();
       try {
         db.close();

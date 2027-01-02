@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import { capUtf8Tail, utf8ByteLength } from "@starlink/gateway-contracts";
 
@@ -101,26 +102,29 @@ export class BoundedOutputRelay<T extends OutputStreamPayload> {
     this.drainPollMs = Math.max(1, opts.drainPollMs ?? 15);
     this.wake = Effect.runSync(Queue.sliding<boolean>(1));
 
-    const drainLoop = Effect.gen({ self: this }, function* () {
-      while (!this.closed) {
-        const cont = yield* Queue.take(this.wake);
-        if (!cont || this.closed) break;
-        while (!this.closed && this.pending.size > 0) {
-          if (!this.isReady() || this.bufferedAmount() > this.lowWaterBytes) {
-            yield* Effect.sleep(`${this.drainPollMs} millis`);
-            continue;
-          }
-          const flushed = this.flushOne();
-          if (!flushed) break;
-          // 单次发送后若已触及高水位，等下一拍继续排空，让出事件循环。
-          if (this.pending.size > 0 && this.bufferedAmount() >= this.highWaterBytes) {
-            yield* Effect.sleep(`${this.drainPollMs} millis`);
-          }
+    const drainPending: Effect.Effect<void> = Effect.gen({ self: this }, function* () {
+      while (!this.closed && this.pending.size > 0) {
+        if (!this.isReady() || this.bufferedAmount() > this.lowWaterBytes) {
+          yield* Effect.sleep(`${this.drainPollMs} millis`);
+          continue;
+        }
+        const flushed = this.flushOne();
+        if (!flushed) break;
+        // 单次发送后若已触及高水位，等下一拍继续排空，让出事件循环。
+        if (this.pending.size > 0 && this.bufferedAmount() >= this.highWaterBytes) {
+          yield* Effect.sleep(`${this.drainPollMs} millis`);
         }
       }
-    }).pipe(Effect.provideService(Clock.Clock, this.clock));
+    });
 
-    Effect.runSync(Effect.forkIn(drainLoop, this.scope));
+    // 拉模型 Effect Stream 排空管线：空闲时挂起在 Queue 上零轮询，关闭或收到终止信号即自动收束。
+    const drainStream = Stream.fromQueue(this.wake).pipe(
+      Stream.takeWhile((cont) => cont && !this.closed),
+      Stream.runForEach(() => drainPending),
+      Effect.provideService(Clock.Clock, this.clock),
+    );
+
+    Effect.runSync(Effect.forkIn(drainStream, this.scope));
   }
 
   get stats(): OutputRelayStats {

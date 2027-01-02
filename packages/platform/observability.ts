@@ -16,6 +16,8 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Tracer from "effect/Tracer";
 
+import { sanitizeTelemetryValue } from "./secrets.ts";
+
 // ------------------------------------------------------------------ 1. 统一指标定义
 
 export const gatewayRpcRequestsTotal = Metric.counter("starlink_gateway_rpc_requests_total", {
@@ -239,7 +241,7 @@ export function makeInMemorySpanRecorder(maxSpans = DEFAULT_MAX_SPANS): InMemory
           });
         },
         attribute(key, value) {
-          attributes.set(key, value);
+          attributes.set(key, sanitizeTelemetryValue(key, value));
         },
         event(name, startTime) {
           events.push({ name, startTimeNs: startTime.toString() });

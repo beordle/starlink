@@ -3,8 +3,15 @@
  *
  * 大脑是否需要运行由网关判断，编排方只读；大脑是否在运行由节点上报。编排方停机不影响运行中的大脑，
  * 也不影响消息收发，只是这段时间里没有大脑被唤醒或休眠。同一时间只能运行一个编排方进程。
+ *
+ * 全链路采用 Effect v4 原生原语：
+ * - `@starlink/platform/effectHttp`（`HttpRouter` + `NodeHttpServer.makeHandler` + 断连自动中断）；
+ * - `Effect.retry` / `Effect.repeat` + `Schedule` 声明式驱动网关长轮询退避与周期计划；
+ * - `effect/RcMap` + `Semaphore` 按 Agent 串行化启动授权签发；
+ * - `effect/TxRef` 原子维护最新网关快照；
+ * - `effect/Redacted` 保护 `nodeSecret`、`metadataSecret` 与 `metricsToken`，退出 `Scope` 自动擦除；
+ * - `Effect.catchTags` 穷举映射领域错误（`AuthError` / `RateLimitError` / `ValidationError` / `MailboxError` / `ControlPlaneError`）。
  */
-import * as http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 
 import * as Cause from "effect/Cause";
@@ -12,14 +19,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
-import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
-import * as Option from "effect/Option";
 import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as TxRef from "effect/TxRef";
 
 import {
   authHttpStatus,
@@ -37,25 +43,45 @@ import {
   type NodeSyncResponse,
 } from "@starlink/gateway-contracts";
 import { Network, openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import { makeStarlinkLoggerLayer } from "@starlink/platform/config";
 import {
-  authorizeMetricsRequest,
-  parseRequestUrl,
-  readBoundedBody,
-} from "@starlink/platform/httpSecurity";
+  AuthError,
+  ControlPlaneError,
+  MailboxError,
+  RateLimitError,
+  ValidationError,
+  fromProtocolInvariantError,
+  type StarlinkDomainError,
+} from "@starlink/platform/domainErrors";
+import {
+  HttpRouter,
+  acquireEffectHttpServer,
+  jsonHttpResponse,
+  makeMetricsHttpHandler,
+  readEffectJsonBody,
+  routerToHttpApp,
+  type HttpServerRequest,
+  type HttpServerResponse,
+} from "@starlink/platform/effectHttp";
 import {
   incrementCounter,
   makeInMemorySpanRecorder,
   orchestratorReconcileTotal,
-  renderPrometheusMetricsEffect,
-  snapshotMetricsEffect,
   type InMemorySpanRecorder,
 } from "@starlink/platform/observability";
 import {
   exponentialBackoffSchedule,
-  makeBackoffStepper,
   pollSchedule,
+  repeatWithSchedule,
+  retryWithSchedule,
 } from "@starlink/platform/schedules";
-import { safeParseJsonText } from "@starlink/platform/wireSchemas";
+import {
+  makeOptionalSecret,
+  makeSecret,
+  unwrapSecret,
+  wipeSecret,
+  type SecretString,
+} from "@starlink/platform/secrets";
 
 import { BrainData, brainDataLayer } from "./brainData.ts";
 import { GatewayClient } from "./gatewayClient.ts";
@@ -80,13 +106,13 @@ export interface OrchestratorOptions {
   readonly dbPath: string;
   readonly gateway: Layer.Layer<GatewayClient, never, Network>;
   readonly clientAuthenticator: ClientAuthenticator;
-  /** 签发节点令牌，至少 32 字节。 */
-  readonly nodeSecret: string;
+  /** 签发节点令牌，至少 32 字节（支持 `Redacted<string>`）。 */
+  readonly nodeSecret: string | SecretString;
   /** 新启动的大脑使用的镜像；运行中的不受影响，下次唤醒时才换。 */
   readonly imageDigest: string;
   readonly storage: import("@starlink/gateway-contracts").BrainStorage & {
-    /** 与 `cloudfs-metadata` 共用。 */
-    readonly metadataSecret: string;
+    /** 与 `cloudfs-metadata` 共用（支持 `Redacted<string>`）。 */
+    readonly metadataSecret: string | SecretString;
   };
   readonly engineEnv: Readonly<Record<string, string>>;
   /** 无事可做多久之后休眠。 */
@@ -95,7 +121,7 @@ export interface OrchestratorOptions {
   readonly dataRetentionMs?: number;
   /** 单账号最多同时拥有的云端 Agent 数（默认 32），防耗尽全节点池容量。 */
   readonly maxCloudAgentsPerAccount?: number;
-  readonly metricsToken?: string;
+  readonly metricsToken?: string | SecretString;
   readonly trustForwardedFor?: boolean;
   readonly host?: string;
   readonly port?: number;
@@ -118,10 +144,7 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   GATEWAY_UNAVAILABLE: 503,
 };
 
-const refuse = (code: string, message: string, retryable = false): ProtocolInvariantError =>
-  new ProtocolInvariantError(code, message, retryable);
 const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const invalidRequest = (): ProtocolInvariantError => refuse("INVALID_REQUEST", "Request body is invalid");
 
 const SafeInt = Schema.Number.check(Schema.makeFilter((n) => Number.isSafeInteger(n)));
 const NonNegativeSafeInt = SafeInt.check(Schema.isGreaterThanOrEqualTo(0));
@@ -142,35 +165,41 @@ const CreateCloudAgentRequestSchema = Schema.Struct({
   displayName: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
 });
 
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
-  const rawText = await readBoundedBody(req, {
-    maxBytes: MAX_BODY_BYTES,
-    timeoutMs: BODY_TIMEOUT_MS,
-  });
-  const parsed = safeParseJsonText(rawText, MAX_BODY_BYTES);
-  if (!parsed.ok) {
-    if (parsed.code === "FRAME_TOO_LARGE") {
-      throw refuse("REQUEST_BODY_TOO_LARGE", "Request body too large");
+function toOrchestratorDomainError(err: unknown): StarlinkDomainError {
+  if (err instanceof ProtocolInvariantError) {
+    if (err.code === "CLOUD_AGENT_QUOTA_EXCEEDED") {
+      return new RateLimitError({ code: err.code, message: err.message, retryable: err.retryable });
     }
-    throw invalidRequest();
+    if (err.code === "NODE_TERM_STALE" || err.code === "LAUNCH_NOT_WANTED") {
+      return new MailboxError({ code: err.code, message: err.message, retryable: err.retryable });
+    }
+    if (
+      err.code === "UNAUTHENTICATED" ||
+      err.code === "INSUFFICIENT_SCOPE" ||
+      err.code === "AUTH_EXPIRED" ||
+      err.code === "AUTH_FORBIDDEN" ||
+      err.code === "AUTH_KEYS_UNAVAILABLE"
+    ) {
+      return new AuthError({ code: err.code, message: err.message, retryable: err.retryable });
+    }
+    return fromProtocolInvariantError(err);
   }
-  return parsed.value;
-}
-
-const readBody = (req: http.IncomingMessage): Effect.Effect<unknown, ProtocolInvariantError> =>
-  Effect.tryPromise({
-    try: () => readJsonBody(req),
-    catch: (err) => (err instanceof ProtocolInvariantError ? err : invalidRequest()),
+  return new ControlPlaneError({
+    code: "ORCHESTRATOR_UNAVAILABLE",
+    message: "Try again later",
+    retryable: true,
   });
-
-function decodeSchemaOrThrow<T>(raw: unknown, schema: Schema.Top): T {
-  const decoded = Schema.decodeUnknownOption(schema as Schema.Decoder<T, never>)(raw);
-  if (Option.isNone(decoded)) throw invalidRequest();
-  return decoded.value;
 }
 
-function parseSync(body: unknown): NodeSyncRequest {
-  return decodeSchemaOrThrow<NodeSyncRequest>(body, NodeSyncRequestSchema);
+function statusForOrchestratorError(err: StarlinkDomainError): number {
+  const authStatus = authHttpStatus(new ProtocolInvariantError(err.code, err.message, err.retryable));
+  if (authStatus !== null) return authStatus;
+  if (HTTP_STATUS[err.code] !== undefined) return HTTP_STATUS[err.code]!;
+  if (err._tag === "RateLimitError") return 429;
+  if (err._tag === "AuthError") return 401;
+  if (err._tag === "MailboxError") return 409;
+  if (err._tag === "ValidationError") return 400;
+  return err.retryable ? 503 : 400;
 }
 
 /** 节点是否有事要做：实际与应有不一致，而且它还没有着手处理。 */
@@ -186,28 +215,48 @@ function needsAction(request: NodeSyncRequest, { brains }: NodeSyncResponse): bo
 }
 
 /** 随 `Scope` 运行；关闭后不再接受请求，已向网关要到的授权会先记下来。 */
-const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanRecorder) =>
+const makeOrchestrator = (
+  opts: OrchestratorOptions,
+  spanRecorder: InMemorySpanRecorder,
+  redactedNodeSecret: SecretString,
+  redactedMetadataSecret: SecretString,
+  redactedMetricsToken: SecretString | undefined,
+) =>
   Effect.gen(function* () {
     const gateway = yield* GatewayClient;
     const brainData = yield* BrainData;
-    const { timers, network } = yield* openPlatform;
+    const { timers } = yield* openPlatform;
     const idleMs = opts.idleMs ?? DEFAULT_IDLE_MS;
     const dataRetentionMs = opts.dataRetentionMs ?? DEFAULT_DATA_RETENTION_MS;
     const notice = (code: string, err: unknown): void => opts.onNotice?.({ code, message: describe(err) });
+
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        wipeSecret(redactedNodeSecret);
+        wipeSecret(redactedMetadataSecret);
+        if (redactedMetricsToken) wipeSecret(redactedMetricsToken);
+      }),
+    );
+
     const db = yield* Effect.acquireRelease(
       Effect.sync(() => new DatabaseSync(opts.dbPath)),
       (it) => Effect.sync(() => it.close()),
     );
     const store = new LaunchStore(db, timers.monotonic());
 
-    // -------------------------------------------------------------- 计划
+    // -------------------------------------------------------------- 计划（TxRef 原子快照 + 声明式 Schedule）
 
     /** 从网关读到的最近一次状态，以及网关时钟减去本机单调时钟之差（免疫本机 NTP 墙钟跳变）。 */
-    let latest: { readonly states: CloudAgentStates; readonly clockOffsetMs: number } | null = null;
+    const latestRef = yield* TxRef.make<{
+      readonly states: CloudAgentStates;
+      readonly clockOffsetMs: number;
+    } | null>(null);
     /** 应有列表下一次变化时完成。 */
     let changed = Deferred.makeUnsafe<void>();
 
-    const demands = (): Map<string, BrainDemand> => {
+    const computeDemands = (
+      latest: { readonly states: CloudAgentStates; readonly clockOffsetMs: number } | null,
+    ): Map<string, BrainDemand> => {
       const gatewayNowMs = timers.monotonic() + (latest?.clockOffsetMs ?? 0);
       return new Map(
         (latest?.states.agents ?? []).map((agent) => [
@@ -223,15 +272,12 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
       );
     };
 
-    const gatewayRetryBackoff = yield* makeBackoffStepper(
-      exponentialBackoffSchedule({ baseMs: 250, maxMs: GATEWAY_RETRY_MS }),
-    );
-
     const plan = Effect.gen(function* () {
       yield* incrementCounter(orchestratorReconcileTotal);
+      const latest = yield* TxRef.get(latestRef);
       const nowMs = timers.monotonic();
       try {
-        if (!store.plan({ demands: demands(), imageDigest: opts.imageDigest, nowMs })) return;
+        if (!store.plan({ demands: computeDemands(latest), imageDigest: opts.imageDigest, nowMs })) return;
       } catch (err) {
         notice("PLAN_FAILED", err); // 数据库暂时不可写，下一次再算。
         return;
@@ -266,29 +312,44 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
       );
 
     const erasing = yield* FiberHandle.make();
-    /** 擦除进行期间若网关推送了更新状态，记录下来以便当前轮次结束后继续处理。 */
-    let pendingEraseStates: CloudAgentStates | null = null;
+    const pendingEraseRef = yield* TxRef.make<CloudAgentStates | null>(null);
     const drainErase: Effect.Effect<void> = Effect.gen(function* () {
-      while (pendingEraseStates !== null) {
-        const nextStates = pendingEraseStates;
-        pendingEraseStates = null;
+      for (;;) {
+        const nextStates = yield* TxRef.modify(pendingEraseRef, (cur) => [cur, null]);
+        if (nextStates === null) break;
         yield* eraseExpired(nextStates);
       }
     });
-    const readGateway = Effect.gen(function* () {
-      const states = yield* gateway.states(latest?.states.version ?? null);
-      yield* gatewayRetryBackoff.reset;
-      latest = { states, clockOffsetMs: states.serverNowMs - timers.monotonic() };
+
+    const readGatewayOnce = Effect.gen(function* () {
+      const currentLatest = yield* TxRef.get(latestRef);
+      const states = yield* gateway.states(currentLatest?.states.version ?? null);
+      yield* Effect.tx(
+        Effect.gen(function* () {
+          yield* TxRef.set(latestRef, {
+            states,
+            clockOffsetMs: states.serverNowMs - timers.monotonic(),
+          });
+          yield* TxRef.set(pendingEraseRef, states);
+        }),
+      );
       yield* plan;
-      pendingEraseStates = states;
       yield* FiberHandle.run(erasing, drainErase, { onlyIfMissing: true });
     }).pipe(
-      Effect.catchCause((cause) =>
-        Effect.gen(function* () {
-          notice("GATEWAY_UNAVAILABLE", Cause.squash(cause));
-          const delayMs = yield* gatewayRetryBackoff.nextDelayMs;
-          yield* Effect.sleep(`${delayMs} millis`);
+      Effect.tapCause((cause) =>
+        Effect.sync(() => {
+          if (!Cause.hasInterruptsOnly(cause)) {
+            notice("GATEWAY_UNAVAILABLE", Cause.squash(cause));
+          }
         }),
+      ),
+    );
+
+    // 使用声明式 Effect.retry + Schedule 替代手写退避步进器与 Effect.sleep 循环。
+    const readGatewayLoop = Effect.forever(
+      retryWithSchedule(
+        readGatewayOnce,
+        exponentialBackoffSchedule({ baseMs: 250, maxMs: GATEWAY_RETRY_MS }),
       ),
     );
 
@@ -313,185 +374,277 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
 
     /** 同一台 Agent 的授权依次签发：网关只认最后一份，后来的启动不能被先前那次的请求覆盖。 */
     const granting = yield* RcMap.make({ lookup: (_agentId: string) => Semaphore.make(1) });
-    const secretsFor = (nodeId: string, launchId: string) =>
+    const secretsFor = (nodeId: string, launchId: string): Effect.Effect<BrainSecrets, StarlinkDomainError> =>
       Effect.gen(function* () {
-        const { agentId } = store.launchRequest(nodeId, launchId);
+        const { agentId } = yield* Effect.try({
+          try: () => store.launchRequest(nodeId, launchId),
+          catch: toOrchestratorDomainError,
+        });
         const turn = yield* RcMap.get(granting, agentId);
         // 网关签发了就必须记下，所以这两步不能从中间打断。
         const { launchGrant } = yield* Effect.gen(function* () {
-          const { request } = store.launchRequest(nodeId, launchId);
-          const created = yield* gateway.createLaunch(agentId, request);
+          const { request } = yield* Effect.try({
+            try: () => store.launchRequest(nodeId, launchId),
+            catch: toOrchestratorDomainError,
+          });
+          const created = yield* gateway
+            .createLaunch(agentId, request)
+            .pipe(Effect.mapError(toOrchestratorDomainError));
           store.markGranted(nodeId, launchId);
           return created;
         }).pipe(Effect.uninterruptible, turn.withPermits(1));
-        const { metadataSecret, ...objectStore } = opts.storage;
+        const { metadataSecret: _discard, ...objectStore } = opts.storage;
         return {
           launchGrant,
-          storage: { metadataToken: sessionToken(metadataSecret, agentId), ...objectStore },
+          storage: {
+            metadataToken: sessionToken(unwrapSecret(redactedMetadataSecret), agentId),
+            ...objectStore,
+          },
           engineEnv: opts.engineEnv,
         } satisfies BrainSecrets;
       }).pipe(Effect.scoped);
 
-    // -------------------------------------------------------------- HTTP
+    // -------------------------------------------------------------- HTTP（effect/http HttpRouter + catchTags）
 
-    const createAgent = (req: http.IncomingMessage) =>
-      Effect.gen(function* () {
-        const principal = yield* authenticateBearer(opts.clientAuthenticator, req.headers.authorization);
-        if (!principal.scopes.has("agent.manage")) {
-          return yield* Effect.fail(refuse("INSUFFICIENT_SCOPE", "This token cannot manage agents"));
-        }
-        const rawBody = yield* readBody(req);
-        const { requestId, displayName } = yield* Effect.try({
-          try: () =>
-            decodeSchemaOrThrow<{ readonly requestId: string; readonly displayName?: string }>(
-              rawBody,
-              CreateCloudAgentRequestSchema,
-            ),
-          catch: (err) => (err instanceof ProtocolInvariantError ? err : invalidRequest()),
-        });
-        const { accountId } = principal;
-        const begun = store.beginAgent(
-          accountId,
-          requestId,
-          displayName ?? null,
-          timers.now(),
-          opts.maxCloudAgentsPerAccount ?? DEFAULT_MAX_CLOUD_AGENTS_PER_ACCOUNT,
+    const authorizeNode = (
+      request: HttpServerRequest.HttpServerRequest,
+      nodeId: string | undefined,
+    ): Effect.Effect<string, StarlinkDomainError> => {
+      if (!nodeId || !IDENTIFIER.test(nodeId)) {
+        return Effect.fail(
+          new ValidationError({ code: "NOT_FOUND", message: "No such route", retryable: false }),
         );
-        const { agentId } = yield* gateway.createAgent({
-          requestId: begun.creationId,
-          accountId,
-          displayName: begun.displayName ?? undefined,
-        });
-        store.finishAgent(begun.creationId, agentId);
-        return { agentId };
-      });
-
-    const answer = (
-      req: http.IncomingMessage,
-      reqUrl: URL,
-    ): Effect.Effect<unknown, ProtocolInvariantError> =>
-      Effect.suspend((): Effect.Effect<unknown, ProtocolInvariantError> => {
-        const route = `${req.method} ${reqUrl.pathname}`;
-        if (route === "POST /v1/cloud-agents") return createAgent(req);
-        const at = /^POST \/v1\/nodes\/([^/]+)\/(open|sync|launches\/([^/]+)\/secrets)$/.exec(route);
-        const nodeId = at?.[1] ?? "";
-        if (!at || !IDENTIFIER.test(nodeId)) return Effect.fail(refuse("NOT_FOUND", "No such route"));
-        if (at[3] !== undefined && !LAUNCH_ID.test(at[3])) {
-          return Effect.fail(refuse("NOT_FOUND", "No such route"));
-        }
-        const token = bearerToken(req.headers.authorization);
-        if (token === null || !isNodeToken(opts.nodeSecret, nodeId, token)) {
-          return Effect.fail(refuse("UNAUTHENTICATED", "Node token is invalid"));
-        }
-        if (at[2] === "open") return Effect.sync(() => ({ term: store.openNode(nodeId, timers.monotonic()) }));
-        if (at[3] !== undefined) return secretsFor(nodeId, at[3]);
-        return Effect.flatMap(readBody(req), (body) =>
-          Effect.try({
-            try: () => parseSync(body),
-            catch: (err) => (err instanceof ProtocolInvariantError ? err : invalidRequest()),
-          }).pipe(Effect.flatMap((parsed) => sync(nodeId, parsed))),
+      }
+      const token = bearerToken(request.headers["authorization"]);
+      if (token === null || !isNodeToken(unwrapSecret(redactedNodeSecret), nodeId, token)) {
+        return Effect.fail(
+          new AuthError({
+            code: "UNAUTHENTICATED",
+            message: "Node token is invalid",
+            retryable: false,
+          }),
         );
-      });
+      }
+      return Effect.succeed(nodeId);
+    };
 
-    const handle = (req: http.IncomingMessage, res: http.ServerResponse): Effect.Effect<void> =>
-      Effect.gen(function* () {
-        const respond = (status: number, body: unknown): void => {
-          if (res.destroyed) return;
-          // 请求体可能没有读完，出错时不再复用连接。
-          if (status >= 400) res.setHeader("Connection", "close");
-          res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-          res.end(JSON.stringify(body));
-        };
-
-        const reqUrl = parseRequestUrl(req.url, "http://orchestrator");
-        if (!reqUrl) {
-          respond(400, { code: "INVALID_REQUEST", message: "Malformed request URL", retryable: false });
-          return;
-        }
-
-        if (req.method === "GET" && reqUrl.pathname === "/metrics") {
-          const gate = authorizeMetricsRequest(req, {
-            metricsToken: opts.metricsToken,
-            trustForwardedFor: opts.trustForwardedFor,
-          });
-          if (!gate.allowed) {
-            if (gate.status === 401) res.setHeader("WWW-Authenticate", "Bearer");
-            respond(gate.status, { code: gate.reason, message: gate.reason, retryable: false });
-            return;
-          }
-          const wantsJson =
-            reqUrl.searchParams.get("format") === "json" ||
-            String(req.headers.accept ?? "").includes("application/json");
-          if (wantsJson) {
-            const metrics = yield* snapshotMetricsEffect();
-            if (res.destroyed) return;
-            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-            res.end(JSON.stringify({ metrics, spans: spanRecorder.snapshot(), nowMs: timers.now() }));
-            return;
-          }
-          const prom = yield* renderPrometheusMetricsEffect();
-          if (res.destroyed) return;
-          res.writeHead(200, {
-            "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
-            "Cache-Control": "no-store",
-          });
-          res.end(prom);
-          return;
-        }
-
-        const exit = yield* Effect.exit(answer(req, reqUrl));
-        if (Exit.isSuccess(exit)) {
-          respond(200, exit.value);
-          return;
-        }
-        const err = Cause.squash(exit.cause);
-        if (!(err instanceof ProtocolInvariantError)) {
+    const wrapRoute = (
+      handler: (
+        request: HttpServerRequest.HttpServerRequest,
+      ) => Effect.Effect<HttpServerResponse.HttpServerResponse, StarlinkDomainError, HttpRouter.RouteContext>,
+    ) => {
+      const toHttp = (err: StarlinkDomainError): Effect.Effect<HttpServerResponse.HttpServerResponse> => {
+        const status = statusForOrchestratorError(err);
+        if (err.code === "ORCHESTRATOR_UNAVAILABLE") {
           notice("REQUEST_FAILED", err);
-          respond(503, { code: "ORCHESTRATOR_UNAVAILABLE", message: "Try again later", retryable: true });
-          return;
         }
-        const { code, message, retryable } = err;
-        respond(authHttpStatus(err) ?? HTTP_STATUS[code] ?? (retryable ? 503 : 400), { code, message, retryable });
-      });
+        return Effect.succeed(
+          jsonHttpResponse(
+            { code: err.code, message: err.message, retryable: err.retryable },
+            {
+              status,
+              headers: {
+                "cache-control": "no-store",
+                ...(status >= 400 ? { connection: "close" } : {}),
+              },
+            },
+          ),
+        );
+      };
+      return (request: HttpServerRequest.HttpServerRequest) =>
+        handler(request).pipe(
+          Effect.withSpan("orchestrator.http.request"),
+          Effect.catchTags({
+            AuthError: toHttp,
+            RateLimitError: toHttp,
+            ValidationError: toHttp,
+            MailboxError: toHttp,
+            TunnelError: toHttp,
+            MachineError: toHttp,
+            ControlPlaneError: toHttp,
+          }),
+        );
+    };
 
-    const serve = yield* FiberSet.makeRuntime();
-    const server = http.createServer((req, res) => {
-      const serving = serve(handle(req, res));
-      res.once("close", () => serving.interruptUnsafe());
-    });
-    const host = opts.host ?? "127.0.0.1";
-    const port = yield* Effect.acquireRelease(
-      Effect.promise(() => network.listen(server, { host, port: opts.port ?? 0 })),
-      () =>
-        Effect.promise(async () => {
-          const closed = new Promise((resolve) => server.close(resolve));
-          server.closeAllConnections();
-          await closed;
-        }),
+    const router = yield* HttpRouter.make;
+
+    yield* router.add(
+      "GET",
+      "/metrics",
+      makeMetricsHttpHandler({
+        spanRecorder,
+        nowMs: () => timers.now(),
+        ...(redactedMetricsToken !== undefined ? { metricsToken: redactedMetricsToken } : {}),
+        ...(opts.trustForwardedFor !== undefined
+          ? { trustForwardedFor: opts.trustForwardedFor }
+          : {}),
+      }),
     );
-    yield* Effect.forkScoped(Effect.forever(readGateway));
-    yield* Effect.forkScoped(Effect.repeat(plan, pollSchedule(PLAN_INTERVAL_MS)));
-    return { url: `http://${host}:${port}` };
+
+    yield* router.add(
+      "POST",
+      "/v1/cloud-agents",
+      wrapRoute((request) =>
+        Effect.gen(function* () {
+          const principal = yield* authenticateBearer(
+            opts.clientAuthenticator,
+            request.headers["authorization"],
+          ).pipe(Effect.mapError(toOrchestratorDomainError));
+          if (!principal.scopes.has("agent.manage")) {
+            return yield* Effect.fail(
+              new AuthError({
+                code: "INSUFFICIENT_SCOPE",
+                message: "This token cannot manage agents",
+                retryable: false,
+              }),
+            );
+          }
+          const { requestId, displayName } = yield* readEffectJsonBody(
+            request,
+            CreateCloudAgentRequestSchema,
+            { maxBytes: MAX_BODY_BYTES, timeoutMs: BODY_TIMEOUT_MS },
+          );
+          const { accountId } = principal;
+          const begun = yield* Effect.try({
+            try: () =>
+              store.beginAgent(
+                accountId,
+                requestId,
+                displayName ?? null,
+                timers.now(),
+                opts.maxCloudAgentsPerAccount ?? DEFAULT_MAX_CLOUD_AGENTS_PER_ACCOUNT,
+              ),
+            catch: toOrchestratorDomainError,
+          });
+          const { agentId } = yield* gateway
+            .createAgent({
+              requestId: begun.creationId,
+              accountId,
+              displayName: begun.displayName ?? undefined,
+            })
+            .pipe(Effect.mapError(toOrchestratorDomainError));
+          store.finishAgent(begun.creationId, agentId);
+          return jsonHttpResponse({ agentId }, { headers: { "cache-control": "no-store" } });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "POST",
+      "/v1/nodes/:nodeId/open",
+      wrapRoute((request) =>
+        Effect.gen(function* () {
+          const { nodeId } = yield* HttpRouter.params;
+          const validNodeId = yield* authorizeNode(request, nodeId);
+          const term = yield* Effect.try({
+            try: () => store.openNode(validNodeId, timers.monotonic()),
+            catch: toOrchestratorDomainError,
+          });
+          return jsonHttpResponse({ term }, { headers: { "cache-control": "no-store" } });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "POST",
+      "/v1/nodes/:nodeId/sync",
+      wrapRoute((request) =>
+        Effect.gen(function* () {
+          const { nodeId } = yield* HttpRouter.params;
+          const validNodeId = yield* authorizeNode(request, nodeId);
+          const parsed = yield* readEffectJsonBody(request, NodeSyncRequestSchema, {
+            maxBytes: MAX_BODY_BYTES,
+            timeoutMs: BODY_TIMEOUT_MS,
+          });
+          const response = yield* sync(validNodeId, parsed).pipe(
+            Effect.mapError(toOrchestratorDomainError),
+          );
+          return jsonHttpResponse(response, { headers: { "cache-control": "no-store" } });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "POST",
+      "/v1/nodes/:nodeId/launches/:launchId/secrets",
+      wrapRoute((request) =>
+        Effect.gen(function* () {
+          const { nodeId, launchId } = yield* HttpRouter.params;
+          if (!launchId || !LAUNCH_ID.test(launchId)) {
+            return yield* Effect.fail(
+              new ValidationError({ code: "NOT_FOUND", message: "No such route", retryable: false }),
+            );
+          }
+          const validNodeId = yield* authorizeNode(request, nodeId);
+          const secrets = yield* secretsFor(validNodeId, launchId);
+          return jsonHttpResponse(secrets, { headers: { "cache-control": "no-store" } });
+        }),
+      ),
+    );
+
+    const server = yield* acquireEffectHttpServer({
+      host: opts.host ?? "127.0.0.1",
+      port: opts.port ?? 0,
+      app: routerToHttpApp(router, {
+        code: "NOT_FOUND",
+        message: "No such route",
+        retryable: false,
+      }),
+      malformedUrlBody: {
+        code: "INVALID_REQUEST",
+        message: "Malformed request URL",
+        retryable: false,
+      },
+    });
+
+    yield* Effect.forkScoped(readGatewayLoop);
+    yield* Effect.forkScoped(repeatWithSchedule(plan, pollSchedule(PLAN_INTERVAL_MS)));
+    return { url: server.baseUrl };
   });
 
 export async function startOrchestrator(opts: OrchestratorOptions): Promise<OrchestratorHandle> {
-  nodeToken(opts.nodeSecret, ""); // 密钥太短时在启动时就报错。
-  sessionToken(opts.storage.metadataSecret, "");
+  const rawNodeSecret = unwrapSecret(opts.nodeSecret);
+  const rawMetadataSecret = unwrapSecret(opts.storage.metadataSecret);
+  nodeToken(rawNodeSecret, ""); // 密钥太短时在启动时就报错。
+  sessionToken(rawMetadataSecret, "");
   if (!((opts.dataRetentionMs ?? 0) >= 0)) throw new Error("dataRetentionMs must be a non-negative number");
+
+  const redactedNodeSecret = makeSecret(rawNodeSecret, "nodeSecret");
+  const redactedMetadataSecret = makeSecret(rawMetadataSecret, "metadataSecret");
+  const redactedMetricsToken = makeOptionalSecret(opts.metricsToken, "metricsToken");
+
   const spanRecorder = makeInMemorySpanRecorder();
   const runtime = ManagedRuntime.make(
-    Layer.merge(opts.gateway, brainDataLayer(opts.storage)).pipe(
+    Layer.merge(
+      opts.gateway,
+      brainDataLayer({
+        ...opts.storage,
+        metadataSecret: rawMetadataSecret,
+      }),
+    ).pipe(
       Layer.provideMerge(opts.platform ?? platformLive),
       Layer.provideMerge(spanRecorder.layer),
+      Layer.provideMerge(makeStarlinkLoggerLayer({ mode: "silent" })),
     ),
   );
-  const scope = Effect.runSync(Scope.make());
+  const scope = await runtime.runPromise(Scope.make());
   const close = async (): Promise<void> => {
     await runtime.runPromise(Scope.close(scope, Exit.void));
     await runtime.dispose();
   };
   try {
-    const { url } = await runtime.runPromise(Scope.provide(makeOrchestrator(opts, spanRecorder), scope));
+    const { url } = await runtime.runPromise(
+      Scope.provide(
+        makeOrchestrator(
+          opts,
+          spanRecorder,
+          redactedNodeSecret,
+          redactedMetadataSecret,
+          redactedMetricsToken,
+        ),
+        scope,
+      ),
+    );
     return { url, close };
   } catch (err) {
     await close();

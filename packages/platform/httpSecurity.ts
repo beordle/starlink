@@ -9,10 +9,15 @@
  * 4. `authorizeMetricsRequest`：`/metrics` 最严默认访问控制（默认仅允许直连本机回环且无代理转发头；
  *    启用反代 `trustForwardedFor` 或配置 `metricsToken` 时强制 Bearer 令牌常时间校验）。
  */
-import { timingSafeEqual } from "node:crypto";
 import * as http from "node:http";
 
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+
 import { ProtocolInvariantError } from "@starlink/gateway-contracts";
+
+import { makeOptionalSecret, timingSafeEqualSecret, type SecretString } from "./secrets.ts";
 
 const DEFAULT_BODY_TIMEOUT_MS = 10_000;
 const MAX_REQUEST_URL_BYTES = 16 * 1024;
@@ -36,24 +41,23 @@ export function parseRequestUrl(rawUrl: string | undefined, base: string): URL |
 }
 
 /**
- * 有界读取 HTTP 请求体（字节上限 + 独立超时，防 Slowloris 慢滴挂死连接）。
- * 超长抛出 `REQUEST_BODY_TOO_LARGE`，超时抛出 `REQUEST_BODY_TIMEOUT`。
+ * Effect 原生有界读取 HTTP 请求体（字节上限 + `Effect.timeoutOption` 独立超时，自动随纤程中断解除监听）。
+ * 超长以 `REQUEST_BODY_TOO_LARGE` 失败，超时以 `REQUEST_BODY_TIMEOUT` 失败。
  */
-export async function readBoundedBody(
+export function readBoundedBodyEffect(
   req: http.IncomingMessage,
   opts: {
     readonly maxBytes: number;
     readonly timeoutMs?: number;
   },
-): Promise<string> {
+): Effect.Effect<string, ProtocolInvariantError> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_BODY_TIMEOUT_MS;
-  return await new Promise<string>((resolve, reject) => {
+  const readStream = Effect.callback<string, ProtocolInvariantError>((resume) => {
     const chunks: Buffer[] = [];
     let size = 0;
     let settled = false;
 
     const cleanup = (): void => {
-      clearTimeout(timer);
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
@@ -64,13 +68,8 @@ export async function readBoundedBody(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err);
+      resume(Effect.fail(err));
     };
-
-    const timer = setTimeout(() => {
-      fail(new ProtocolInvariantError("REQUEST_BODY_TIMEOUT", "Request body read timed out", false));
-    }, timeoutMs);
-    timer.unref?.();
 
     const onData = (chunk: Buffer | string): void => {
       if (settled) return;
@@ -87,7 +86,7 @@ export async function readBoundedBody(
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(Buffer.concat(chunks).toString("utf8"));
+      resume(Effect.succeed(Buffer.concat(chunks).toString("utf8")));
     };
 
     const onError = (): void => {
@@ -102,7 +101,33 @@ export async function readBoundedBody(
     req.once("end", onEnd);
     req.once("error", onError);
     req.once("aborted", onAborted);
+
+    return Effect.sync(cleanup);
   });
+
+  return readStream.pipe(
+    Effect.timeoutOption(Duration.millis(timeoutMs)),
+    Effect.flatMap((opt) =>
+      Option.isSome(opt)
+        ? Effect.succeed(opt.value)
+        : Effect.fail(
+            new ProtocolInvariantError("REQUEST_BODY_TIMEOUT", "Request body read timed out", false),
+          ),
+    ),
+  );
+}
+
+/**
+ * 兼容 Promise 边界的有界读取包装；内部完全委托给 `readBoundedBodyEffect`。
+ */
+export function readBoundedBody(
+  req: http.IncomingMessage,
+  opts: {
+    readonly maxBytes: number;
+    readonly timeoutMs?: number;
+  },
+): Promise<string> {
+  return Effect.runPromise(readBoundedBodyEffect(req, opts));
 }
 
 /**
@@ -143,16 +168,9 @@ export function formatRawHttpResponseHead(
 
 const LOOPBACK_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
-function safeTokenEquals(expected: string, actual: string): boolean {
-  const a = Buffer.from(expected, "utf8");
-  const b = Buffer.from(actual, "utf8");
-  if (a.byteLength !== b.byteLength) return false;
-  return timingSafeEqual(a, b);
-}
-
 /**
  * `/metrics` 访问控制（最严默认）：
- * 1. 配置了 `metricsToken` 时，始终要求 `Authorization: Bearer <metricsToken>` 常时间匹配；
+ * 1. 配置了 `metricsToken` 时，始终要求 `Authorization: Bearer <metricsToken>` 常时间匹配（支持 `Redacted<string>`）；
  * 2. 未配置 `metricsToken` 时：
  *    - 若启用了 `trustForwardedFor`（位于反向代理后），默认一律拒绝（403）；
  *    - 若请求携带 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头，一律拒绝（403）；
@@ -161,15 +179,15 @@ function safeTokenEquals(expected: string, actual: string): boolean {
 export function authorizeMetricsRequest(
   req: http.IncomingMessage,
   opts?: {
-    readonly metricsToken?: string;
+    readonly metricsToken?: string | SecretString;
     readonly trustForwardedFor?: boolean;
   },
 ): { readonly allowed: true } | { readonly allowed: false; readonly status: 401 | 403; readonly reason: string } {
-  const token = opts?.metricsToken;
-  if (token !== undefined && token.length > 0) {
+  const secretToken = makeOptionalSecret(opts?.metricsToken, "metricsToken");
+  if (secretToken !== undefined) {
     const auth = req.headers.authorization;
     const provided = typeof auth === "string" ? /^Bearer +(\S+)$/i.exec(auth)?.[1] : undefined;
-    if (!provided || !safeTokenEquals(token, provided)) {
+    if (!provided || !timingSafeEqualSecret(secretToken, provided)) {
       return { allowed: false, status: 401, reason: "METRICS_UNAUTHORIZED" };
     }
     return { allowed: true };

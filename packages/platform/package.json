@@ -5,11 +5,14 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./config": "./config.ts",
     "./domainErrors": "./domainErrors.ts",
+    "./effectHttp": "./effectHttp.ts",
     "./httpSecurity": "./httpSecurity.ts",
     "./observability": "./observability.ts",
     "./requestJson": "./requestJson.ts",
     "./schedules": "./schedules.ts",
+    "./secrets": "./secrets.ts",
     "./wireSchemas": "./wireSchemas.ts"
   },
   "dependencies": {

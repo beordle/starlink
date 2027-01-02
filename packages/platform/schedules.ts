@@ -79,3 +79,34 @@ export function makeBackoffStepper<Output, E, R>(
     return { nextDelayMs, reset };
   });
 }
+
+/** 声明式重试组合子：直接使用 `Effect.retry`，彻底替代手写 `while` + `Effect.sleep` 循环。 */
+export function retryWithSchedule<A, E, R, Output, SE, SR>(
+  effect: Effect.Effect<A, E, R>,
+  schedule: Schedule.Schedule<Output, E, SE, SR>,
+): Effect.Effect<A, E | SE, R | SR> {
+  return Effect.retry(effect, schedule);
+}
+
+/** 条件声明式重试：仅当 `while` 谓词返回 `true` 时按 `Schedule` 重试，遇不可重试错误立刻终止。 */
+export function retryWhileWithSchedule<A, E, R, Output, SE, SR>(
+  effect: Effect.Effect<A, E, R>,
+  opts: {
+    readonly schedule: Schedule.Schedule<Output, E, SE, SR>;
+    readonly while: (error: E) => boolean;
+  },
+): Effect.Effect<A, E | SE, R | SR> {
+  return Effect.retry(effect, {
+    schedule: opts.schedule,
+    while: opts.while,
+  });
+}
+
+/** 声明式周期重复执行组合子：直接使用 `Effect.repeat` 驱动轮询与租约续期。 */
+export function repeatWithSchedule<A, E, R, Output, SE, SR>(
+  effect: Effect.Effect<A, E, R>,
+  schedule: Schedule.Schedule<Output, A, SE, SR>,
+): Effect.Effect<Output, E | SE, R | SR> {
+  return Effect.repeat(effect, schedule);
+}
+

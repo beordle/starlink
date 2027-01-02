@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p ./tsconfig.json --noEmit",
+    "lint:effect": "node --no-warnings ./scripts/effect-ast-lint.ts",
     "test": "node --no-warnings --test ./test/*.test.ts",
     "test:linux": "node --no-warnings --test ./test/linux/*.test.ts",
     "test:properties": "node --no-warnings --test ./test/*.property.test.ts",

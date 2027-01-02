@@ -87,3 +87,6 @@
 - **`effect/Schema` 里的 `Schema.Unknown` 等于在强类型边界开了后门**：`NorthboundRpcEnvelopeSchema` 早期将 `params` 标为 `Schema.Unknown`，导致任意非法字段类型与超大 `limit`/`maxBytes` 穿透进业务层；收口为按 13 个方法逐一建模的 `Schema.Union` 后，`FolderSchema` 字面量必须与 `ConversationFolder`（`"primary" | "automation" | "archived"`）完全一致。
 - **`execServer.ts` 摘除 `stdout`/`stderr` 监听后若不排空会 64 KiB 管道死锁**：读取完首行 `origin` 后仅调用 `child.stdout.off("data", ...)` 会让流退回暂停态，子进程持续写日志满 64 KiB 内核缓冲区后永久阻塞；必须紧接 `child.stdout.resume()` 与 `child.stderr.resume()`。
 - **`vmia-node` 绝不能把 `engineEnv` 传给 root `/bin/sh` 或 `setpriv`**：通过 `spawn("/bin/sh", ..., { env: { ...process.env, ...engineEnv } })` 会把外部可控变量交给 root 进程（`LD_PRELOAD`/`BASH_ENV` 提权风险）；必须过滤危险变量名、校验无控制字符，写入目标 uid 只读（`0400`）文件并在 `setpriv` 降权后于子进程内加载。
+- **Effect v4.2.3 高阶 API 差异补充**：`Config` 构造器为 PascalCase（`Config.Redacted`、`Config.LogLevel`、`Config.Port`），`ConfigProvider.fromEnvRecord` 接收环境变量字典；`Effect.tapErrorCause` 已更名为 `Effect.tapCause`；`Schedule.addDelay` 返回 `Effect<Duration.Input>`；`NodeHttpServer.makeHandler(app, { scope })` 可直接挂载到 `@starlink/platform` `Network.listen` 的 `http.Server`，从而在不破坏全 mock 仿真的前提下获得完整 `effect/http` `HttpRouter` 与客户端断连自动中断。
+- **AST 静态分析门禁**：新增代码不得绕过 `npm run lint:effect`（`scripts/effect-ast-lint.ts`），若未来继续清除存量 `new Promise` / `Effect.run*` / `async`，请同步下调 `AST_RATCHET_CAPS` 锁紧基线。
+
