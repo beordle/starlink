@@ -81,3 +81,9 @@
 - **宿主机启动异常绝不可泄漏文件锁**：`startAgentHostDaemon` 在取得 `lockHostData` 后执行 `PRAGMA journal_mode = WAL` 或 `new AgentHostRuntime` 抛错若未释放 `unlockData()`，云端 `runCloudHost` 重试会永远撞上本进程自己残留的锁（`HOST_DATA_IN_USE`）；现已在初始化全路径加 `try/catch` 统一释放 `db`、`runtime`、`machineExecution` 与 `unlockData()`。
 - **Effect v4.2.3 实战差异**：`Schema.TaggedError<Self>()("Tag", fields)` 为 v4 写法（非 `TaggedErrorClass`）；`Schedule.modifyDelay(({ duration }) => ...)` 接收单对象参数；`Stream.runCollect` 直接返回数组（非 `Chunk`）；`Effect.withSpan` 包裹对象字面量返回值时会拓宽联合字面量类型，需加 `satisfies` 保留收窄。
 
+## 安全审计盲区与实战踩坑（最严默认收口）
+
+- **Node.js `httpServer` 裸调 `new URL(req.url, ...)` 会未捕获崩溃**：畸形 `req.url`（如 `http://[::1` 或控制字符）在 `request` / `upgrade` 回调里会同步抛 `ERR_INVALID_URL`；所有服务端入口必须走 `@starlink/platform/httpSecurity` 的 `parseRequestUrl`，并由 `test/architecture.test.ts` 禁止裸写。
+- **`effect/Schema` 里的 `Schema.Unknown` 等于在强类型边界开了后门**：`NorthboundRpcEnvelopeSchema` 早期将 `params` 标为 `Schema.Unknown`，导致任意非法字段类型与超大 `limit`/`maxBytes` 穿透进业务层；收口为按 13 个方法逐一建模的 `Schema.Union` 后，`FolderSchema` 字面量必须与 `ConversationFolder`（`"primary" | "automation" | "archived"`）完全一致。
+- **`execServer.ts` 摘除 `stdout`/`stderr` 监听后若不排空会 64 KiB 管道死锁**：读取完首行 `origin` 后仅调用 `child.stdout.off("data", ...)` 会让流退回暂停态，子进程持续写日志满 64 KiB 内核缓冲区后永久阻塞；必须紧接 `child.stdout.resume()` 与 `child.stderr.resume()`。
+- **`vmia-node` 绝不能把 `engineEnv` 传给 root `/bin/sh` 或 `setpriv`**：通过 `spawn("/bin/sh", ..., { env: { ...process.env, ...engineEnv } })` 会把外部可控变量交给 root 进程（`LD_PRELOAD`/`BASH_ENV` 提权风险）；必须过滤危险变量名、校验无控制字符，写入目标 uid 只读（`0400`）文件并在 `setpriv` 降权后于子进程内加载。

@@ -71,24 +71,52 @@ export const runLocalEndpointExchange = (
 ): Effect.Effect<void> =>
   Effect.scoped(
     Effect.gen(function* () {
+      if (
+        !head ||
+        typeof head !== "object" ||
+        typeof head.method !== "string" ||
+        !/^[A-Z!#$%&'*+\-.^_`|~]{1,32}$/.test(head.method) ||
+        typeof head.path !== "string" ||
+        !head.path.startsWith("/") ||
+        /[\r\n\0]/.test(head.path) ||
+        !head.headers ||
+        typeof head.headers !== "object" ||
+        Array.isArray(head.headers)
+      ) {
+        stream.destroy(new ProtocolInvariantError("PROTOCOL_ERROR", "Malformed request head", false));
+        return;
+      }
+
       let activeResponse: http.IncomingMessage | null = null;
       let activeUpgradeSocket: Socket | null = null;
 
+      let rawUpstream: http.ClientRequest;
+      try {
+        rawUpstream = http.request(origin, {
+          method: head.method,
+          path: head.path,
+          headers: {
+            ...(head.headers as http.OutgoingHttpHeaders),
+            // 不让服务答复后立即断开：它若没读完请求体，断开会使答复一起丢失。
+            connection: head.upgrade ? "Upgrade" : "keep-alive",
+            ...(head.upgrade ? { upgrade: "websocket" } : {}),
+          },
+          // 用完由本端关闭，不复用：本机建连很便宜，而复用会撞上服务恰好关闭空闲连接。
+          agent: network.agent ?? false,
+        });
+      } catch (err) {
+        stream.destroy(
+          new ProtocolInvariantError(
+            "PROTOCOL_ERROR",
+            err instanceof Error ? err.message : "Invalid upstream request head",
+            false,
+          ),
+        );
+        return;
+      }
+
       const upstream = yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          http.request(origin, {
-            method: head.method,
-            path: head.path,
-            headers: {
-              ...(head.headers as http.OutgoingHttpHeaders),
-              // 不让服务答复后立即断开：它若没读完请求体，断开会使答复一起丢失。
-              connection: head.upgrade ? "Upgrade" : "keep-alive",
-              ...(head.upgrade ? { upgrade: "websocket" } : {}),
-            },
-            // 用完由本端关闭，不复用：本机建连很便宜，而复用会撞上服务恰好关闭空闲连接。
-            agent: network.agent ?? false,
-          }),
-        ),
+        Effect.succeed(rawUpstream),
         (req) =>
           Effect.sync(() => {
             stream.unpipe(req);

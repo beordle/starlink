@@ -17,9 +17,72 @@ import { applyBrainFirewall } from "./firewall.ts";
 
 const TMPFS_MAGIC = 0x01021994;
 const LAUNCH_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const DATA_SESSION = /^[A-Za-z0-9._-]{1,128}$/;
 const IMAGE_DIGEST = /^[0-9a-f]{64}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const FORBIDDEN_ENV_NAMES = new Set([
+  "PATH",
+  "HOME",
+  "VMIA_HOME",
+  "ENV",
+  "BASH_ENV",
+  "IFS",
+  "SHELLOPTS",
+  "BASHOPTS",
+  "PS4",
+  "CDPATH",
+  "PROMPT_COMMAND",
+  "GCONV_PATH",
+  "HOSTALIASES",
+  "LOCALDOMAIN",
+  "RES_OPTIONS",
+  "TMPDIR",
+  "NODE_OPTIONS",
+  "NODE_EXTRA_CA_CERTS",
+  "PYTHONPATH",
+  "PERL5OPT",
+  "RUBYOPT",
+  "ZDOTDIR",
+]);
 const DEFAULT_STOP_GRACE_MS = 60_000;
 const KILL_TIMEOUT_MS = 10_000;
+
+export function assertValidLaunchId(launchId: string): void {
+  if (!LAUNCH_ID.test(launchId)) {
+    throw new Error(`Invalid launch id "${launchId}"`);
+  }
+}
+
+export function assertSafeConfigLineValue(field: string, value: string): void {
+  if (typeof value !== "string" || value.length === 0 || /[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid config value for ${field}`);
+  }
+}
+
+/** 严格校验并序列化 `engineEnv` 为降权后加载的 shell 环境文件，根治 root 态 LD_PRELOAD/shell 注入。 */
+export function serializeSafeEngineEnv(
+  engineEnv: Readonly<Record<string, string>>,
+): { readonly names: readonly string[]; readonly script: string } {
+  const names: string[] = [];
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(engineEnv)) {
+    if (
+      !ENV_NAME.test(name) ||
+      name.startsWith("LD_") ||
+      name.startsWith("DYLD_") ||
+      FORBIDDEN_ENV_NAMES.has(name)
+    ) {
+      throw new Error(`Forbidden or invalid engineEnv variable "${name}"`);
+    }
+    if (typeof value !== "string" || value.includes("\0")) {
+      throw new Error(`Invalid engineEnv value for "${name}"`);
+    }
+    const quoted = `'${value.replace(/'/g, `'\"'\"'`)}'`;
+    names.push(name);
+    lines.push(`export ${name}=${quoted}`);
+  }
+  return { names, script: `${lines.join("\n")}\n` };
+}
 
 export interface BrainHostOptions {
   readonly vmiaPath: string;
@@ -98,7 +161,10 @@ export class BrainHost {
    */
   async start(launch: BrainLaunch, secrets: () => Promise<BrainSecrets>): Promise<void> {
     const { launchId } = launch;
-    if (!LAUNCH_ID.test(launchId)) throw new Error(`Invalid launch id "${launchId}"`);
+    assertValidLaunchId(launchId);
+    if (!DATA_SESSION.test(launch.dataSession)) {
+      throw new Error(`Invalid data session "${launch.dataSession}"`);
+    }
     if (!IMAGE_DIGEST.test(launch.imageDigest)) throw new Error("Invalid image digest");
     const image = path.join(this.opts.imagesDir, launch.imageDigest);
 
@@ -115,6 +181,7 @@ export class BrainHost {
 
   /** 结束一次启动，返回时确已没有进程。宿主机收到 SIGTERM 后先排空再退出。 */
   async stop(launchId: string): Promise<void> {
+    assertValidLaunchId(launchId);
     if (this.starting.has(launchId)) throw new Error(`${launchId} is still starting`);
     await this.cgroups.stop(
       launchId,
@@ -126,6 +193,7 @@ export class BrainHost {
 
   /** 编排方已经记下 `exited` 之后，删除这次启动留下的东西。cgroup 最后删，中断后可以重来。 */
   forget(launchId: string): void {
+    assertValidLaunchId(launchId);
     if (this.starting.has(launchId) || this.cgroups.isPopulated(launchId)) {
       throw new Error(`${launchId} is still running`);
     }
@@ -136,6 +204,7 @@ export class BrainHost {
   }
 
   logFile(launchId: string): string {
+    assertValidLaunchId(launchId);
     return path.join(this.opts.workDir, launchId, "log");
   }
 
@@ -156,8 +225,9 @@ export class BrainHost {
       uid,
       store,
       storageCredentials: path.join(secrets, "storage"),
+      engineEnvFile: path.join(secrets, "engine.env"),
       vmiaHome: own(path.join(work, "vmia")),
-      /** 客体只看得到这一个目录，看不到存储凭据。 */
+      /** 客体只看得到这一个目录，看不到存储凭据与引擎环境文件。 */
       guestSecrets: own(path.join(secrets, "guest")),
     };
   }
@@ -184,6 +254,20 @@ export class BrainHost {
     };
     const { metadataUrl, objectsUrl, region, prefix, accessKey, secretKey, sessionToken, metadataToken } =
       secrets.storage;
+    assertSafeConfigLineValue("dataSession", dataSession);
+    assertSafeConfigLineValue("metadataUrl", metadataUrl);
+    assertSafeConfigLineValue("objectsUrl", objectsUrl);
+    assertSafeConfigLineValue("prefix", prefix);
+    assertSafeConfigLineValue("region", region);
+    assertSafeConfigLineValue("accessKey", accessKey);
+    assertSafeConfigLineValue("secretKey", secretKey);
+    if (sessionToken !== undefined) assertSafeConfigLineValue("sessionToken", sessionToken);
+    assertSafeConfigLineValue("metadataToken", metadataToken);
+    assertSafeConfigLineValue("launchGrant", secrets.launchGrant);
+
+    const safeEnv = serializeSafeEngineEnv(secrets.engineEnv);
+    writeSecret(dirs.engineEnvFile, safeEnv.script);
+
     fs.writeFileSync(
       path.join(dirs.store, "remote"),
       [
@@ -217,22 +301,23 @@ export class BrainHost {
       `${dirs.store}:/data:cloudfs=${this.opts.localDataLimit}`,
       "-v",
       `${dirs.guestSecrets}:/run/starlink`,
-      // 只写名字，值从环境取：命令行对节点上所有用户可见。
-      ...Object.keys(secrets.engineEnv).flatMap((name) => ["-e", name]),
+      // 只写名字，值从降权后载入的环境取：命令行对节点上所有用户可见。
+      ...safeEnv.names.flatMap((name) => ["-e", name]),
       "/brain",
       "--gateway",
       this.opts.gatewayUrl,
     ];
     const log = fs.openSync(this.logFile(launchId), "a", 0o600);
     try {
-      // 先进入 cgroup 再放弃权限、运行 vmia，所以它派生的进程一个也漏不掉。
+      // 先进入 cgroup 并由 setpriv 彻底降权（root 进程不接触任何 engineEnv），降权后再载入并立即删除 engine.env。
       const child = spawn(
         "/bin/sh",
         [
           "-c",
-          'echo $$ >"$0" && uid=$1 && shift && exec setpriv --reuid "$uid" --regid "$uid" --clear-groups --no-new-privs "$@"',
+          'echo $$ >"$0" && uid=$1 && envfile=$2 && shift 2 && exec setpriv --reuid "$uid" --regid "$uid" --clear-groups --no-new-privs /bin/sh -c \'envfile=$1; shift; . "$envfile"; rm -f "$envfile"; exec "$@"\' _ "$envfile" "$@"',
           this.cgroups.procsFile(launchId),
           String(uid),
+          dirs.engineEnvFile,
           ...vmia,
         ],
         {
@@ -240,7 +325,6 @@ export class BrainHost {
           detached: true,
           stdio: ["ignore", log, log],
           env: {
-            ...secrets.engineEnv,
             PATH: process.env["PATH"],
             HOME: dirs.vmiaHome,
             VMIA_HOME: dirs.vmiaHome,

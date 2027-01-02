@@ -580,14 +580,19 @@ test("场景 C：§9.6 反向隧道大载荷 + SSE + WS + 32 kbps 弱网并发�
     }
     assert.equal(wsEcho, "echo:ping-tunnel-ws");
 
-    // 3. 断言网关、cloudfs-metadata 与编排方 /metrics 指标守恒及 Effect.withSpan 父子因果链
-    const pod1MetricsProm = await (await fetch(`${cluster.pods[0]!.httpBaseUrl}/metrics`)).text();
+    // 3. 断言网关、cloudfs-metadata 与编排方 /metrics 指标守恒及 Effect.withSpan 父子因果链（并验证反代后 /metrics 必须凭令牌访问）
+    const unauthMetrics = await fetch(`${cluster.pods[0]!.httpBaseUrl}/metrics`);
+    assert.equal(unauthMetrics.status, 401, "启用 --trust-forwarded-for 的网关 Pod 未带 metricsToken 访问 /metrics 必须返回 401");
+    const metricsHeaders = { Authorization: `Bearer ${cluster.metricsToken}` };
+    const pod1MetricsProm = await (
+      await fetch(`${cluster.pods[0]!.httpBaseUrl}/metrics`, { headers: metricsHeaders })
+    ).text();
     assert.ok(pod1MetricsProm.includes("starlink_gateway_rpc_requests_total"));
     assert.ok(pod1MetricsProm.includes("starlink_mailbox_dispatched_total"));
     assert.ok(pod1MetricsProm.includes("starlink_mailbox_settled_total"));
 
     const pod1MetricsJson = (await (
-      await fetch(`${cluster.pods[0]!.httpBaseUrl}/metrics?format=json`)
+      await fetch(`${cluster.pods[0]!.httpBaseUrl}/metrics?format=json`, { headers: metricsHeaders })
     ).json()) as {
       spans: { traceId: string; spanId: string; parentSpanId: string | null; name: string; status: string }[];
     };

@@ -289,3 +289,53 @@ test("已迁移状态机必须保持 Effect 结构化并发，禁止回退到手
     }
   }
 });
+
+test("HTTP 服务端边界禁止裸调 new URL(req.url)、禁止裸拼原始 HTTP/1.1 响应头，且北向 RPC 禁止 Schema.Unknown 后门", () => {
+  const httpServerFiles = [
+    "apps/agent-gateway/index.ts",
+    "apps/agent-gateway/agentHttpApi.ts",
+    "apps/agent-orchestrator/index.ts",
+    "apps/cloudfs-metadata/index.ts",
+  ];
+  for (const rel of httpServerFiles) {
+    const code = fs
+      .readFileSync(path.join(ROOT, rel), "utf8")
+      .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+    assert.doesNotMatch(
+      code,
+      /\bnew\s+URL\s*\(\s*req\.url\b/,
+      `${rel} 禁止裸调 new URL(req.url)，应统一使用 @starlink/platform/httpSecurity 的 parseRequestUrl`,
+    );
+  }
+
+  const rawSocketHttpFiles = [
+    "apps/agent-gateway/index.ts",
+    "apps/machine-connector/directServer.ts",
+    "packages/machine-link/engineEndpoint.ts",
+  ];
+  for (const rel of rawSocketHttpFiles) {
+    const code = fs
+      .readFileSync(path.join(ROOT, rel), "utf8")
+      .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+    assert.doesNotMatch(
+      code,
+      /["'`]HTTP\/1\.1\s+/,
+      `${rel} 禁止手工拼接原始 HTTP/1.1 响应头，应统一使用 @starlink/platform/httpSecurity 的 formatRawHttpResponseHead`,
+    );
+  }
+
+  const wireSchemas = fs.readFileSync(
+    path.join(ROOT, "packages/platform/wireSchemas.ts"),
+    "utf8",
+  );
+  const rpcSectionStart = wireSchemas.indexOf("export const NorthboundRpcEnvelopeSchema");
+  const rpcSectionEnd = wireSchemas.indexOf("export function decodeNorthboundRpcRequest");
+  assert.ok(rpcSectionStart !== -1 && rpcSectionEnd > rpcSectionStart);
+  const rpcSection = wireSchemas.slice(rpcSectionStart, rpcSectionEnd);
+  assert.doesNotMatch(
+    rpcSection,
+    /params\s*:\s*Schema\.optionalKey\(\s*Schema\.Unknown\s*\)/,
+    "NorthboundRpcEnvelopeSchema 禁止放任 params: Schema.Unknown，必须按方法逐一强校验",
+  );
+});
+

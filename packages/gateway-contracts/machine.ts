@@ -29,8 +29,86 @@ const METADATA_HOSTNAMES = new Set([
   "instance-data.ec2.internal",
 ]);
 
-/** 判断主机名是否落入云元数据、链路本地、未指定地址或 IPv4 映射 IPv6 等 SSRF 高危目标。 */
-function isBlockedDirectHost(rawHostname: string, allowLoopback: boolean): boolean {
+/**
+ * 判断裸 IP（支持 IPv4 与带或不带方括号的 IPv6）是否属于回环、私网、云元数据或保留网段。
+ * 最严默认：`allowPrivate = false`，同时封禁 RFC 1918 私网、CGNAT、IPv6 ULA 与多播/保留段；
+ * 供 `machineDirectOrigin` 静态校验与 `engineEndpoint` DNS 解析落地校验共用，根治 DNS 重绑定 SSRF。
+ */
+export function isBlockedDirectIp(
+  rawIp: string,
+  opts?: { readonly allowLoopback?: boolean; readonly allowPrivate?: boolean },
+): boolean {
+  const allowLoopback = opts?.allowLoopback ?? false;
+  const allowPrivate = opts?.allowPrivate ?? false;
+  const lower = rawIp.trim().toLowerCase();
+  const bare = lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
+
+  // IPv4
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (v4) {
+    const [a, b, c, d] = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    // 127.0.0.1 仅在显式允许回环时放行；其他 127.0.0.0/8 一律封禁
+    if (a === 127) return !(allowLoopback && b === 0 && c === 0 && d === 1);
+    // 0.0.0.0/8（未指定）、169.254.0.0/16（云元数据 / 链路本地）、224.0.0.0/3（组播及保留）
+    if (a === 0 || (a === 169 && b === 254) || a >= 224) return true;
+    // RFC 1918 私网、CGNAT 100.64.0.0/10、IETF 协议保留 192.0.0.0/24、基准测试 198.18.0.0/15
+    if (
+      !allowPrivate &&
+      (a === 10 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 192 && b === 0 && c === 0) ||
+        (a === 198 && (b === 18 || b === 19)))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // IPv6
+  if (bare.includes(":")) {
+    // 去掉或拒绝 zone index（如 fe80::1%eth0 / fe80::1%25eth0）
+    if (bare.includes("%")) return true;
+    // 回环 `::1`
+    if (bare === "::1" || bare === "0:0:0:0:0:0:0:1") return !allowLoopback;
+    // 未指定 `::` / `0:0:...`
+    if (/^[0:]+$/.test(bare)) return true;
+    // IPv4 映射（::ffff:...）、IPv4 翻译（::ffff:0:...）、IPv4 兼容（::a.b.c.d / ::xxxx:yyyy）、
+    // NAT64（64:ff9b::/96、64:ff9b:1::/48）、6to4（2002::/16）、Discard（100::/64）、文档段（2001:db8::/32）
+    if (
+      bare.includes(":ffff:") ||
+      bare.startsWith("::ffff:") ||
+      bare.startsWith("64:ff9b:") ||
+      bare.startsWith("2002:") ||
+      bare.startsWith("100::") ||
+      bare.startsWith("2001:db8:") ||
+      /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(bare) ||
+      /^::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare)
+    ) {
+      return true;
+    }
+    // 链路本地 `fe80::/10`、多播 `ff00::/8`、AWS IPv6 IMDS `fd00:ec2::254`
+    if (/^fe[89ab][0-9a-f]:/.test(bare) || bare.startsWith("ff") || bare === "fd00:ec2::254") {
+      return true;
+    }
+    // IPv6 ULA 私网 `fc00::/7`（fc00..fdff）
+    if (!allowPrivate && /^f[cd][0-9a-f]{2}:/.test(bare)) {
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/** 判断主机名是否落入云元数据、私网、链路本地、未指定地址或 IPv4 映射 IPv6 等 SSRF 高危目标。 */
+function isBlockedDirectHost(
+  rawHostname: string,
+  allowLoopback: boolean,
+  allowPrivate: boolean,
+): boolean {
   const host = rawHostname.toLowerCase();
   const bare = host.endsWith(".") ? host.slice(0, -1) : host;
 
@@ -43,49 +121,24 @@ function isBlockedDirectHost(rawHostname: string, allowLoopback: boolean): boole
     return host !== bare || !allowLoopback;
   }
 
-  // IPv4 地址（`new URL` 已把八进制/十六进制/整数写法归一化为点分四段）。
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    // 0.0.0.0/8（未指定）、169.254.0.0/16（云元数据 / 链路本地）、127.0.0.0/8 非 127.0.0.1 回环变体。
-    if (a === 0 || (a === 169 && b === 254) || a === 127) {
-      return true;
-    }
-    return false;
-  }
-
-  // IPv6 地址（`new URL` 保留方括号并归一化为小写十六进制）。
-  if (host.startsWith("[") && host.endsWith("]")) {
-    const v6 = host.slice(1, -1);
-    // 去掉 zone index（如 fe80::1%25eth0）。
-    if (v6.includes("%")) return true;
-    // 未指定 `::` / `0:0:...`
-    if (/^[0:]+$/.test(v6)) return true;
-    // IPv4 映射 IPv6（`::ffff:...`，例如 `::ffff:127.0.0.1` -> `::ffff:7f00:1`、`::ffff:169.254.169.254` -> `::ffff:a9fe:a9fe`）
-    // 以及 IPv4 兼容地址（`::a.b.c.d` / `::xxxx:yyyy`）与 NAT64（`64:ff9b::`）。
-    if (
-      v6.includes(":ffff:") ||
-      v6.startsWith("::ffff:") ||
-      v6.startsWith("64:ff9b:") ||
-      /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(v6)
-    ) {
-      return true;
-    }
-    // 链路本地 `fe80::/10`（fe80..febf）与 AWS IPv6 IMDS `fd00:ec2::254`。
-    if (/^fe[89ab][0-9a-f]:/.test(v6) || v6 === "fd00:ec2::254") {
-      return true;
-    }
+  // IPv4 或 IPv6 字面量统一复用 `isBlockedDirectIp`
+  if (
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(host) ||
+    (host.startsWith("[") && host.endsWith("]"))
+  ) {
+    return isBlockedDirectIp(host, { allowLoopback, allowPrivate });
   }
 
   return false;
 }
 
-/** 机器报告的直连地址，规范成 origin。除本机回环外必须使用 TLS，且绝不允许指向元数据或 SSRF 高危地址。 */
+/** 机器报告的直连地址，规范成 origin。除本机回环外必须使用 TLS，且最严默认禁止元数据、私网与保留地址。 */
 export function machineDirectOrigin(
   raw: string,
-  opts?: { readonly allowLoopback?: boolean },
+  opts?: { readonly allowLoopback?: boolean; readonly allowPrivate?: boolean },
 ): string {
   const allowLoopback = opts?.allowLoopback ?? true;
+  const allowPrivate = opts?.allowPrivate ?? false;
   try {
     const url = new URL(raw);
     if (
@@ -94,7 +147,7 @@ export function machineDirectOrigin(
       !url.hash &&
       !url.username &&
       !url.password &&
-      !isBlockedDirectHost(url.hostname, allowLoopback)
+      !isBlockedDirectHost(url.hostname, allowLoopback, allowPrivate)
     ) {
       if (!allowLoopback && isLoopbackHostname(url.hostname)) {
         throw new Error("loopback blocked");

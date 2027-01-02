@@ -56,6 +56,7 @@ const server = await startLiveGatewayServer({
   gatewayId: getArg("--gateway-id", "") || undefined,
   publicUrl: getArg("--public-url", "") || undefined,
   trustForwardedFor: process.argv.includes("--trust-forwarded-for"),
+  metricsToken: getArg("--metrics-token", "") || undefined,
   credentialRecheckMs: recheckMsRaw ? Number(recheckMsRaw) : undefined,
   drainTimings:
     drainCutoffMs !== undefined

@@ -829,17 +829,22 @@ export async function startAgentHostDaemon(opts: {
             result = kernel.getConversationRecoveryScope(String(p.conversationId));
             break;
 
-          case "host.resumeConversationQueue":
+          case "host.resumeConversationQueue": {
+            const safeNowMs =
+              typeof p.nowMs === "number" && Number.isSafeInteger(p.nowMs) && p.nowMs >= 0
+                ? p.nowMs
+                : timers.now();
             result = kernel.resumeConversationQueue({
               principalId: String(p.principalId),
               commandId: String(p.commandId),
               conversationId: String(p.conversationId),
               expectedRecovery: p.expectedRecovery as ExpectedRecoveryScope,
               requireExpectedRecovery: true,
-              nowMs: Number(p.nowMs ?? timers.now()),
+              nowMs: safeNowMs,
             });
             Queue.offerUnsafe(workerWakeQueue, true);
             break;
+          }
 
           case "host.consumeMailboxCommand":
             result = kernel.consumeMailboxCommand({

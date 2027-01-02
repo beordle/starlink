@@ -38,6 +38,11 @@ import {
 } from "@starlink/gateway-contracts";
 import { Network, openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import {
+  authorizeMetricsRequest,
+  parseRequestUrl,
+  readBoundedBody,
+} from "@starlink/platform/httpSecurity";
+import {
   incrementCounter,
   makeInMemorySpanRecorder,
   orchestratorReconcileTotal,
@@ -61,12 +66,15 @@ export { GatewayClient, gatewayClientLayer, orchestratorJwks } from "./gatewayCl
 export { nodeToken } from "./nodeToken.ts";
 
 const MAX_BODY_BYTES = 256 * 1024;
+const BODY_TIMEOUT_MS = 10_000;
 const DEFAULT_IDLE_MS = 10 * 60_000;
 const DEFAULT_DATA_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const DEFAULT_MAX_CLOUD_AGENTS_PER_ACCOUNT = 32;
 /** 限期（空闲、失联、重试）到了也要重新计划，不能只等消息。 */
 const PLAN_INTERVAL_MS = 1_000;
 const GATEWAY_RETRY_MS = 2_000;
 const IDENTIFIER = /^[A-Za-z0-9._-]{1,128}$/;
+const LAUNCH_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export interface OrchestratorOptions {
   readonly dbPath: string;
@@ -85,6 +93,10 @@ export interface OrchestratorOptions {
   readonly idleMs?: number;
   /** 用户解绑多久之后删除大脑的数据，默认 7 天。删除后无法恢复。 */
   readonly dataRetentionMs?: number;
+  /** 单账号最多同时拥有的云端 Agent 数（默认 32），防耗尽全节点池容量。 */
+  readonly maxCloudAgentsPerAccount?: number;
+  readonly metricsToken?: string;
+  readonly trustForwardedFor?: boolean;
   readonly host?: string;
   readonly port?: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
@@ -98,9 +110,11 @@ export interface OrchestratorHandle {
 
 const HTTP_STATUS: Readonly<Record<string, number>> = {
   NOT_FOUND: 404,
+  REQUEST_BODY_TIMEOUT: 408,
   REQUEST_BODY_TOO_LARGE: 413,
   NODE_TERM_STALE: 409,
   LAUNCH_NOT_WANTED: 409,
+  CLOUD_AGENT_QUOTA_EXCEEDED: 429,
   GATEWAY_UNAVAILABLE: 503,
 };
 
@@ -113,30 +127,27 @@ const SafeInt = Schema.Number.check(Schema.makeFilter((n) => Number.isSafeIntege
 const NonNegativeSafeInt = SafeInt.check(Schema.isGreaterThanOrEqualTo(0));
 
 const BrainReportSchema = Schema.Struct({
-  launchId: Schema.String,
+  launchId: Schema.String.check(Schema.isPattern(LAUNCH_ID)),
   state: Schema.Literals(["running", "stopping", "exited"]),
 });
 
 const NodeSyncRequestSchema = Schema.Struct({
   term: SafeInt,
   capacity: NonNegativeSafeInt,
-  brains: Schema.Array(BrainReportSchema),
+  brains: Schema.Array(BrainReportSchema).check(Schema.isMaxLength(2_048)),
 });
 
 const CreateCloudAgentRequestSchema = Schema.Struct({
   requestId: Schema.String.check(Schema.isPattern(IDENTIFIER)),
-  displayName: Schema.optional(Schema.String),
+  displayName: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
 });
 
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.byteLength;
-    if (size > MAX_BODY_BYTES) throw refuse("REQUEST_BODY_TOO_LARGE", "Request body too large");
-    chunks.push(chunk);
-  }
-  const parsed = safeParseJsonText(Buffer.concat(chunks).toString("utf8"), MAX_BODY_BYTES);
+  const rawText = await readBoundedBody(req, {
+    maxBytes: MAX_BODY_BYTES,
+    timeoutMs: BODY_TIMEOUT_MS,
+  });
+  const parsed = safeParseJsonText(rawText, MAX_BODY_BYTES);
   if (!parsed.ok) {
     if (parsed.code === "FRAME_TOO_LARGE") {
       throw refuse("REQUEST_BODY_TOO_LARGE", "Request body too large");
@@ -339,7 +350,13 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
           catch: (err) => (err instanceof ProtocolInvariantError ? err : invalidRequest()),
         });
         const { accountId } = principal;
-        const begun = store.beginAgent(accountId, requestId, displayName ?? null, timers.now());
+        const begun = store.beginAgent(
+          accountId,
+          requestId,
+          displayName ?? null,
+          timers.now(),
+          opts.maxCloudAgentsPerAccount ?? DEFAULT_MAX_CLOUD_AGENTS_PER_ACCOUNT,
+        );
         const { agentId } = yield* gateway.createAgent({
           requestId: begun.creationId,
           accountId,
@@ -349,14 +366,19 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
         return { agentId };
       });
 
-    const answer = (req: http.IncomingMessage): Effect.Effect<unknown, ProtocolInvariantError> =>
+    const answer = (
+      req: http.IncomingMessage,
+      reqUrl: URL,
+    ): Effect.Effect<unknown, ProtocolInvariantError> =>
       Effect.suspend((): Effect.Effect<unknown, ProtocolInvariantError> => {
-        const { pathname } = new URL(req.url ?? "/", "http://orchestrator");
-        const route = `${req.method} ${pathname}`;
+        const route = `${req.method} ${reqUrl.pathname}`;
         if (route === "POST /v1/cloud-agents") return createAgent(req);
         const at = /^POST \/v1\/nodes\/([^/]+)\/(open|sync|launches\/([^/]+)\/secrets)$/.exec(route);
         const nodeId = at?.[1] ?? "";
         if (!at || !IDENTIFIER.test(nodeId)) return Effect.fail(refuse("NOT_FOUND", "No such route"));
+        if (at[3] !== undefined && !LAUNCH_ID.test(at[3])) {
+          return Effect.fail(refuse("NOT_FOUND", "No such route"));
+        }
         const token = bearerToken(req.headers.authorization);
         if (token === null || !isNodeToken(opts.nodeSecret, nodeId, token)) {
           return Effect.fail(refuse("UNAUTHENTICATED", "Node token is invalid"));
@@ -373,8 +395,30 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
 
     const handle = (req: http.IncomingMessage, res: http.ServerResponse): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const reqUrl = new URL(req.url ?? "/", "http://orchestrator");
+        const respond = (status: number, body: unknown): void => {
+          if (res.destroyed) return;
+          // 请求体可能没有读完，出错时不再复用连接。
+          if (status >= 400) res.setHeader("Connection", "close");
+          res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify(body));
+        };
+
+        const reqUrl = parseRequestUrl(req.url, "http://orchestrator");
+        if (!reqUrl) {
+          respond(400, { code: "INVALID_REQUEST", message: "Malformed request URL", retryable: false });
+          return;
+        }
+
         if (req.method === "GET" && reqUrl.pathname === "/metrics") {
+          const gate = authorizeMetricsRequest(req, {
+            metricsToken: opts.metricsToken,
+            trustForwardedFor: opts.trustForwardedFor,
+          });
+          if (!gate.allowed) {
+            if (gate.status === 401) res.setHeader("WWW-Authenticate", "Bearer");
+            respond(gate.status, { code: gate.reason, message: gate.reason, retryable: false });
+            return;
+          }
           const wantsJson =
             reqUrl.searchParams.get("format") === "json" ||
             String(req.headers.accept ?? "").includes("application/json");
@@ -395,14 +439,7 @@ const makeOrchestrator = (opts: OrchestratorOptions, spanRecorder: InMemorySpanR
           return;
         }
 
-        const respond = (status: number, body: unknown): void => {
-          if (res.destroyed) return;
-          // 请求体可能没有读完，出错时不再复用连接。
-          if (status >= 400) res.setHeader("Connection", "close");
-          res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-          res.end(JSON.stringify(body));
-        };
-        const exit = yield* Effect.exit(answer(req));
+        const exit = yield* Effect.exit(answer(req, reqUrl));
         if (Exit.isSuccess(exit)) {
           respond(200, exit.value);
           return;

@@ -119,16 +119,20 @@ export function startNodeAgent(opts: {
     opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
 
   const call = <T>(route: string, body: object, timeoutMs = REQUEST_TIMEOUT_MS) =>
-    requestJson<T>(`${opts.orchestratorUrl.replace(/\/$/, "")}/v1/nodes/${opts.nodeId}/${route}`, {
-      method: "POST",
-      token: opts.nodeToken,
-      body,
-      timeoutMs,
-    });
+    requestJson<T>(
+      `${opts.orchestratorUrl.replace(/\/$/, "")}/v1/nodes/${encodeURIComponent(opts.nodeId)}/${route}`,
+      {
+        method: "POST",
+        token: opts.nodeToken,
+        body,
+        timeoutMs,
+      },
+    );
 
   const brains = new BrainReconciler(
     opts.runner,
-    (launchId) => runtime.runPromise(call<BrainSecrets>(`launches/${launchId}/secrets`, {})),
+    (launchId) =>
+      runtime.runPromise(call<BrainSecrets>(`launches/${encodeURIComponent(launchId)}/secrets`, {})),
     notice,
   );
 

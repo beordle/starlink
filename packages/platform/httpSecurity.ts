@@ -1,0 +1,193 @@
+/**
+ * HTTP / Upgrade / 原始套接字响应边界安全原语。
+ *
+ * 所有对外 HTTP 服务（网关、编排方、cloudfs-metadata、机器直连入口、引擎回环端点）统一收口到这里：
+ * 1. `parseRequestUrl`：安全解析 `req.url`，绝不向 Node.js 同步事件回调抛出未捕获 `TypeError [ERR_INVALID_URL]`；
+ * 2. `readBoundedBody`：同时强制字节上限与短请求体超时（防 Slowloris 长挂）；
+ * 3. `formatRawHttpResponseHead`：对状态行与所有头名/头值执行 `http.validateHeaderName` / `http.validateHeaderValue`，
+ *    根治原始 socket 写入场景的 CRLF 注入与 HTTP 响应拆分；
+ * 4. `authorizeMetricsRequest`：`/metrics` 最严默认访问控制（默认仅允许直连本机回环且无代理转发头；
+ *    启用反代 `trustForwardedFor` 或配置 `metricsToken` 时强制 Bearer 令牌常时间校验）。
+ */
+import { timingSafeEqual } from "node:crypto";
+import * as http from "node:http";
+
+import { ProtocolInvariantError } from "@starlink/gateway-contracts";
+
+const DEFAULT_BODY_TIMEOUT_MS = 10_000;
+const MAX_REQUEST_URL_BYTES = 16 * 1024;
+const SAFE_STATUS_TEXT = /^[A-Za-z0-9 _.-]{0,64}$/;
+
+/** 安全解析 HTTP/Upgrade 的 `req.url`；非法 URL、超长 URL 或含控制字符时返回 `null`。 */
+export function parseRequestUrl(rawUrl: string | undefined, base: string): URL | null {
+  const target = rawUrl ?? "/";
+  if (
+    target.length === 0 ||
+    Buffer.byteLength(target, "utf8") > MAX_REQUEST_URL_BYTES ||
+    /[\x00-\x1f\x7f]/.test(target)
+  ) {
+    return null;
+  }
+  try {
+    return new URL(target, base);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 有界读取 HTTP 请求体（字节上限 + 独立超时，防 Slowloris 慢滴挂死连接）。
+ * 超长抛出 `REQUEST_BODY_TOO_LARGE`，超时抛出 `REQUEST_BODY_TIMEOUT`。
+ */
+export async function readBoundedBody(
+  req: http.IncomingMessage,
+  opts: {
+    readonly maxBytes: number;
+    readonly timeoutMs?: number;
+  },
+): Promise<string> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_BODY_TIMEOUT_MS;
+  return await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+    };
+
+    const fail = (err: ProtocolInvariantError): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new ProtocolInvariantError("REQUEST_BODY_TIMEOUT", "Request body read timed out", false));
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      size += buf.byteLength;
+      if (size > opts.maxBytes) {
+        fail(new ProtocolInvariantError("REQUEST_BODY_TOO_LARGE", "Request body too large", false));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+
+    const onError = (): void => {
+      fail(new ProtocolInvariantError("INVALID_REQUEST", "Request body stream error", false));
+    };
+
+    const onAborted = (): void => {
+      fail(new ProtocolInvariantError("INVALID_REQUEST", "Request body aborted", false));
+    };
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onError);
+    req.once("aborted", onAborted);
+  });
+}
+
+/**
+ * 校验并序列化原始 `HTTP/1.1` 响应头，杜绝状态行与响应头 CRLF 注入。
+ */
+export function formatRawHttpResponseHead(
+  status: number,
+  statusText: string,
+  headers: Readonly<Record<string, string | readonly string[] | undefined>>,
+): string {
+  if (!Number.isInteger(status) || status < 100 || status > 599) {
+    throw new ProtocolInvariantError("PROTOCOL_ERROR", "Invalid HTTP status code", false);
+  }
+  const cleanText = SAFE_STATUS_TEXT.test(statusText) ? statusText : (http.STATUS_CODES[status] ?? "");
+  const lines: string[] = [`HTTP/1.1 ${status}${cleanText ? ` ${cleanText}` : ""}`];
+  for (const [name, rawValue] of Object.entries(headers)) {
+    if (rawValue === undefined) continue;
+    try {
+      http.validateHeaderName(name);
+    } catch {
+      throw new ProtocolInvariantError("PROTOCOL_ERROR", "Invalid HTTP response header name", false);
+    }
+    const items = Array.isArray(rawValue) ? rawValue : [rawValue];
+    for (const item of items) {
+      if (typeof item !== "string") {
+        throw new ProtocolInvariantError("PROTOCOL_ERROR", "HTTP response header value must be string", false);
+      }
+      try {
+        http.validateHeaderValue(name, item);
+      } catch {
+        throw new ProtocolInvariantError("PROTOCOL_ERROR", "Invalid HTTP response header value", false);
+      }
+      lines.push(`${name}: ${item}`);
+    }
+  }
+  return `${lines.join("\r\n")}\r\n\r\n`;
+}
+
+const LOOPBACK_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+function safeTokenEquals(expected: string, actual: string): boolean {
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(actual, "utf8");
+  if (a.byteLength !== b.byteLength) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * `/metrics` 访问控制（最严默认）：
+ * 1. 配置了 `metricsToken` 时，始终要求 `Authorization: Bearer <metricsToken>` 常时间匹配；
+ * 2. 未配置 `metricsToken` 时：
+ *    - 若启用了 `trustForwardedFor`（位于反向代理后），默认一律拒绝（403）；
+ *    - 若请求携带 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头，一律拒绝（403）；
+ *    - 仅允许直接来自本机回环套接字（`127.0.0.1` / `::1` / `::ffff:127.0.0.1`）的本机抓取。
+ */
+export function authorizeMetricsRequest(
+  req: http.IncomingMessage,
+  opts?: {
+    readonly metricsToken?: string;
+    readonly trustForwardedFor?: boolean;
+  },
+): { readonly allowed: true } | { readonly allowed: false; readonly status: 401 | 403; readonly reason: string } {
+  const token = opts?.metricsToken;
+  if (token !== undefined && token.length > 0) {
+    const auth = req.headers.authorization;
+    const provided = typeof auth === "string" ? /^Bearer +(\S+)$/i.exec(auth)?.[1] : undefined;
+    if (!provided || !safeTokenEquals(token, provided)) {
+      return { allowed: false, status: 401, reason: "METRICS_UNAUTHORIZED" };
+    }
+    return { allowed: true };
+  }
+
+  if (opts?.trustForwardedFor) {
+    return { allowed: false, status: 403, reason: "METRICS_REQUIRES_TOKEN_BEHIND_PROXY" };
+  }
+  if (
+    req.headers["x-forwarded-for"] !== undefined ||
+    req.headers["forwarded"] !== undefined ||
+    req.headers["x-real-ip"] !== undefined
+  ) {
+    return { allowed: false, status: 403, reason: "METRICS_FORWARDED_DENIED" };
+  }
+  const remote = req.socket?.remoteAddress ?? "";
+  if (!LOOPBACK_ADDRS.has(remote)) {
+    return { allowed: false, status: 403, reason: "METRICS_LOOPBACK_ONLY" };
+  }
+  return { allowed: true };
+}

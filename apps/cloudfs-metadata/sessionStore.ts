@@ -64,6 +64,13 @@ export class SessionConflict extends Error {
   }
 }
 
+/** 提交本身不合法（如重复 `pack_id`）；应返回 400 而不是 503，防止客户端无限重试。 */
+export class InvalidCommitError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 interface SessionRow {
   readonly term: number;
   readonly version: number;
@@ -139,9 +146,17 @@ export class SessionStore {
       if (String(row.version) !== request.base_version) throw new SessionConflict("stale_version");
       const remove = this.db.prepare("DELETE FROM packs WHERE session = ? AND pack_id = ?");
       for (const id of request.removed) remove.run(session, id);
-      this.db
-        .prepare("INSERT INTO packs (session, pack_id, pack_json) VALUES (?, ?, ?)")
-        .run(session, request.added.id, JSON.stringify(request.added));
+      try {
+        this.db
+          .prepare("INSERT INTO packs (session, pack_id, pack_json) VALUES (?, ?, ?)")
+          .run(session, request.added.id, JSON.stringify(request.added));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("UNIQUE") || (err as { errcode?: number })?.errcode === 2067) {
+          throw new InvalidCommitError("duplicate_pack_id");
+        }
+        throw err;
+      }
       this.db
         .prepare(
           `UPDATE sessions SET version = version + 1, committed_term = term, log_position = ?, last_commit = ?

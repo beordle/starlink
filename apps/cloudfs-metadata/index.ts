@@ -22,6 +22,11 @@ import * as Scope from "effect/Scope";
 
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import {
+  authorizeMetricsRequest,
+  parseRequestUrl,
+  readBoundedBody,
+} from "@starlink/platform/httpSecurity";
+import {
   incrementCounter,
   makeInMemorySpanRecorder,
   renderPrometheusMetricsEffect,
@@ -29,10 +34,18 @@ import {
 } from "@starlink/platform/observability";
 import { safeParseJsonText } from "@starlink/platform/wireSchemas";
 
-import { SessionConflict, SessionStore, type Pack, type SessionCommit } from "./sessionStore.ts";
+import {
+  InvalidCommitError,
+  SessionConflict,
+  SessionStore,
+  type Pack,
+  type SessionCommit,
+} from "./sessionStore.ts";
 import { endSessionToken, isToken, sessionToken } from "./sessionToken.ts";
 
 const MAX_BODY_BYTES = 256 * 1024;
+const BODY_TIMEOUT_MS = 10_000;
+const MAX_REMOVED_PACKS_PER_COMMIT = 2_048;
 const MAX_PACKS_PER_PAGE = 1_000;
 const SESSION_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 const DECIMAL = /^\d{1,20}$/;
@@ -71,18 +84,18 @@ const SessionCommitSchema = Schema.Struct({
   added: Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((pack) => typeof pack["id"] === "string" && DECIMAL.test(pack["id"])),
   ),
-  removed: Schema.Array(DecimalString),
+  removed: Schema.Array(DecimalString).check(Schema.isMaxLength(MAX_REMOVED_PACKS_PER_COMMIT)),
 });
 
 async function readBody(req: http.IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.byteLength;
-    if (size > MAX_BODY_BYTES) throw new RequestRefused(413, "too_large");
-    chunks.push(chunk);
+  try {
+    return await readBoundedBody(req, { maxBytes: MAX_BODY_BYTES, timeoutMs: BODY_TIMEOUT_MS });
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === "REQUEST_BODY_TOO_LARGE") throw new RequestRefused(413, "too_large");
+    if (code === "REQUEST_BODY_TIMEOUT") throw new RequestRefused(408, "request_timeout");
+    throw invalid();
   }
-  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** 包里除编号以外的内容原样保存，不解释；外层帧结构经 `effect/Schema` 严格校验。 */
@@ -116,6 +129,8 @@ export async function startCloudfsMetadata(opts: {
   readonly secret: string;
   readonly host?: string;
   readonly port?: number;
+  readonly metricsToken?: string;
+  readonly trustForwardedFor?: boolean;
   readonly platform?: PlatformLayer;
 }): Promise<CloudfsMetadataHandle> {
   sessionToken(opts.secret, ""); // 密钥太短时在启动时就报错。
@@ -133,10 +148,9 @@ export async function startCloudfsMetadata(opts: {
     );
     const serve = yield* FiberSet.makeRuntime();
 
-    const answer = (req: http.IncomingMessage): Effect.Effect<unknown, unknown> =>
+    const answer = (req: http.IncomingMessage, url: URL): Effect.Effect<unknown, unknown> =>
       Effect.gen(function* () {
         yield* incrementCounter(metadataRequestsTotal);
-        const url = new URL(req.url ?? "/", "http://metadata");
         const [root, session, ...action] = url.pathname.split("/").slice(1);
         if (root !== "sessions" || !session || !SESSION_NAME.test(session)) {
           return yield* Effect.fail(new RequestRefused(404, "not_found"));
@@ -187,8 +201,34 @@ export async function startCloudfsMetadata(opts: {
 
     const handle = (req: http.IncomingMessage, res: http.ServerResponse): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const url = new URL(req.url ?? "/", "http://metadata");
+        const respond = (status: number, body: unknown): void => {
+          if (res.destroyed) return;
+          const text = JSON.stringify(body);
+          // 正文可能没有读完，出错时不再复用连接。
+          if (status >= 400 && status !== 409) res.setHeader("Connection", "close");
+          res.writeHead(status, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(text),
+          });
+          res.end(text);
+        };
+
+        const url = parseRequestUrl(req.url, "http://metadata");
+        if (!url) {
+          respond(400, { error: "invalid_request" });
+          return;
+        }
+
         if (req.method === "GET" && url.pathname === "/metrics") {
+          const gate = authorizeMetricsRequest(req, {
+            metricsToken: opts.metricsToken,
+            trustForwardedFor: opts.trustForwardedFor,
+          });
+          if (!gate.allowed) {
+            if (gate.status === 401) res.setHeader("WWW-Authenticate", "Bearer");
+            respond(gate.status, { error: gate.reason });
+            return;
+          }
           const wantsJson =
             url.searchParams.get("format") === "json" ||
             String(req.headers.accept ?? "").includes("application/json");
@@ -210,25 +250,14 @@ export async function startCloudfsMetadata(opts: {
           return;
         }
 
-        const respond = (status: number, body: unknown): void => {
-          if (res.destroyed) return;
-          const text = JSON.stringify(body);
-          // 正文可能没有读完，出错时不再复用连接。
-          if (status >= 400 && status !== 409) res.setHeader("Connection", "close");
-          res.writeHead(status, {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(text),
-          });
-          res.end(text);
-        };
-
-        const exit = yield* Effect.exit(answer(req));
+        const exit = yield* Effect.exit(answer(req, url));
         if (Exit.isSuccess(exit)) {
           respond(200, exit.value);
           return;
         }
         const err = Cause.squash(exit.cause);
         if (err instanceof SessionConflict) respond(409, { error: err.reason });
+        else if (err instanceof InvalidCommitError) respond(400, { error: err.message });
         else if (err instanceof RequestRefused) respond(err.status, { error: err.message });
         else respond(503, { error: "unavailable" });
       });
