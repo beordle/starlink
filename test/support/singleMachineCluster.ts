@@ -335,6 +335,7 @@ async function startL7LoadBalancer(): Promise<LocalL7LoadBalancer> {
       p.startsWith("/v1/agent-enrollments") ||
       p.startsWith("/northbound") ||
       p.startsWith("/southbound/machine") ||
+      p.startsWith("/m/") ||
       p.startsWith("/v1/machines/") ||
       p.startsWith("/southbound/control") ||
       p.startsWith("/southbound/data") ||

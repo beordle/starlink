@@ -221,17 +221,17 @@ sudo node apps/vmia-node/bin.ts --config node.json
 npm ci
 npm run mock          # 全 mock 演示：不需要账号、服务器或模型，几秒走完唤醒、执行、节点断电、换节点、删数据
 npm run typecheck     # TypeScript 5.9.3 --strict --noUncheckedIndexedAccess (0 errors)
-npm test              # 全量单测、属性测试、多 Pod / 多端 DST、Effect 混沌中断零泄漏审计、Schema↔Arbitrary Fuzz、真双 Pod 多进程 E2E、真 QuickJS WASM E2E 与 G.8–G.10 红队安全回归
+npm test              # 全量单测、属性测试、多 Pod / 多端 DST、Effect v4 原语与混沌中断零泄漏审计、Schema↔Arbitrary Fuzz、真双 Pod 多进程 E2E、真 QuickJS WASM E2E、单机 7 进程全栈 Chaos GameDay + Linux /proc Soak 审计与 G.8–G.10 红队安全回归
 sudo env "PATH=$PATH" npm run test:linux   # 节点程序：真实的 cgroup、系统用户与防火墙，vmia 用替身 (4/4)
 npm run test:probes   # B1..B32 四轮分布式/多租户安全/ACP沙箱/半开连接对抗探针 -> 32/32 OK（`-- --shard=1/3` 分片，`-- B11` 单跑）
-npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器、宿主机内核与隧道池上重放并逐步比对（含 100% 动作覆盖率断言）
-npm run test:mutations # 防空壳变异门禁：在临时副本中破坏协议模型与真实 TS 实现的关键守卫，确认 TLC/test:model/Lean 必报错（加 -- --all 含全部 Lean 变异，每晚定时全量运行）
-npm run verify:model  # 逐个模型穷举检查协议性质，约 4 分钟，需要 Java 17
-npm run verify:liveness # 用 TLC 检查全部 11 个已上线模型的弱公平活性（eventually / leadsTo），证明不会活锁或永久卡在队列/排空/隧道占用
-npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的任意规模证明（全部 11 个已上线模型）；首次要构建 Lean 的依赖，约一刻钟、5 GB
+npm run test:model    # 用 specs/ 的模型生成操作序列，在真实账本、派发器、宿主机内核、隧道池、删除流水线、身份配对及真实 HTTP/WSS + SQLite WAL 端到端网络栈上重放并逐步比对（含 100% 动作覆盖率断言）
+npm run test:mutations # 防空壳变异门禁：在临时副本中破坏协议模型与真实 TS 实现的关键守卫，确认 TLC/test:model/Lean 必报错（加 -- --all 含全部 14 个模型的 Lean 变异，每晚定时全量运行）
+npm run verify:model  # 逐个模型穷举检查协议性质（全部 14 个模型），约 4–12 分钟，需要 Java 17
+npm run verify:liveness # 用 TLC 检查全部 14 个模型的弱公平活性（eventually / leadsTo），证明不会活锁或永久卡在队列/排空/隧道占用/切流/跨层流程
+npm run verify:proofs # 用 Lean 检查 specs/proofs/ 里的任意规模证明（全部 14/14 模型，含多 Cell 切流、身份配对/密钥轮换与跨层端到端组合模型）；首次要构建 Lean 的依赖，约一刻钟、5 GB
 ```
 
-`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 与 `verify:liveness` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，已覆盖全部 11 个已上线模型（数据删除、编排、信箱、网络、机器绑定、云端启动授权、客户端离线发件箱、按需隧道转发、崩溃恢复、滚动升级、云端唤醒；仅多集群 `cells.qnt` 待多集群启用时再补）。改了模型规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
+`test:model` 失败时会输出种子和完整的动作序列，用 `QUINT_SEED=0x…` 重现；`QUINT_TRACES` 调整序列条数。模型是协议的可执行版本，各自的范围见规范 §6.2 第 6 条，改动协议规则时先改它。`verify:model` 与 `verify:liveness` 只说明小规模场景里没有反例；`verify:proofs` 证明的性质对任意规模、任意多步都成立，已覆盖全部 14 份模型（数据删除、编排、信箱、网络、机器绑定、云端启动授权、客户端离线发件箱、按需隧道转发、崩溃恢复、滚动升级、云端唤醒、多 Cell 切流、身份配对与 90 天双密钥轮换、跨层端到端组合）。改了模型规则，证明会随之失效，须一并改好。首次运行会从 GitHub 下载 Quint 的模拟器与模型检查器。`test:model` 的各个文件并行运行，因此先单独运行一次模拟器，让下载只发生一次。
 
 ### 全 mock 世界
 

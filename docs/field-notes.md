@@ -73,3 +73,11 @@
 - ACP 工作区文件沙箱检查绝不能用 `fs.existsSync` 向上找最近存在的祖先：`existsSync` 会跟随软链并对**悬空软链**（目标尚不存在）返回 `false`，导致写入时直接沿悬空软链在工作区外创建文件！必须用 `fs.lstatSync` 逐跳识别并展开符号链接，再配合逐级安全 `mkdir` 与 `O_NOFOLLOW` 打开文件（见 `packages/agent-host-runtime/t3EffectAcpProvider.ts` 与 `test/redteam-acp-symlink.test.ts`）。
 - 网关 `forwardableHeaders` 过滤 `Connection` 点名的逐跳头时必须对键名做大小写无关遍历（宿主机 JSON 响应头可能发大写 `Connection`），且 `parseResponseHead` 必须同时限制响应头条数（128）与总字节（16 KiB）并在主域拒绝 `image/svg+xml` / `text/xml` / `application/xml`。
 - 机器直连 `machineDirectOrigin` 除检查 `pathname`/`search`/`username` 外，还必须拒绝 `password`/`hash`、云元数据（`169.254.0.0/16`、`fd00:ec2::254`、`metadata.google.internal`）、IPv4 映射 IPv6（`::ffff:...`）、未指定地址（`0.0.0.0`、`[::]`）并在非回环网关上禁止回环；大脑侧 `engineEndpoint.ts` 拨号前须二次校验且绝不跟随 HTTP 3xx 跳转。
+
+## 单机 7 进程真集群与多 Pod SQLite WAL 踩坑（PR 50–53）
+
+- **无状态 L7 轮询与单 Pod 内存态**：单机 7 进程双网关 Pod 经 L7 负载均衡实测直接暴露了两处单 Pod 内存态假设：① 一次性北向票据曾存在单 Pod 内存 `redisWsTickets`，经无状态 L7 轮询 `POST /v1/ws-tickets` 与 `WS /northbound` 会跨 Pod 返回 401；② `machine_presence` 未落盘 `direct_url`，机器连 Pod 1、大脑连 Pod 2 时拿不到直连地址。两者现均已随控制库 `416 → 417` 迁移入共享 SQLite（`ws_tickets` 表与 `machine_presence.direct_url` 列）。
+- **多 OS 进程共享 SQLite WAL 必须设 `PRAGMA busy_timeout`**：多网关 Pod 或宿主机与外部快照进程（`VACUUM INTO`）同时执行 `BEGIN IMMEDIATE` 时，Node `DatabaseSync` 默认 `busy_timeout = 0`，会立刻抛 `SQLITE_BUSY` 导致误报 `503 CONTROL_PLANE_UNAVAILABLE`；现已在 `StatelessAgentGateway` 与 `startAgentHostDaemon` 统一设 `PRAGMA busy_timeout = 5000;`。
+- **宿主机启动异常绝不可泄漏文件锁**：`startAgentHostDaemon` 在取得 `lockHostData` 后执行 `PRAGMA journal_mode = WAL` 或 `new AgentHostRuntime` 抛错若未释放 `unlockData()`，云端 `runCloudHost` 重试会永远撞上本进程自己残留的锁（`HOST_DATA_IN_USE`）；现已在初始化全路径加 `try/catch` 统一释放 `db`、`runtime`、`machineExecution` 与 `unlockData()`。
+- **Effect v4.2.3 实战差异**：`Schema.TaggedError<Self>()("Tag", fields)` 为 v4 写法（非 `TaggedErrorClass`）；`Schedule.modifyDelay(({ duration }) => ...)` 接收单对象参数；`Stream.runCollect` 直接返回数组（非 `Chunk`）；`Effect.withSpan` 包裹对象字面量返回值时会拓宽联合字面量类型，需加 `satisfies` 保留收窄。
+
