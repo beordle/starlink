@@ -23,6 +23,7 @@ jobs:
       matrix:
         script:
           - typecheck
+          - lint:effect
           - test
           - test:probes -- --shard=1/3
           - test:probes -- --shard=2/3

@@ -3,10 +3,17 @@
  * 上报本机全部大脑，取回全部应有，然后照办。只主动向外连接。
  *
  * 编排方连不上时，运行中的大脑不受影响；节点程序重启后从 cgroup 认出它们。
+ * 节点认证令牌由 `effect/Redacted` 保护，`term` 经 `effect/TxRef` 维护，
+ * 同步重试采用 `Effect.retry` + `Schedule`，单大脑启停动作受 `Scope` 与 `FiberMap` 托管。
  */
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FiberMap from "effect/FiberMap";
+import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Scope from "effect/Scope";
+import * as TxRef from "effect/TxRef";
 
 import {
   NODE_SYNC_WAIT_MS,
@@ -20,7 +27,15 @@ import {
 } from "@starlink/gateway-contracts";
 
 import { platformLive, type PlatformLayer } from "@starlink/platform";
+import { makeStarlinkLoggerLayer } from "@starlink/platform/config";
 import { requestJson } from "@starlink/platform/requestJson";
+import { exponentialBackoffSchedule, retryWithSchedule } from "@starlink/platform/schedules";
+import {
+  makeSecret,
+  unwrapSecret,
+  wipeSecret,
+  type SecretString,
+} from "@starlink/platform/secrets";
 
 import type { BrainHost } from "./brainHost.ts";
 
@@ -42,15 +57,18 @@ export class BrainReconciler {
   private readonly stopping = new Set<string>();
   /** 应当在运行、本机却没有的启动：整台机器重启过。 */
   private gone: readonly string[] = [];
+  private readonly runAction: ((key: string, eff: Effect.Effect<void>) => void) | undefined;
 
   constructor(
     runner: BrainRunner,
     fetchSecrets: (launchId: string) => Promise<BrainSecrets>,
     notice: NoticeError,
+    runAction?: (key: string, eff: Effect.Effect<void>) => void,
   ) {
     this.runner = runner;
     this.fetchSecrets = fetchSecrets;
     this.notice = notice;
+    this.runAction = runAction;
   }
 
   observe(): BrainReport[] {
@@ -84,18 +102,34 @@ export class BrainReconciler {
   }
 
   private start({ launchId, dataSession, imageDigest }: DesiredBrain): void {
-    this.runner
-      .start({ launchId, dataSession, imageDigest }, () => this.fetchSecrets(launchId))
-      .catch((err) => this.notice("BRAIN_START_FAILED", err));
+    const task = Effect.tryPromise({
+      try: () => this.runner.start({ launchId, dataSession, imageDigest }, () => this.fetchSecrets(launchId)),
+      catch: (err) => err,
+    }).pipe(
+      Effect.catch((err) => Effect.sync(() => this.notice("BRAIN_START_FAILED", err))),
+    );
+    if (this.runAction) {
+      this.runAction(`start:${launchId}`, task);
+    } else {
+      void Effect.runPromise(task);
+    }
   }
 
   private stop(launchId: string): void {
     if (this.stopping.has(launchId)) return;
     this.stopping.add(launchId);
-    this.runner
-      .stop(launchId)
-      .catch((err) => this.notice("BRAIN_STOP_FAILED", err)) // 仍在运行，下次同步再停。
-      .finally(() => this.stopping.delete(launchId));
+    const task = Effect.tryPromise({
+      try: () => this.runner.stop(launchId),
+      catch: (err) => err,
+    }).pipe(
+      Effect.catch((err) => Effect.sync(() => this.notice("BRAIN_STOP_FAILED", err))),
+      Effect.ensuring(Effect.sync(() => this.stopping.delete(launchId))),
+    );
+    if (this.runAction) {
+      this.runAction(`stop:${launchId}`, task);
+    } else {
+      void Effect.runPromise(task);
+    }
   }
 }
 
@@ -108,13 +142,17 @@ export function startNodeAgent(opts: {
   readonly runner: BrainRunner;
   readonly orchestratorUrl: string;
   readonly nodeId: string;
-  readonly nodeToken: string;
+  readonly nodeToken: string | SecretString;
   /** 最多同时运行多少个大脑。 */
   readonly capacity: number;
   readonly onNotice?: (notice: { readonly code: string; readonly message: string }) => void;
   readonly platform?: PlatformLayer;
 }): NodeAgentHandle {
-  const runtime = ManagedRuntime.make(opts.platform ?? platformLive);
+  const redactedToken = makeSecret(unwrapSecret(opts.nodeToken), "nodeToken");
+  const runtime = ManagedRuntime.make(
+    Layer.mergeAll(opts.platform ?? platformLive, makeStarlinkLoggerLayer({ mode: "silent" })),
+  );
+  const scope = Effect.runSync(Scope.make());
   const notice: NoticeError = (code, err) =>
     opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
 
@@ -123,17 +161,23 @@ export function startNodeAgent(opts: {
       `${opts.orchestratorUrl.replace(/\/$/, "")}/v1/nodes/${encodeURIComponent(opts.nodeId)}/${route}`,
       {
         method: "POST",
-        token: opts.nodeToken,
+        token: unwrapSecret(redactedToken),
         body,
         timeoutMs,
       },
     );
+
+  const actionFibers = runtime.runSync(FiberMap.make<string, void, never>().pipe(Scope.provide(scope)));
+  const runAction = (key: string, eff: Effect.Effect<void>): void => {
+    runtime.runFork(FiberMap.run(actionFibers, key, eff, { onlyIfMissing: true }));
+  };
 
   const brains = new BrainReconciler(
     opts.runner,
     (launchId) =>
       runtime.runPromise(call<BrainSecrets>(`launches/${encodeURIComponent(launchId)}/secrets`, {})),
     notice,
+    runAction,
   );
 
   /** 同步一次；等待期间本机情况有变化，就放弃这次等待，立即重新上报。 */
@@ -157,20 +201,37 @@ export function startNodeAgent(opts: {
       if (!hasChanged()) yield* Effect.sleep(WATCH_MS);
     });
 
-  let term: number | null = null;
-  const loop = Effect.gen(function* () {
-    term ??= (yield* call<NodeOpened>("open", {})).term;
+  const termRef = Effect.runSync(TxRef.make<number | null>(null));
+  const syncStep = Effect.gen(function* () {
+    let term = yield* TxRef.get(termRef);
+    if (term === null) {
+      term = (yield* call<NodeOpened>("open", {})).term;
+      yield* TxRef.set(termRef, term);
+    }
     yield* syncOnce(term);
   }).pipe(
-    Effect.catchCause((cause) => {
-      const err = Cause.squash(cause);
-      if (err instanceof ProtocolInvariantError && err.code === "NODE_TERM_STALE") term = null;
-      notice("ORCHESTRATOR_SYNC_FAILED", err);
-      return Effect.sleep(RETRY_MS);
-    }),
-    Effect.forever,
+    Effect.tapCause((cause) =>
+      Effect.gen(function* () {
+        if (Cause.hasInterruptsOnly(cause)) return;
+        const err = Cause.squash(cause);
+        if (err instanceof ProtocolInvariantError && err.code === "NODE_TERM_STALE") {
+          yield* TxRef.set(termRef, null);
+        }
+        notice("ORCHESTRATOR_SYNC_FAILED", err);
+      }),
+    ),
   );
-  runtime.runFork(loop);
 
-  return { close: () => runtime.dispose() };
+  const loop = Effect.forever(
+    retryWithSchedule(syncStep, exponentialBackoffSchedule({ baseMs: RETRY_MS, maxMs: RETRY_MS })),
+  );
+  runtime.runSync(Effect.forkIn(loop, scope));
+
+  return {
+    close: async () => {
+      await runtime.runPromise(Scope.close(scope, Exit.void));
+      wipeSecret(redactedToken);
+      await runtime.dispose();
+    },
+  };
 }

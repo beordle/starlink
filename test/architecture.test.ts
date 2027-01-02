@@ -259,20 +259,72 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
   },
   {
     file: "apps/cloudfs-metadata/index.ts",
-    mustContain: [/Effect\.acquireRelease/, /ManagedRuntime\.make/, /FiberSet\.makeRuntime/, /Scope\.close/],
+    mustContain: [
+      /Effect\.acquireRelease/,
+      /ManagedRuntime\.make/,
+      /HttpRouter\.make/,
+      /acquireEffectHttpServer/,
+      /catchDomainErrorsToHttp/,
+      /makeSecret/,
+      /Scope\.close/,
+    ],
     mustNotContain: [
       [/\bJSON\.parse\s*\(/, "用 safeParseJsonText + effect/Schema 替代裸 JSON.parse"],
+      [/\bhttp\.createServer\s*\(/, "用 @starlink/platform/effectHttp 的 acquireEffectHttpServer 替代裸 http.createServer"],
+    ],
+  },
+  {
+    file: "apps/agent-orchestrator/index.ts",
+    mustContain: [
+      /HttpRouter\.make/,
+      /acquireEffectHttpServer/,
+      /Effect\.catchTags/,
+      /retryWithSchedule/,
+      /repeatWithSchedule/,
+      /TxRef\.make/,
+      /RcMap\.make/,
+      /makeSecret/,
+    ],
+    mustNotContain: [
+      [/\bhttp\.createServer\s*\(/, "用 @starlink/platform/effectHttp 的 acquireEffectHttpServer 替代裸 http.createServer"],
+      [/\bmakeBackoffStepper\b/, "用声明式 Effect.retry (retryWithSchedule) 替代手写退避步进器"],
     ],
   },
   {
     file: "apps/agent-gateway/index.ts",
-    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberHandle\.make/, /serverScope/],
+    mustContain: [
+      /Effect\.scoped/,
+      /Effect\.acquireRelease/,
+      /FiberHandle\.make/,
+      /FiberMap\.make/,
+      /PartitionedSemaphore\.makeUnsafe/,
+      /TxHashMap\.make/,
+      /HttpRouter\.make/,
+      /acquireEffectHttpServer/,
+      /serverScope/,
+    ],
     mustNotContain: [
       [/\bcancelDrainCutoff\b/, "用 drainCutoffFiber (FiberHandle) 替代手工 cancelDrainCutoff"],
       [/\bstopRechecking\b/, "用 serverScope 内常驻纤程替代手工 stopRechecking"],
-      [/\bstopHeartbeat\b/, "用每会话 sessionScope 替代手工 stopHeartbeat"],
+      [/\bstopHeartbeat\b/, "用 FiberMap 替代手工 stopHeartbeat"],
       [/\bcancelExpiry\b/, "用 expiryFiber (FiberHandle) 替代手工 cancelExpiry"],
+      [/\bhttp\.createServer\s*\(/, "用 @starlink/platform/effectHttp 的 acquireEffectHttpServer 替代裸 http.createServer"],
     ],
+  },
+  {
+    file: "apps/vmia-node/nodeAgent.ts",
+    mustContain: [/FiberMap\.make/, /TxRef\.make/, /retryWithSchedule/, /makeSecret/],
+    mustNotContain: [],
+  },
+  {
+    file: "packages/tunnel-forward/outputRelay.ts",
+    mustContain: [/Stream\.fromQueue/, /Stream\.takeWhile/, /Stream\.runForEach/],
+    mustNotContain: [],
+  },
+  {
+    file: "packages/access-tokens/index.ts",
+    mustContain: [/Cache\.make/, /Cache\.get/, /Cache\.invalidate/],
+    mustNotContain: [],
   },
 ];
 
@@ -338,4 +390,16 @@ test("HTTP 服务端边界禁止裸调 new URL(req.url)、禁止裸拼原始 HTT
     "NorthboundRpcEnvelopeSchema 禁止放任 params: Schema.Unknown，必须按方法逐一强校验",
   );
 });
+
+test("TypeScript AST 静态分析门禁：永久禁止引入裸 http.createServer / new Promise / 手写退避 / 凭据直出遥测 / async 回退", async () => {
+  const { runEffectAstLint } = await import("../scripts/effect-ast-lint.ts");
+  const report = runEffectAstLint(ROOT);
+  assert.ok(report.metrics.filesScanned >= 135, "应扫描全仓全部 apps/ 与 packages/ 源文件");
+  assert.equal(
+    report.violations.length,
+    0,
+    `AST 静态分析发现违规：\n${report.violations.map((v) => `  [${v.rule}] ${v.file}:${v.line} ${v.message}`).join("\n")}`,
+  );
+});
+
 

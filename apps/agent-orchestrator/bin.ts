@@ -9,9 +9,19 @@
  */
 import * as fs from "node:fs";
 
-import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
+import * as Effect from "effect/Effect";
 
-import { gatewayClientLayer, nodeToken, orchestratorJwks, startOrchestrator, type OrchestratorOptions } from "./index.ts";
+import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
+import { loadConfigFromEnv, optionalSecretConfig } from "@starlink/platform/config";
+import { makeSecret, unwrapSecret } from "@starlink/platform/secrets";
+
+import {
+  gatewayClientLayer,
+  nodeToken,
+  orchestratorJwks,
+  startOrchestrator,
+  type OrchestratorOptions,
+} from "./index.ts";
 
 interface OrchestratorConfig
   extends Omit<OrchestratorOptions, "gateway" | "clientAuthenticator" | "onNotice"> {
@@ -37,16 +47,23 @@ if ((fs.statSync(configFile).mode & 0o077) !== 0) {
 const { gateway, clientAuth, ...options } = JSON.parse(
   fs.readFileSync(configFile, "utf8"),
 ) as OrchestratorConfig;
-const privateKeyPem = fs.readFileSync(gateway.privateKeyFile, "utf8");
+const privateKeyPem = makeSecret(fs.readFileSync(gateway.privateKeyFile, "utf8"), "orchestratorPrivateKey");
+const envMetricsToken = Effect.runSync(loadConfigFromEnv(optionalSecretConfig("STARLINK_METRICS_TOKEN")));
 
 if (process.argv[2] === "jwks") {
-  process.stdout.write(`${JSON.stringify(await orchestratorJwks(privateKeyPem))}\n`);
+  process.stdout.write(`${JSON.stringify(await orchestratorJwks(unwrapSecret(privateKeyPem)))}\n`);
 } else if (process.argv[2] === "node-token") {
-  process.stdout.write(`${nodeToken(options.nodeSecret, process.argv[3] ?? "")}\n`);
+  process.stdout.write(`${nodeToken(unwrapSecret(options.nodeSecret), process.argv[3] ?? "")}\n`);
 } else {
   const orchestrator = await startOrchestrator({
     ...options,
-    gateway: gatewayClientLayer({ ...gateway, gatewayUrl: gateway.url, privateKeyPem }),
+    nodeSecret: makeSecret(unwrapSecret(options.nodeSecret), "nodeSecret"),
+    metricsToken: options.metricsToken ?? envMetricsToken,
+    gateway: gatewayClientLayer({
+      ...gateway,
+      gatewayUrl: gateway.url,
+      privateKeyPem: unwrapSecret(privateKeyPem),
+    }),
     clientAuthenticator: makeJwtClientAuthenticator({ ...clientAuth, jwks: loadJwks(clientAuth.jwks) }),
     onNotice: ({ code, message }) =>
       void process.stderr.write(`ORCHESTRATOR_NOTICE ${code}: ${message}\n`),

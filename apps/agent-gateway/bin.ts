@@ -15,9 +15,13 @@
  */
 import { readFileSync } from "node:fs";
 
+import * as Effect from "effect/Effect";
+
 import { makeMachineTicketSigner } from "@starlink/machine-link";
 
 import { loadJwks, makeJwtClientAuthenticator } from "@starlink/access-tokens";
+import { loadConfigFromEnv, optionalSecretConfig } from "@starlink/platform/config";
+import { makeOptionalSecret } from "@starlink/platform/secrets";
 import { startLiveGatewayServer } from "./index.ts";
 import { loadMailboxCipherFromFile } from "./mailboxCipher.ts";
 import { makeJwtOrchestratorAuthenticator } from "./orchestratorAuth.ts";
@@ -49,6 +53,9 @@ const orchestratorJwks = getArg("--orchestrator-jwks", "");
 const recheckMsRaw = getArg("--recheck-ms", "");
 const drainCutoffMsRaw = getArg("--drain-cutoff-ms", "");
 const drainCutoffMs = drainCutoffMsRaw ? Number(drainCutoffMsRaw) : undefined;
+const envMetricsToken = Effect.runSync(
+  loadConfigFromEnv(optionalSecretConfig("STARLINK_METRICS_TOKEN")),
+);
 
 const server = await startLiveGatewayServer({
   dbPath,
@@ -56,7 +63,7 @@ const server = await startLiveGatewayServer({
   gatewayId: getArg("--gateway-id", "") || undefined,
   publicUrl: getArg("--public-url", "") || undefined,
   trustForwardedFor: process.argv.includes("--trust-forwarded-for"),
-  metricsToken: getArg("--metrics-token", "") || undefined,
+  metricsToken: makeOptionalSecret(getArg("--metrics-token", "") || envMetricsToken, "metricsToken"),
   credentialRecheckMs: recheckMsRaw ? Number(recheckMsRaw) : undefined,
   drainTimings:
     drainCutoffMs !== undefined

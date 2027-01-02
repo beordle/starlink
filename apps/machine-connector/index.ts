@@ -32,6 +32,7 @@ import {
   type SouthProofClaims,
 } from "@starlink/gateway-contracts";
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
+import { jitteredReconnectSchedule, makeBackoffStepper } from "@starlink/platform/schedules";
 import { decodeGatewayToMachineFrame } from "@starlink/platform/wireSchemas";
 import { bearerTicket, readCodexVersion, verifyMachineTicket } from "@starlink/machine-link";
 import { makeLocalEndpointServer, type LocalRequestHead } from "@starlink/tunnel-forward/localEndpoint";
@@ -104,7 +105,7 @@ export async function startMachineConnector(opts: {
 }): Promise<MachineConnectorHandle> {
   const platform = opts.platform ?? platformLive;
   const runtime = ManagedRuntime.make(platform);
-  const { timers, network, random } = await runtime.runPromise(openPlatform);
+  const { timers, network } = await runtime.runPromise(openPlatform);
   const { machineId } = requireMachineIdentity(opts.stateDir);
   const keyStore = opts.keyStore ?? machineKeyStore(opts.stateDir);
   const directUrl = opts.direct && machineDirectOrigin(opts.direct.publicUrl);
@@ -128,7 +129,14 @@ export async function startMachineConnector(opts: {
   let gatewayClockOffsetMs = 0;
   let isOnline = false;
   let credentialRejected = false;
-  let failures = 0;
+  const reconnectBackoff = await runtime.runPromise(
+    makeBackoffStepper(
+      jitteredReconnectSchedule({
+        baseMs: opts.reconnectDelayMs ?? 500,
+        maxMs: MAX_RECONNECT_DELAY_MS,
+      }),
+    ),
+  );
 
   const admit = async (stream: InboundTunnelStream, head: LocalRequestHead): Promise<void> => {
     if (!ticketKey) throw new Error("Not connected");
@@ -319,13 +327,7 @@ export async function startMachineConnector(opts: {
 
         // 稳定期计时归属当前会话 Scope：连接一断即自动中断，不留悬空定时器。
         yield* Effect.forkScoped(
-          Effect.sleep(`${STABLE_AFTER_MS} millis`).pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                failures = 0;
-              }),
-            ),
-          ),
+          Effect.sleep(`${STABLE_AFTER_MS} millis`).pipe(Effect.andThen(reconnectBackoff.reset)),
         );
 
         const closeInfo = yield* Deferred.await(closedDeferred);
@@ -346,9 +348,7 @@ export async function startMachineConnector(opts: {
         });
         return;
       }
-      const base = Math.min(MAX_RECONNECT_DELAY_MS, (opts.reconnectDelayMs ?? 500) * 2 ** failures);
-      failures = Math.min(failures + 1, 16);
-      const delayMs = base * (0.5 + random() / 2);
+      const delayMs = yield* reconnectBackoff.nextDelayMs;
       yield* Effect.sleep(`${delayMs} millis`);
     }
   });

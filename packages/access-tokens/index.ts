@@ -5,7 +5,9 @@
  * 账号系统对外只需提供公钥（JWKS），因此更换登录方式不影响它们。
  */
 import * as fs from "node:fs";
+import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import {
   createLocalJWKSet,
@@ -38,6 +40,8 @@ const ALLOWED_ALGORITHMS = ["EdDSA", "Ed25519", "ES256", "RS256", "PS256"];
 const MAX_BEARER_TOKEN_BYTES = 16 * 1024;
 const DEFAULT_JWKS_TIMEOUT_MS = 5_000;
 const DEFAULT_JWKS_MAX_BYTES = 256 * 1024;
+const DEFAULT_JWKS_CACHE_TTL_MS = 5_000;
+const DEFAULT_JWKS_CACHE_CAPACITY = 32;
 
 /** 这些错误说明公钥取不到，而不是令牌有问题，客户端应当重试而不是要求重新登录。 */
 const isKeySourceFailure = (err: unknown): boolean =>
@@ -49,47 +53,84 @@ const isKeySourceFailure = (err: unknown): boolean =>
 const unauthenticated = (message: string): ProtocolInvariantError =>
   new ProtocolInvariantError("UNAUTHENTICATED", message, false);
 
-/** 有界读取远端 JWKS：经 `@starlink/platform` 网络通道拉取，并限制单次响应体积，防止超大响应体拖垮进程内存。 */
-function makeBoundedJwksFetch(baseFetch: typeof fetch, maxBytes: number) {
-  return async (url: string, options?: RequestInit): Promise<Response> => {
-    const res = await baseFetch(url, options);
-    const contentLengthHeader = res.headers.get("content-length");
-    if (contentLengthHeader !== null) {
-      const declared = Number(contentLengthHeader);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        await res.body?.cancel().catch(() => {});
-        throw new Error(`JWKS response Content-Length (${declared}) exceeds limit (${maxBytes})`);
-      }
-    }
-    if (!res.body) return res;
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new Error(`JWKS response body exceeds limit (${maxBytes} bytes)`);
+interface CachedJwksResponse {
+  readonly body: Uint8Array;
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: readonly [string, string][];
+}
+
+/** 有界读取远端 JWKS，并用 `effect/Cache` 做有界容量 + 短 TTL 单飞去重，防止密钥轮换并发惊群。 */
+function makeBoundedJwksFetch(
+  baseFetch: typeof fetch,
+  maxBytes: number,
+  cacheTtlMs = DEFAULT_JWKS_CACHE_TTL_MS,
+) {
+  const fetchRaw = (url: string, options?: RequestInit): Effect.Effect<CachedJwksResponse, Error> =>
+    Effect.tryPromise({
+      try: async () => {
+        const res = await baseFetch(url, options);
+        const contentLengthHeader = res.headers.get("content-length");
+        if (contentLengthHeader !== null) {
+          const declared = Number(contentLengthHeader);
+          if (Number.isFinite(declared) && declared > maxBytes) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`JWKS response Content-Length (${declared}) exceeds limit (${maxBytes})`);
+          }
         }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return new Response(merged, {
-      status: res.status,
-      statusText: res.statusText,
-      headers: res.headers,
+        const headers = [...res.headers.entries()];
+        if (!res.body) {
+          return { body: new Uint8Array(0), status: res.status, statusText: res.statusText, headers };
+        }
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new Error(`JWKS response body exceeds limit (${maxBytes} bytes)`);
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return { body: merged, status: res.status, statusText: res.statusText, headers };
+      },
+      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+    });
+
+  let pendingOptions: RequestInit | undefined;
+  const cache = Effect.runSync(
+    Cache.make<string, CachedJwksResponse, Error>({
+      capacity: DEFAULT_JWKS_CACHE_CAPACITY,
+      timeToLive: Duration.millis(cacheTtlMs),
+      lookup: (url) => fetchRaw(url, pendingOptions),
+    }),
+  );
+
+  return async (url: string, options?: RequestInit): Promise<Response> => {
+    pendingOptions = options;
+    const entry = await Effect.runPromise(
+      Cache.get(cache, url).pipe(
+        Effect.tapCause(() => Cache.invalidate(cache, url)),
+      ),
+    );
+    return new Response(new Uint8Array(entry.body), {
+      status: entry.status,
+      statusText: entry.statusText,
+      headers: [...entry.headers],
     });
   };
 }

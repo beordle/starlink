@@ -5,6 +5,15 @@
  *
  * 数据库是全部大脑数据的目录，丢失后对象存储里的内容无法还原，须单独备份。
  */
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+
+import {
+  loadConfigFromEnv,
+  optionalSecretConfig,
+  requiredSecretConfig,
+} from "@starlink/platform/config";
+
 import { startCloudfsMetadata } from "./index.ts";
 
 function getArg(flag: string): string | undefined {
@@ -13,12 +22,21 @@ function getArg(flag: string): string | undefined {
 }
 
 const dbPath = getArg("--db");
-const secret = process.env["CLOUDFS_SECRET"];
-if (!dbPath || !secret) throw new Error("Missing required --db or CLOUDFS_SECRET");
+if (!dbPath) throw new Error("Missing required --db");
+
+const envConfig = Effect.runSync(
+  loadConfigFromEnv(
+    Config.all({
+      secret: requiredSecretConfig("CLOUDFS_SECRET", 32),
+      metricsToken: optionalSecretConfig("STARLINK_METRICS_TOKEN"),
+    }),
+  ),
+);
 
 const service = await startCloudfsMetadata({
   dbPath,
-  secret,
+  secret: envConfig.secret,
+  metricsToken: getArg("--metrics-token") ?? envConfig.metricsToken,
   host: getArg("--host"),
   port: Number(getArg("--port") ?? 7600),
 });

@@ -1,10 +1,10 @@
 # 路线图
 
-更新于 2027-01-02，对应 `main` 最新安全审计最严默认收口（PR 54）。做完一项就改这里；为什么这样设计写在 [docs/decisions.md](docs/decisions.md)，不写在这里。
+更新于 2027-01-02，对应 `main` 最新 Effect v4 全力架构升级与 TypeScript AST 静态门禁（PR 55）。做完一项就改这里；为什么这样设计写在 [docs/decisions.md](docs/decisions.md)，不写在这里。
 
 ## 现在到哪了
 
-协议、网关、宿主机、机器端、云端编排的代码都已写完并合并，在全 mock 世界与**单机准生产级 7 进程真集群 + 双 QuickJS WASM + 字节级 TCP 混沌代理 + Linux `/proc` Soak 审计**里均已跑通整条链路，并已完成全仓 10 大类安全审计漏洞（HTTP/WS 边界崩溃与 Slowloris、`/metrics` 最严默认隔离与 Span 脱敏、机器直连私网封禁与 DNS 重绑定、`vmia-node` root 边界注入、跨租户离线侧信道、北向 RPC 逐方法强 Schema、连接/票据/配额/轮换上限、`exec-server` 管道死锁、`cloudfs-metadata` 约束映射、原始 HTTP 响应头 CRLF）的最严默认修复与架构门禁锁死。**从没有部署到真实远程基础设施过**：真实公网服务器、云对象存储、模型账号和手机原生 App 都没有接过。
+协议、网关、宿主机、机器端、云端编排的代码都已写完并合并，在全 mock 世界与**单机准生产级 7 进程真集群 + 双 QuickJS WASM + 字节级 TCP 混沌代理 + Linux `/proc` Soak 审计**里均已跑通整条链路，已完成全仓 10 大类安全审计漏洞最严默认收口，并将三大对外 HTTP 服务（网关、编排方、`cloudfs-metadata`）与核心并发/凭据/配置/重试/缓存/流反压链路全面升级为 Effect v4.2.3 全力形态（`effect/http`、`Redacted`、`Config`、`Logger`、`Cache`、`PartitionedSemaphore`、`FiberMap`、`TxRef`/`TxHashMap`、`Effect.retry`/`repeat`、`Stream`、`Effect.catchTags`），以编译器级 TypeScript AST 静态分析门禁（`npm run lint:effect` + CI + `test/architecture.test.ts`）永久禁止回退引入反模式。**从没有部署到真实远程基础设施过**：真实公网服务器、云对象存储、模型账号和手机原生 App 都没有接过。
 
 | 部分 | 状态 | 验证到什么程度 |
 | --- | --- | --- |
