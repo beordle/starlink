@@ -251,10 +251,19 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
   },
   {
     file: "packages/machine-link/engineEndpoint.ts",
-    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberSet\.make/, /FiberHandle\.make/],
+    mustContain: [/Effect\.scoped/, /Effect\.acquireRelease/, /FiberSet\.make/, /Effect\.forkScoped/, /ManagedRuntime\.make/],
     mustNotContain: [
-      [/\bcancelTimeout\b/, "用 FiberHandle 替代手工 cancelTimeout"],
+      [/\bcancelTimeout\b/, "用 forkScoped 结构化超时纤程替代手工 cancelTimeout"],
       [/\bnew\s+AbortController\b/, "用 Effect 结构化并发中断替代手工 AbortController"],
+    ],
+  },
+  {
+    file: "apps/agent-gateway/agentHttpApi.ts",
+    mustContain: [/HttpRouter\.Route/, /readEffectJsonBody/, /Effect\.catchTags/, /Deferred\.await/, /PubSub\.subscribe/],
+    mustNotContain: [
+      [/\bnew\s+AbortController\b/, "用 Deferred.await(stopping) 替代手工 AbortController"],
+      [/\bSchema\.Unknown\b/, "HTTP API 边界禁止 Schema.Unknown"],
+      [/\basync\s+(function|\()/, "HTTP 路由处理器必须纯 Effect.gen，禁止 async 函数"],
     ],
   },
   {
@@ -301,6 +310,7 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
       /TxHashMap\.make/,
       /HttpRouter\.make/,
       /acquireEffectHttpServer/,
+      /registerAgentHttpRoutes/,
       /serverScope/,
     ],
     mustNotContain: [
@@ -308,6 +318,7 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
       [/\bstopRechecking\b/, "用 serverScope 内常驻纤程替代手工 stopRechecking"],
       [/\bstopHeartbeat\b/, "用 FiberMap 替代手工 stopHeartbeat"],
       [/\bcancelExpiry\b/, "用 expiryFiber (FiberHandle) 替代手工 cancelExpiry"],
+      [/\bnew\s+AbortController\b/, "用 stoppingDeferred (Deferred) 替代手工 AbortController"],
       [/\bhttp\.createServer\s*\(/, "用 @starlink/platform/effectHttp 的 acquireEffectHttpServer 替代裸 http.createServer"],
     ],
   },
@@ -323,8 +334,10 @@ const STRUCTURED_CONCURRENCY_FILES: readonly {
   },
   {
     file: "packages/access-tokens/index.ts",
-    mustContain: [/Cache\.make/, /Cache\.get/, /Cache\.invalidate/],
-    mustNotContain: [],
+    mustContain: [/Cache\.make/, /Cache\.get/, /Cache\.invalidate/, /redirect:\s*"error"/],
+    mustNotContain: [
+      [/\bpendingOptions\b/, "禁止共享可变闭包 pendingOptions，防止并发 JWKS 拉取跨请求串号"],
+    ],
   },
 ];
 

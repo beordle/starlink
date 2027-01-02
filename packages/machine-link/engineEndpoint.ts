@@ -18,8 +18,10 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as FiberHandle from "effect/FiberHandle";
 import * as FiberSet from "effect/FiberSet";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 
 import {
@@ -135,12 +137,13 @@ export async function startEngineEndpoint(opts: {
   const { timers, network } = opts.platform;
   const relay = gatewayAudience(opts.gatewayUrl);
   const path = `/${randomBytes(24).toString("base64url")}`;
+  const runtime = ManagedRuntime.make(Layer.succeed(Clock.Clock, timers.clock));
   const serverScope = Scope.makeUnsafe();
-  const withClock = <A, E, R>(eff: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-    Effect.provideService(eff, Clock.Clock, timers.clock);
-  const activeConnections = Effect.runSync(Scope.provide(serverScope)(FiberSet.make<void, never>()));
-  const retryBackoff = Effect.runSync(
-    withClock(makeBackoffStepper(exponentialBackoffSchedule({ baseMs: RETRY_BASE_MS, maxMs: RETRY_MAX_MS }))),
+  const activeConnections = runtime.runSync(
+    Scope.provide(serverScope)(FiberSet.make<void, never>()),
+  );
+  const retryBackoff = runtime.runSync(
+    makeBackoffStepper(exponentialBackoffSchedule({ baseMs: RETRY_BASE_MS, maxMs: RETRY_MAX_MS })),
   );
 
   let failures = 0;
@@ -295,13 +298,16 @@ export async function startEngineEndpoint(opts: {
     res.writeHead(404);
     res.end();
   });
+  let closingServer = false;
   const onUpgrade = (req: http.IncomingMessage, socket: unknown, first: Buffer): void => {
     const engine = socket as Socket;
-    Effect.runFork(
-      withClock(FiberSet.run(activeConnections, handleEngineUpgrade(req, engine, first))),
-    );
+    if (closingServer) {
+      engine.destroy();
+      return;
+    }
+    runtime.runFork(FiberSet.run(activeConnections, handleEngineUpgrade(req, engine, first)));
   };
-  Effect.runSync(
+  runtime.runSync(
     Scope.provide(serverScope)(
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -320,14 +326,23 @@ export async function startEngineEndpoint(opts: {
     return {
       url: `ws://127.0.0.1:${port}${path}`,
       close: async () => {
-        await Effect.runPromise(Scope.close(serverScope, Exit.void));
-        const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-        server.closeAllConnections();
-        await closed;
+        closingServer = true;
+        await runtime.runPromise(
+          Effect.gen(function* () {
+            yield* Scope.close(serverScope, Exit.void);
+            yield* Effect.callback<void>((resume) => {
+              server.close(() => resume(Effect.void));
+              server.closeAllConnections();
+            });
+          }),
+        );
+        await runtime.dispose();
       },
     };
   } catch (err) {
-    await Effect.runPromise(Scope.close(serverScope, Exit.void));
+    closingServer = true;
+    await runtime.runPromise(Scope.close(serverScope, Exit.void));
+    await runtime.dispose();
     throw err;
   }
 }
@@ -362,7 +377,6 @@ const dialEffect = (
 ): Effect.Effect<Upgraded, Unreachable> =>
   Effect.scoped(
     Effect.gen(function* () {
-      const clock = yield* Clock.Clock;
       const secure = url.protocol === "https:";
       let handedOff = false;
 
@@ -380,30 +394,28 @@ const dialEffect = (
           }),
       );
 
-      const timeoutHandle = yield* FiberHandle.make<void, never>();
-      const armTimeout = (ms: number): void => {
-        Effect.runFork(
-          Effect.provideService(
-            FiberHandle.run(
-              timeoutHandle,
-              Effect.andThen(
-                Effect.sleep(`${ms} millis`),
-                Effect.sync(() => {
-                  upstream.destroy(new Error("Timed out connecting to the machine"));
-                }),
-              ),
-            ),
-            Clock.Clock,
-            clock,
-          ),
-        );
-      };
+      // 以两阶段结构化超时纤程替代手工 FiberHandle + Effect.runFork：
+      // 建连前使用 connectTimeoutMs，TCP/TLS 建连后自动切至 RESPONSE_TIMEOUT_MS；Scope 结束即中断。
+      const connectedDeferred = yield* Deferred.make<void>();
+      yield* Effect.forkScoped(
+        Effect.gen(function* () {
+          const connected = yield* Deferred.await(connectedDeferred).pipe(
+            Effect.timeoutOption(`${opts.connectTimeoutMs} millis`),
+          );
+          if (Option.isNone(connected)) {
+            upstream.destroy(new Error("Timed out connecting to the machine"));
+            return;
+          }
+          yield* Effect.sleep(`${RESPONSE_TIMEOUT_MS} millis`);
+          upstream.destroy(new Error("Timed out connecting to the machine"));
+        }),
+      );
 
       const result = yield* Deferred.make<Upgraded, Unreachable>();
       const connectEvent = secure ? "secureConnect" : "connect";
       let attachedSocket: Socket | null = null;
       const onConnect = (): void => {
-        armTimeout(RESPONSE_TIMEOUT_MS);
+        Deferred.doneUnsafe(connectedDeferred, Exit.void);
       };
       const onSocket = (socket: Socket): void => {
         attachedSocket = socket;
@@ -412,7 +424,7 @@ const dialEffect = (
       const onError = (err: Error): void => {
         Deferred.doneUnsafe(
           result,
-          Effect.fail(new Unreachable(502, "MACHINE_UNREACHABLE", err.message)),
+          Exit.fail(new Unreachable(502, "MACHINE_UNREACHABLE", err.message)),
         );
       };
       const onResponse = (res: http.IncomingMessage): void => {
@@ -426,7 +438,7 @@ const dialEffect = (
           const { code = "MACHINE_REFUSED", message = `Answered ${res.statusCode}` } = parseReason(body);
           Deferred.doneUnsafe(
             result,
-            Effect.fail(new Unreachable(res.statusCode ?? 502, code, message)),
+            Exit.fail(new Unreachable(res.statusCode ?? 502, code, message)),
           );
         });
       };
@@ -436,7 +448,7 @@ const dialEffect = (
         machine.on("error", () => {});
         Deferred.doneUnsafe(
           result,
-          Effect.succeed({
+          Exit.succeed({
             machine,
             headers: forwardableHeaders(res.headers, () => true),
             first,
@@ -446,7 +458,6 @@ const dialEffect = (
 
       yield* Effect.acquireRelease(
         Effect.sync(() => {
-          armTimeout(opts.connectTimeoutMs);
           upstream.once("socket", onSocket);
           upstream.on("error", onError);
           upstream.once("response", onResponse);

@@ -14,6 +14,8 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Scope from "effect/Scope";
 
 import {
@@ -69,9 +71,9 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
   server.maxConnections = MAX_CONNECTIONS;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
 
+  const runtime = ManagedRuntime.make(Layer.succeed(Clock.Clock, timers.clock));
   const serverScope = Scope.makeUnsafe();
-  const withClock = <A, E, R>(eff: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-    Effect.provideService(eff, Clock.Clock, timers.clock);
+  let closingServer = false;
 
   // 证书会定期更换；为此重启会结束正在执行的命令，所以原地重新读取。
   if (tls && secure) {
@@ -87,36 +89,40 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
         }),
       ),
     );
-    Effect.runSync(withClock(Effect.forkIn(reloadLoop, serverScope)));
+    runtime.runSync(Effect.forkIn(reloadLoop, serverScope));
   }
 
   const sockets = new Set<Socket>();
   const onUpgrade = (req: http.IncomingMessage, raw: unknown, first: Buffer): void => {
     const socket = raw as Socket;
+    if (closingServer) {
+      socket.destroy();
+      return;
+    }
     const connScope = Scope.forkUnsafe(serverScope);
-    const deadlineHandle = Effect.runSync(Scope.provide(connScope)(FiberHandle.make<void, never>()));
+    const deadlineHandle = runtime.runSync(Scope.provide(connScope)(FiberHandle.make<void, never>()));
 
     const armDeadline = (ms: number): void => {
-      Effect.runFork(
-        withClock(
-          FiberHandle.run(
-            deadlineHandle,
-            Effect.andThen(
-              Effect.sleep(`${ms} millis`),
-              Effect.sync(() => {
-                if (!socket.destroyed) socket.destroy();
-              }),
-            ),
+      if (closingServer) return;
+      runtime.runFork(
+        FiberHandle.run(
+          deadlineHandle,
+          Effect.andThen(
+            Effect.sleep(`${ms} millis`),
+            Effect.sync(() => {
+              if (!socket.destroyed) socket.destroy();
+            }),
           ),
         ),
       );
     };
 
     const closeConnScope = (): void => {
-      void Effect.runPromise(Scope.close(connScope, Exit.void));
+      if (closingServer) return;
+      void runtime.runPromise(Scope.close(connScope, Exit.void)).catch(() => {});
     };
 
-    Effect.runSync(
+    runtime.runSync(
       Scope.provide(connScope)(
         Effect.acquireRelease(
           Effect.sync(() => {
@@ -182,7 +188,7 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
     opts.onStream(Object.assign(socket, { head, respond }), head);
   };
 
-  Effect.runSync(
+  runtime.runSync(
     Scope.provide(serverScope)(
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -201,15 +207,24 @@ export async function startDirectServer(opts: Pick<Platform, "timers" | "network
     return {
       port: boundPort,
       close: async () => {
-        await Effect.runPromise(Scope.close(serverScope, Exit.void));
-        const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-        server.closeAllConnections();
-        for (const socket of sockets) socket.destroy();
-        await closed;
+        closingServer = true;
+        await runtime.runPromise(
+          Effect.gen(function* () {
+            yield* Scope.close(serverScope, Exit.void);
+            yield* Effect.callback<void>((resume) => {
+              server.close(() => resume(Effect.void));
+              server.closeAllConnections();
+              for (const socket of sockets) socket.destroy();
+            });
+          }),
+        );
+        await runtime.dispose();
       },
     };
   } catch (err) {
-    await Effect.runPromise(Scope.close(serverScope, Exit.void));
+    closingServer = true;
+    await runtime.runPromise(Scope.close(serverScope, Exit.void));
+    await runtime.dispose();
     throw err;
   }
 }

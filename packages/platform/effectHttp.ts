@@ -390,7 +390,8 @@ export function acquireEffectHttpServer(
       () =>
         Effect.callback<void>((resume) => {
           server.close(() => resume(Effect.void));
-          server.closeIdleConnections();
+          // 必须切断残留长轮询与慢滴连接，否则 server.close 会永久挂起阻塞停机。
+          server.closeAllConnections();
         }),
     );
 

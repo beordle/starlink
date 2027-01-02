@@ -9,6 +9,8 @@ import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
 import {
   createLocalJWKSet,
   createRemoteJWKSet,
@@ -60,16 +62,18 @@ interface CachedJwksResponse {
   readonly headers: readonly [string, string][];
 }
 
-/** 有界读取远端 JWKS，并用 `effect/Cache` 做有界容量 + 短 TTL 单飞去重，防止密钥轮换并发惊群。 */
+/** 有界读取远端 JWKS，并用 `effect/Cache` 做有界容量 + 短 TTL 单飞去重，防止密钥轮换并发惊群；独立超时与 `redirect: "error"` 阻断跨请求信号污染与 302 SSRF。 */
 function makeBoundedJwksFetch(
   baseFetch: typeof fetch,
   maxBytes: number,
+  timeoutMs: number,
+  clock: Clock.Clock,
   cacheTtlMs = DEFAULT_JWKS_CACHE_TTL_MS,
 ) {
-  const fetchRaw = (url: string, options?: RequestInit): Effect.Effect<CachedJwksResponse, Error> =>
+  const fetchRaw = (url: string): Effect.Effect<CachedJwksResponse, Error> =>
     Effect.tryPromise({
-      try: async () => {
-        const res = await baseFetch(url, options);
+      try: async (signal) => {
+        const res = await baseFetch(url, { redirect: "error", signal });
         const contentLengthHeader = res.headers.get("content-length");
         if (contentLengthHeader !== null) {
           const declared = Number(contentLengthHeader);
@@ -109,20 +113,26 @@ function makeBoundedJwksFetch(
         return { body: merged, status: res.status, statusText: res.statusText, headers };
       },
       catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-    });
+    }).pipe(
+      Effect.timeoutOption(Duration.millis(timeoutMs)),
+      Effect.flatMap((opt) =>
+        opt._tag === "Some"
+          ? Effect.succeed(opt.value)
+          : Effect.fail(new Error(`JWKS fetch timed out after ${timeoutMs}ms`)),
+      ),
+    );
 
-  let pendingOptions: RequestInit | undefined;
-  const cache = Effect.runSync(
+  const jwksRuntime = ManagedRuntime.make(Layer.succeed(Clock.Clock, clock));
+  const cache = jwksRuntime.runSync(
     Cache.make<string, CachedJwksResponse, Error>({
       capacity: DEFAULT_JWKS_CACHE_CAPACITY,
       timeToLive: Duration.millis(cacheTtlMs),
-      lookup: (url) => fetchRaw(url, pendingOptions),
+      lookup: (url) => fetchRaw(url),
     }),
   );
 
-  return async (url: string, options?: RequestInit): Promise<Response> => {
-    pendingOptions = options;
-    const entry = await Effect.runPromise(
+  return async (url: string, _options?: RequestInit): Promise<Response> => {
+    const entry = await jwksRuntime.runPromise(
       Cache.get(cache, url).pipe(
         Effect.tapCause(() => Cache.invalidate(cache, url)),
       ),
@@ -146,6 +156,8 @@ export interface JwtIssuerConfig {
   readonly jwksMaxBytes?: number;
   /** 自定义网络拉取函数（默认经 `@starlink/platform` 的 `livePlatform.network.fetch`）。 */
   readonly jwksFetch?: typeof fetch;
+  /** 可选平台时钟（默认 `@starlink/platform` 的 `livePlatform.timers.clock`）。 */
+  readonly clock?: Clock.Clock;
 }
 
 /** 验证签发方、受众、签名与有效期，并把失败归为“令牌无效”或“暂时取不到公钥”。 */
@@ -156,11 +168,12 @@ export function makeJwtVerifier<Principal>(
   const timeoutDuration = opts.jwksTimeoutMs ?? DEFAULT_JWKS_TIMEOUT_MS;
   const maxBytes = opts.jwksMaxBytes ?? DEFAULT_JWKS_MAX_BYTES;
   const baseFetch = opts.jwksFetch ?? livePlatform.network.fetch;
+  const jwksClock = opts.clock ?? livePlatform.timers.clock;
   const keys: JWTVerifyGetKey =
     opts.jwks instanceof URL
       ? createRemoteJWKSet(opts.jwks, {
           timeoutDuration,
-          [customFetch]: makeBoundedJwksFetch(baseFetch, maxBytes),
+          [customFetch]: makeBoundedJwksFetch(baseFetch, maxBytes, timeoutDuration, jwksClock),
         })
       : createLocalJWKSet(opts.jwks);
   return (accessToken) => {

@@ -13,6 +13,8 @@ import type { Readable } from "node:stream";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 
@@ -24,6 +26,9 @@ const STOP_GRACE_MS = 3_000;
 const MAX_LOG_BYTES = 4 * 1024;
 /** 子进程都会继承它；脱离进程组的后台命令靠它找到。 */
 const OWNER_ENV = "STARLINK_EXEC_OWNER";
+
+/** 无状态默认执行运行时，用于把 `ExecProcess` 的回调边界桥接到 `Deferred`/`Scope`。 */
+const execBridgeRuntime = ManagedRuntime.make(Layer.empty);
 
 export interface StartExecServerOptions {
   readonly codexPath: string;
@@ -73,7 +78,7 @@ export const startExecServerScoped = (
     const owner = `${opts.machineId}/${randomUUID()}`;
 
     const exitedDeferred = yield* Deferred.make<void>();
-    const exited = Effect.runPromise(Deferred.await(exitedDeferred));
+    const exited = execBridgeRuntime.runPromise(Deferred.await(exitedDeferred));
 
     const child = yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -97,7 +102,7 @@ export const startExecServerScoped = (
           },
         );
         const markExited = (): void => {
-          Deferred.doneUnsafe(exitedDeferred, Effect.void);
+          Deferred.doneUnsafe(exitedDeferred, Exit.void);
         };
         proc.once("exit", markExited);
         proc.once("error", markExited);
@@ -123,15 +128,15 @@ export const startExecServerScoped = (
               out = (out + chunk).slice(-MAX_LOG_BYTES);
               const address = /ws:\/\/(127\.0\.0\.1:\d+)\s/.exec(out)?.[1];
               if (!address) return;
-              Deferred.doneUnsafe(originDeferred, Effect.succeed(new URL(`http://${address}`)));
+              Deferred.doneUnsafe(originDeferred, Exit.succeed(new URL(`http://${address}`)));
             };
             const onError = (err: Error): void => {
-              Deferred.doneUnsafe(originDeferred, Effect.fail(err));
+              Deferred.doneUnsafe(originDeferred, Exit.fail(err));
             };
             const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
               Deferred.doneUnsafe(
                 originDeferred,
-                Effect.fail(new Error(`exec-server exited (${code ?? signal}): ${log.trim()}`)),
+                Exit.fail(new Error(`exec-server exited (${code ?? signal}): ${log.trim()}`)),
               );
             };
             child.stderr.on("data", onStderr);
@@ -168,22 +173,27 @@ export const startExecServerScoped = (
       origin,
       authorization: `Bearer ${token}`,
       exited,
-      stop: () => Effect.runPromise(stopChildProcess(child, exitedDeferred, owner, stopGraceMs)),
+      stop: () => execBridgeRuntime.runPromise(stopChildProcess(child, exitedDeferred, owner, stopGraceMs)),
     };
   });
 
 export async function startExecServer(opts: StartExecServerOptions): Promise<ExecProcess> {
-  const scope = Effect.runSync(Scope.make());
+  const runtime = ManagedRuntime.make(Layer.empty);
+  const scope = runtime.runSync(Scope.make());
   try {
-    const proc = await Effect.runPromise(Scope.provide(scope)(startExecServerScoped(opts)));
+    const proc = await runtime.runPromise(Scope.provide(scope)(startExecServerScoped(opts)));
     return {
       origin: proc.origin,
       authorization: proc.authorization,
       exited: proc.exited,
-      stop: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+      stop: async () => {
+        await runtime.runPromise(Scope.close(scope, Exit.void));
+        await runtime.dispose();
+      },
     };
   } catch (err) {
-    await Effect.runPromise(Scope.close(scope, Exit.void));
+    await runtime.runPromise(Scope.close(scope, Exit.void));
+    await runtime.dispose();
     throw err;
   }
 }
