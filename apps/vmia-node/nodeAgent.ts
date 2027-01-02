@@ -55,15 +55,23 @@ export class BrainReconciler {
   private readonly notice: NoticeError;
   /** 节点程序重启后会丢失；应有列表会再次要求停止。 */
   private readonly stopping = new Set<string>();
+  /** 正在拉取密钥或启动中的 launchId，供 stop/移除时精确中断。 */
+  private readonly starting = new Set<string>();
   /** 应当在运行、本机却没有的启动：整台机器重启过。 */
   private gone: readonly string[] = [];
-  private readonly runAction: ((key: string, eff: Effect.Effect<void>) => void) | undefined;
+  private readonly runAction:
+    | ((key: string, eff: Effect.Effect<void>, opts?: { readonly onlyIfMissing?: boolean }) => void)
+    | undefined;
 
   constructor(
     runner: BrainRunner,
     fetchSecrets: (launchId: string) => Promise<BrainSecrets>,
     notice: NoticeError,
-    runAction?: (key: string, eff: Effect.Effect<void>) => void,
+    runAction?: (
+      key: string,
+      eff: Effect.Effect<void>,
+      opts?: { readonly onlyIfMissing?: boolean },
+    ) => void,
   ) {
     this.runner = runner;
     this.fetchSecrets = fetchSecrets;
@@ -87,13 +95,23 @@ export class BrainReconciler {
     this.gone = desired
       .filter(({ launchId, action }) => action !== "start" && !actual.has(launchId))
       .map(({ launchId }) => launchId);
+    const desiredStart = new Set<string>();
     for (const brain of desired) {
       const state = actual.get(brain.launchId);
-      if (brain.action === "start" && state === undefined) this.start(brain);
-      if (brain.action === "stop" && state === "running") this.stop(brain.launchId);
+      if (brain.action === "start") {
+        desiredStart.add(brain.launchId);
+        if (state === undefined) this.start(brain);
+      }
+      if (brain.action === "stop") {
+        if (state === "running") this.stop(brain.launchId);
+        else if (this.starting.has(brain.launchId)) this.cancelInFlightStart(brain.launchId);
+      }
     }
     // 不在列表里的已经与编排方无关：先停下，没有进程了再删除。
     const listed = new Set(desired.map(({ launchId }) => launchId));
+    for (const launchId of this.starting) {
+      if (!desiredStart.has(launchId)) this.cancelInFlightStart(launchId);
+    }
     for (const [launchId, state] of actual) {
       if (listed.has(launchId)) continue;
       if (state === "running") this.stop(launchId);
@@ -101,34 +119,57 @@ export class BrainReconciler {
     }
   }
 
-  private start({ launchId, dataSession, imageDigest }: DesiredBrain): void {
-    const task = Effect.tryPromise({
-      try: () => this.runner.start({ launchId, dataSession, imageDigest }, () => this.fetchSecrets(launchId)),
-      catch: (err) => err,
-    }).pipe(
-      Effect.catch((err) => Effect.sync(() => this.notice("BRAIN_START_FAILED", err))),
-    );
+  private cancelInFlightStart(launchId: string): void {
+    this.starting.delete(launchId);
     if (this.runAction) {
-      this.runAction(`start:${launchId}`, task);
+      // 覆盖同一 launchId 键以立即中断仍在拉取密钥/启动中的纤程。
+      this.runAction(launchId, Effect.void);
+    }
+  }
+
+  private start({ launchId, dataSession, imageDigest }: DesiredBrain): void {
+    if (this.starting.has(launchId)) return;
+    this.starting.add(launchId);
+    if (this.runAction) {
+      const task = Effect.tryPromise({
+        try: () =>
+          this.runner.start({ launchId, dataSession, imageDigest }, () =>
+            this.fetchSecrets(launchId),
+          ),
+        catch: (err) => err,
+      }).pipe(
+        Effect.catch((err) => Effect.sync(() => this.notice("BRAIN_START_FAILED", err))),
+        Effect.ensuring(Effect.sync(() => this.starting.delete(launchId))),
+      );
+      // 同 launchId 已在启动或停止时跳过重复启动。
+      this.runAction(launchId, task, { onlyIfMissing: true });
     } else {
-      void Effect.runPromise(task);
+      void this.runner
+        .start({ launchId, dataSession, imageDigest }, () => this.fetchSecrets(launchId))
+        .catch((err) => this.notice("BRAIN_START_FAILED", err))
+        .finally(() => this.starting.delete(launchId));
     }
   }
 
   private stop(launchId: string): void {
     if (this.stopping.has(launchId)) return;
     this.stopping.add(launchId);
-    const task = Effect.tryPromise({
-      try: () => this.runner.stop(launchId),
-      catch: (err) => err,
-    }).pipe(
-      Effect.catch((err) => Effect.sync(() => this.notice("BRAIN_STOP_FAILED", err))),
-      Effect.ensuring(Effect.sync(() => this.stopping.delete(launchId))),
-    );
+    this.starting.delete(launchId);
     if (this.runAction) {
-      this.runAction(`stop:${launchId}`, task);
+      const task = Effect.tryPromise({
+        try: () => this.runner.stop(launchId),
+        catch: (err) => err,
+      }).pipe(
+        Effect.catch((err) => Effect.sync(() => this.notice("BRAIN_STOP_FAILED", err))),
+        Effect.ensuring(Effect.sync(() => this.stopping.delete(launchId))),
+      );
+      // 使用同一 launchId 键且不传 onlyIfMissing：立即中断同 launchId 仍在拉取 secrets 的 start 纤程。
+      this.runAction(launchId, task);
     } else {
-      void Effect.runPromise(task);
+      void this.runner
+        .stop(launchId)
+        .catch((err) => this.notice("BRAIN_STOP_FAILED", err))
+        .finally(() => this.stopping.delete(launchId));
     }
   }
 }
@@ -152,7 +193,7 @@ export function startNodeAgent(opts: {
   const runtime = ManagedRuntime.make(
     Layer.mergeAll(opts.platform ?? platformLive, makeStarlinkLoggerLayer({ mode: "silent" })),
   );
-  const scope = Effect.runSync(Scope.make());
+  const scope = runtime.runSync(Scope.make());
   const notice: NoticeError = (code, err) =>
     opts.onNotice?.({ code, message: err instanceof Error ? err.message : String(err) });
 
@@ -168,8 +209,12 @@ export function startNodeAgent(opts: {
     );
 
   const actionFibers = runtime.runSync(FiberMap.make<string, void, never>().pipe(Scope.provide(scope)));
-  const runAction = (key: string, eff: Effect.Effect<void>): void => {
-    runtime.runFork(FiberMap.run(actionFibers, key, eff, { onlyIfMissing: true }));
+  const runAction = (
+    key: string,
+    eff: Effect.Effect<void>,
+    runOpts?: { readonly onlyIfMissing?: boolean },
+  ): void => {
+    runtime.runFork(FiberMap.run(actionFibers, key, eff, runOpts));
   };
 
   const brains = new BrainReconciler(
@@ -201,7 +246,7 @@ export function startNodeAgent(opts: {
       if (!hasChanged()) yield* Effect.sleep(WATCH_MS);
     });
 
-  const termRef = Effect.runSync(TxRef.make<number | null>(null));
+  const termRef = runtime.runSync(TxRef.make<number | null>(null));
   const syncStep = Effect.gen(function* () {
     let term = yield* TxRef.get(termRef);
     if (term === null) {

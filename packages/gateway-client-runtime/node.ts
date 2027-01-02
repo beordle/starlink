@@ -63,7 +63,7 @@ export const nodeClientHttpLayer: Layer.Layer<ClientHttp, never, Network> = Laye
   Effect.map(Network, (network) =>
     ClientHttp.of({
       fetch: async (url, init) => {
-        const res = await network.fetch(url, init);
+        const res = await network.fetch(url, { ...init, redirect: "error" });
         return {
           ok: res.ok,
           status: res.status,

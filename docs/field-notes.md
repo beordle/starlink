@@ -89,4 +89,6 @@
 - **`vmia-node` 绝不能把 `engineEnv` 传给 root `/bin/sh` 或 `setpriv`**：通过 `spawn("/bin/sh", ..., { env: { ...process.env, ...engineEnv } })` 会把外部可控变量交给 root 进程（`LD_PRELOAD`/`BASH_ENV` 提权风险）；必须过滤危险变量名、校验无控制字符，写入目标 uid 只读（`0400`）文件并在 `setpriv` 降权后于子进程内加载。
 - **Effect v4.2.3 高阶 API 差异补充**：`Config` 构造器为 PascalCase（`Config.Redacted`、`Config.LogLevel`、`Config.Port`），`ConfigProvider.fromEnvRecord` 接收环境变量字典；`Effect.tapErrorCause` 已更名为 `Effect.tapCause`；`Schedule.addDelay` 返回 `Effect<Duration.Input>`；`NodeHttpServer.makeHandler(app, { scope })` 可直接挂载到 `@starlink/platform` `Network.listen` 的 `http.Server`，从而在不破坏全 mock 仿真的前提下获得完整 `effect/http` `HttpRouter` 与客户端断连自动中断。
 - **AST 静态分析门禁**：新增代码不得绕过 `npm run lint:effect`（`scripts/effect-ast-lint.ts`），若未来继续清除存量 `new Promise` / `Effect.run*` / `async`，请同步下调 `AST_RATCHET_CAPS` 锁紧基线。
+- **Node `ws.terminate()` / `server.closeAllConnections()` 的 `close` 事件会在下一 tick 才派发**：服务 `close()` 若紧接着调用 `await runtime.dispose()`，迟到的 `ws.on("close")` / `socket.once("close")` 回调再次调用 `runtime.runSync/runFork/runPromise` 会抛出未捕获 `ManagedRuntime disposed`；必须在 `close()` 入口先置 `closingServer = true`，让迟到的连接关闭回调直接跳过已销毁运行时。
+- **`effect/Cache` lookup 禁止通过外层可变闭包传每请求参数**：`Cache.get` 单飞去重期间，外层共享变量（如 `pendingOptions`）会被并发请求互相覆盖且引入跨请求 `AbortSignal` 污染；须将请求级超时收口为 `Effect.timeoutOption` + 独立 `signal` 并固定 `redirect: "error"`。
 

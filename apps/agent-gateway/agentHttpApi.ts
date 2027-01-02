@@ -1,33 +1,55 @@
 /**
  * 登记与管理 Agent 的 HTTP 接口（规范 §6.6）。
  * 宿主机一侧的请求以待登记的私钥签名，App 一侧的请求使用带 `agent.manage` 的用户令牌。
+ *
+ * 全部 14 个路由直接注册至 `effect/http` `HttpRouter`：
+ * - 零 `async` / 零 `new Promise` / 零 `Effect.run*` / 零 `new AbortController`；
+ * - 全部请求体经 `readEffectJsonBody` + `effect/Schema` 严格解码（零 `Schema.Unknown`）；
+ * - 全部领域错误经 `Effect.catchTags` 穷举映射为精确 HTTP 状态码；
+ * - `GET /v1/cloud-agents/state` 长轮询直接运行在请求纤程内，客户端断连或网关停机即自动中断。
  */
 import { createHash } from "node:crypto";
 import type * as http from "node:http";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
 
+import { authHttpStatus } from "@starlink/access-tokens";
 import {
   AGENT_JWS_TYPE,
   ProtocolInvariantError,
+  type BindMachineRequest,
   type ClientPrincipal,
   type ClientScope,
   type CloudAgentStates,
-  type BindMachineRequest,
   type LaunchRequest,
 } from "@starlink/gateway-contracts";
-
 import type { Timers } from "@starlink/platform";
-import { parseRequestUrl, readBoundedBody } from "@starlink/platform/httpSecurity";
-import { safeParseJsonText } from "@starlink/platform/wireSchemas";
+import {
+  AuthError,
+  ControlPlaneError,
+  MailboxError,
+  RateLimitError,
+  ValidationError,
+  fromProtocolInvariantError,
+  type StarlinkDomainError,
+} from "@starlink/platform/domainErrors";
+import {
+  HttpRouter,
+  jsonHttpResponse,
+  parsedEffectRequestUrl,
+  rawIncomingMessage,
+  readEffectJsonBody,
+  type HttpServerRequest,
+  type HttpServerResponse,
+} from "@starlink/platform/effectHttp";
+
 import { displayText, type EnrollmentService } from "./agentEnrollment.ts";
 import type { AgentRegistry } from "./agentRegistry.ts";
-import type { CloudAgents } from "./cloudAgents.ts";
 import { invalidProof, verifyAgentJws, verifySelfSignedJws } from "./agentSignatures.ts";
+import type { CloudAgents } from "./cloudAgents.ts";
 import { toView, type MachineBindings } from "./machineBindings.ts";
 import type { OrchestratorPrincipal } from "./orchestratorAuth.ts";
 
@@ -62,21 +84,21 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   TOO_MANY_REQUESTS: 429,
 };
 
-const invalidRequest = (): ProtocolInvariantError =>
-  new ProtocolInvariantError("INVALID_REQUEST", "Request body is invalid", false);
-
 const BoundedRequiredText = Schema.String.check(Schema.isMinLength(1)).check(
   Schema.isMaxLength(256),
 );
+const BoundedOptionalDisplayName = Schema.optional(
+  Schema.NullOr(Schema.String.check(Schema.isMaxLength(256))),
+);
 
 const SignedBodySchema = Schema.Struct({
-  request: Schema.String,
+  request: Schema.String.check(Schema.isMinLength(1)).check(Schema.isMaxLength(MAX_BODY_BYTES)),
 });
 
 const CreateCloudAgentBodySchema = Schema.Struct({
   requestId: BoundedRequiredText,
   accountId: BoundedRequiredText,
-  displayName: Schema.optional(Schema.Unknown),
+  displayName: BoundedOptionalDisplayName,
 });
 
 const LaunchRequestSchema = Schema.Struct({
@@ -87,49 +109,9 @@ const LaunchRequestSchema = Schema.Struct({
 
 const BindMachineRequestSchema = Schema.Struct({
   machineId: BoundedRequiredText,
-  workspaceDir: Schema.String,
+  workspaceDir: Schema.String.check(Schema.isMaxLength(4096)),
   shareWorkspace: Schema.optional(Schema.Boolean),
 });
-
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
-  const rawText = await readBoundedBody(req, {
-    maxBytes: MAX_BODY_BYTES,
-    timeoutMs: BODY_TIMEOUT_MS,
-  });
-  const parsed = safeParseJsonText(rawText, MAX_BODY_BYTES);
-  if (!parsed.ok) {
-    if (parsed.code === "FRAME_TOO_LARGE") {
-      throw new ProtocolInvariantError("REQUEST_BODY_TOO_LARGE", "Request body too large", false);
-    }
-    throw invalidRequest();
-  }
-  return parsed.value;
-}
-
-function decodeBodyOrThrow<T>(
-  raw: unknown,
-  schema: Schema.Top,
-  onFailure: () => ProtocolInvariantError = invalidRequest,
-): T {
-  const decoded = Schema.decodeUnknownOption(schema as Schema.Decoder<T, never>)(raw);
-  if (Option.isNone(decoded)) throw onFailure();
-  return decoded.value;
-}
-
-async function readSignedBody(req: http.IncomingMessage): Promise<string> {
-  const parsed = await readJsonBody(req);
-  return decodeBodyOrThrow<{ readonly request: string }>(parsed, SignedBodySchema, invalidProof)
-    .request;
-}
-
-/** 声明有误时必须拒绝，不能取缺省值：两项都关系到是否会双跑或丢数据。 */
-function parseLaunchRequest(body: unknown): LaunchRequest {
-  return decodeBodyOrThrow<LaunchRequest>(body, LaunchRequestSchema);
-}
-
-function parseBindRequest(body: unknown): BindMachineRequest {
-  return decodeBodyOrThrow<BindMachineRequest>(body, BindMachineRequestSchema);
-}
 
 /** 同一编排方以相同 `requestId` 重试时得到同一个编号，无须另存幂等记录。 */
 const cloudAgentId = (principal: OrchestratorPrincipal, requestId: string): string =>
@@ -138,34 +120,69 @@ const cloudAgentId = (principal: OrchestratorPrincipal, requestId: string): stri
     .digest("hex")
     .slice(0, 32)}`;
 
-const respond = (res: http.ServerResponse, status: number, body: unknown): void => {
-  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-  res.end(JSON.stringify(body));
-};
+function toAgentApiDomainError(err: unknown): StarlinkDomainError {
+  if (err instanceof ProtocolInvariantError) {
+    if (err.code === "TOO_MANY_REQUESTS") {
+      return new RateLimitError({ code: err.code, message: err.message, retryable: err.retryable });
+    }
+    if (
+      err.code === "AGENT_PROOF_INVALID" ||
+      err.code === "LAUNCH_GRANT_INVALID" ||
+      err.code === "UNAUTHENTICATED" ||
+      err.code === "AUTH_EXPIRED" ||
+      err.code === "INSUFFICIENT_SCOPE" ||
+      err.code === "AUTH_FORBIDDEN" ||
+      err.code === "AUTH_KEYS_UNAVAILABLE" ||
+      err.code === "AGENT_HOST_MODE_MISMATCH"
+    ) {
+      return new AuthError({ code: err.code, message: err.message, retryable: err.retryable });
+    }
+    if (HTTP_STATUS[err.code] === 409) {
+      return new MailboxError({ code: err.code, message: err.message, retryable: err.retryable });
+    }
+    return fromProtocolInvariantError(err);
+  }
+  return new ControlPlaneError({
+    code: "CONTROL_PLANE_UNAVAILABLE",
+    message: "Control plane is unavailable",
+    retryable: true,
+  });
+}
 
-export function makeAgentHttpApi(deps: {
+function statusForAgentApiError(err: StarlinkDomainError): number {
+  const authStatus = authHttpStatus(new ProtocolInvariantError(err.code, err.message, err.retryable));
+  if (authStatus !== null) return authStatus;
+  if (HTTP_STATUS[err.code] !== undefined) return HTTP_STATUS[err.code]!;
+  if (err._tag === "RateLimitError") return 429;
+  if (err._tag === "AuthError") return 401;
+  if (err._tag === "MailboxError") return 409;
+  if (err._tag === "ValidationError") {
+    if (err.code === "REQUEST_BODY_TOO_LARGE" || err.code === "FRAME_TOO_LARGE") return 413;
+    if (err.code === "REQUEST_BODY_TIMEOUT") return 408;
+    return 400;
+  }
+  return err.code === "CONTROL_PLANE_UNAVAILABLE" ? 503 : 400;
+}
+
+export interface AgentHttpApiDeps {
   readonly enrollments: EnrollmentService;
   readonly audience: () => string;
   readonly sourceAddress: (req: http.IncomingMessage) => string;
-  readonly withPrincipal: (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    required: ClientScope,
-    handle: (principal: ClientPrincipal) => void,
-  ) => void;
+  readonly authenticateClient: (
+    authorizationHeader: string | undefined,
+    required: ClientScope | null,
+  ) => Effect.Effect<ClientPrincipal, ProtocolInvariantError>;
   /** 未配置编排方时为空，相应接口不存在。 */
-  readonly withOrchestrator?: (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    handle: (principal: OrchestratorPrincipal) => void,
-  ) => void;
+  readonly authenticateOrchestrator?: (
+    authorizationHeader: string | undefined,
+  ) => Effect.Effect<OrchestratorPrincipal, ProtocolInvariantError>;
   readonly registry: AgentRegistry;
   readonly cloudAgents: CloudAgents;
   /** 本 Pod 云端大脑状态变化广播通道；用于让编排方长轮询立即唤醒，同时保留跨 Pod 兜底间隔。 */
   readonly cloudStatePubSub?: PubSub.PubSub<string>;
   readonly notifyCloudStateChanged?: (reason: string) => void;
-  /** 网关停止服务时触发，让等待中的请求立即返回。 */
-  readonly stopping: AbortSignal;
+  /** 网关停止服务时完成，让等待中的长轮询请求立即返回。 */
+  readonly stopping: Deferred.Deferred<void>;
   readonly timers: Timers;
   readonly machineBindings: MachineBindings;
   readonly unbindAgent: (accountId: string, agentId: string) => void;
@@ -176,8 +193,18 @@ export function makeAgentHttpApi(deps: {
     readonly displayName: string;
   }) => void;
   readonly audit: (line: string) => void;
-}): (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean {
+}
+
+/**
+ * 将全部 `/v1/agent-*`、`/v1/agents/*`、`/v1/machines` 与 `/v1/cloud-agents/state` 路由
+ * 注册到网关的 `effect/http` `HttpRouter` 上。
+ */
+export function registerAgentHttpRoutes(
+  router: HttpRouter.HttpRouter,
+  deps: AgentHttpApiDeps,
+): Effect.Effect<void> {
   const { enrollments, registry, cloudAgents, machineBindings, audit, timers } = deps;
+
   const notifyCloudState = (reason: string): void => {
     deps.notifyCloudStateChanged?.(reason);
     if (deps.cloudStatePubSub) {
@@ -185,308 +212,462 @@ export function makeAgentHttpApi(deps: {
     }
   };
 
-  const run = (res: http.ServerResponse, operation: string, work: () => unknown): void => {
-    void (async () => work())().then(
-      (body) => respond(res, 200, body ?? {}),
-      (err: unknown) => {
-        const known = err instanceof ProtocolInvariantError;
-        const code = known ? err.code : "CONTROL_PLANE_UNAVAILABLE";
-        audit(`REJECT ${operation} reason=${code}`);
-        if (res.headersSent) return;
-        // 请求体可能没有读完，不再复用这条连接。
-        res.setHeader("Connection", "close");
-        respond(res, known ? (HTTP_STATUS[code] ?? 400) : 503, {
-          code,
-          message: known ? err.message : "Control plane is unavailable",
-          retryable: known ? err.retryable : true,
-        });
-      },
+  const readSignedRequest = (
+    request: HttpServerRequest.HttpServerRequest,
+  ): Effect.Effect<string, StarlinkDomainError> =>
+    readEffectJsonBody(request, SignedBodySchema, {
+      maxBytes: MAX_BODY_BYTES,
+      timeoutMs: BODY_TIMEOUT_MS,
+    }).pipe(
+      Effect.map((b) => b.request),
+      Effect.mapError((err) =>
+        err.code === "REQUEST_BODY_TOO_LARGE" || err.code === "REQUEST_BODY_TIMEOUT"
+          ? err
+          : toAgentApiDomainError(invalidProof()),
+      ),
     );
-  };
 
-  const create = async (req: http.IncomingMessage) => {
-    const signed = await verifySelfSignedJws(await readSignedBody(req), {
-      type: AGENT_JWS_TYPE.enrollmentRequest,
-      audience: deps.audience(),
-    });
-    const { agentId, displayName, platform, kind } = signed.payload;
-    if (agentId !== undefined && typeof agentId !== "string") throw invalidProof();
-    if (kind !== undefined && kind !== "agent" && kind !== "machine") throw invalidRequest();
-    const created = enrollments.create({
-      credentialId: signed.credentialId,
-      publicKeyJwk: signed.publicKeyJwk,
-      kind,
-      agentId,
-      displayName,
-      platform,
-      sourceAddress: deps.sourceAddress(req),
-    });
-    audit(`ACCEPT enrollment_create credential=${signed.credentialId}`);
-    return created;
-  };
+  const authClient = (
+    request: HttpServerRequest.HttpServerRequest,
+    required: ClientScope | null,
+  ): Effect.Effect<ClientPrincipal, StarlinkDomainError> =>
+    deps
+      .authenticateClient(request.headers["authorization"], required)
+      .pipe(Effect.mapError(toAgentApiDomainError));
 
-  const confirm = async (req: http.IncomingMessage, enrollmentId: string) => {
-    const claims = await verifyAgentJws(await readSignedBody(req), {
-      type: AGENT_JWS_TYPE.enrollmentConfirm,
-      audience: deps.audience(),
-      publicKey: enrollments.publicKeyOf(enrollmentId),
-    });
-    const expected = claims["expectedAccountId"];
-    if (
-      claims["enrollmentId"] !== enrollmentId ||
-      (expected !== undefined && typeof expected !== "string")
-    ) {
-      throw invalidProof();
-    }
-    const { firstTime, displayName, ...enrolled } = enrollments.confirm(enrollmentId, expected);
-    if (firstTime) {
-      audit(`ACCEPT activate agent=${enrolled.agentId} credential=${enrolled.credentialId}`);
-      deps.onEnrolled({ ...enrolled, displayName });
-    }
-    return enrolled;
-  };
+  const authOrchestrator = (
+    request: HttpServerRequest.HttpServerRequest,
+  ): Effect.Effect<OrchestratorPrincipal, StarlinkDomainError> =>
+    deps.authenticateOrchestrator
+      ? deps
+          .authenticateOrchestrator(request.headers["authorization"])
+          .pipe(Effect.mapError(toAgentApiDomainError))
+      : Effect.fail(
+          new ValidationError({ code: "NOT_FOUND", message: "No such route", retryable: false }),
+        );
 
-  const createCloudAgent = async (
-    req: http.IncomingMessage,
-    principal: OrchestratorPrincipal,
+  const wrapRoute = (
+    operation: string,
+    handler: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<unknown, StarlinkDomainError, HttpRouter.RouteContext>,
   ) => {
-    const body = decodeBodyOrThrow<{
-      readonly requestId: string;
-      readonly accountId: string;
-      readonly displayName?: unknown;
-    }>(await readJsonBody(req), CreateCloudAgentBodySchema);
-    const agentId = cloudAgentId(principal, body.requestId);
-    cloudAgents.create(
-      {
-        agentId,
-        accountId: body.accountId,
-        displayName: displayText(body.displayName, "云端 Agent"),
-        orchestratorId: principal.orchestratorId,
-      },
-      timers.now(),
-    );
-    notifyCloudState(`create:${agentId}`);
-    audit(`ACCEPT cloud_agent_create agent=${agentId} by=${principal.orchestratorId}`);
-    return { agentId };
-  };
-
-  const launch = async (
-    req: http.IncomingMessage,
-    principal: OrchestratorPrincipal,
-    agentId: string,
-  ) => {
-    const request = parseLaunchRequest(await readJsonBody(req));
-    const created = registry.createLaunch(agentId, request, timers.now());
-    notifyCloudState(`launch:${agentId}`);
-    audit(
-      `ACCEPT launch agent=${agentId} previous=${request.previousInstance} data=${request.dataOrigin} by=${principal.orchestratorId}`,
-    );
-    return created;
+    const toHttp = (err: StarlinkDomainError): Effect.Effect<HttpServerResponse.HttpServerResponse> => {
+      audit(`REJECT ${operation} reason=${err.code}`);
+      const status = statusForAgentApiError(err);
+      return Effect.succeed(
+        jsonHttpResponse(
+          { code: err.code, message: err.message, retryable: err.retryable },
+          {
+            status,
+            headers: {
+              "cache-control": "no-store",
+              connection: "close",
+              ...(status === 401 ? { "www-authenticate": "Bearer" } : {}),
+            },
+          },
+        ),
+      );
+    };
+    return (request: HttpServerRequest.HttpServerRequest) =>
+      handler(request).pipe(
+        Effect.map((body) =>
+          jsonHttpResponse(body ?? {}, { status: 200, headers: { "cache-control": "no-store" } }),
+        ),
+        Effect.withSpan(`gateway.http.${operation}`),
+        Effect.catchTags({
+          AuthError: toHttp,
+          RateLimitError: toHttp,
+          ValidationError: toHttp,
+          MailboxError: toHttp,
+          TunnelError: toHttp,
+          MachineError: toHttp,
+          ControlPlaneError: toHttp,
+        }),
+      );
   };
 
   /** 编排方手里的 `since` 仍是最新状态时，订阅 `cloudStatePubSub` 立即唤醒，并保留跨 Pod 兜底间隔。 */
-  const cloudAgentStates = async (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
+  const waitCloudAgentStates = (
+    request: HttpServerRequest.HttpServerRequest,
     { orchestratorId }: OrchestratorPrincipal,
-  ): Promise<CloudAgentStates> => {
-    const since = parseRequestUrl(req.url, "http://gateway")?.searchParams.get("since") ?? null;
-    const abandoned = new AbortController();
-    res.once("close", () => abandoned.abort());
-    const signal = AbortSignal.any([abandoned.signal, deps.stopping]);
-    const giveUpAtMs = timers.monotonic() + CLOUD_STATE_MAX_WAIT_MS;
+  ): Effect.Effect<CloudAgentStates, StarlinkDomainError> =>
+    Effect.gen(function* () {
+      const url = yield* parsedEffectRequestUrl(request, "http://gateway");
+      const since = url.searchParams.get("since");
+      const giveUpAtMs = timers.monotonic() + CLOUD_STATE_MAX_WAIT_MS;
 
-    const waitOneCycle = async (waitMs: number): Promise<void> => {
-      if (!deps.cloudStatePubSub) {
-        await timers.sleep(waitMs, signal).catch(() => {});
-        return;
-      }
-      const pubsub = deps.cloudStatePubSub;
-      const waitEffect = Effect.scoped(
-        Effect.gen(function* () {
-          const sub = yield* PubSub.subscribe(pubsub);
-          // 订阅建立后再二次核对版本，避免“先查版本后订阅”之间的竞态漏唤醒。
-          if (cloudAgents.list(orchestratorId, timers.now()).version !== since || signal.aborted) {
-            return;
-          }
-          const abortEffect = Effect.callback<void>((resume) => {
-            if (signal.aborted) {
-              resume(Effect.void);
+      const waitOneCycle = (waitMs: number): Effect.Effect<void> => {
+        const stopWait = Deferred.await(deps.stopping);
+        if (!deps.cloudStatePubSub) {
+          return Effect.raceFirst(stopWait, Effect.sleep(`${waitMs} millis`)).pipe(Effect.asVoid);
+        }
+        const pubsub = deps.cloudStatePubSub;
+        return Effect.scoped(
+          Effect.gen(function* () {
+            const sub = yield* PubSub.subscribe(pubsub);
+            // 订阅建立后再二次核对版本，避免“先查版本后订阅”之间的竞态漏唤醒。
+            if (
+              cloudAgents.list(orchestratorId, timers.now()).version !== since ||
+              Deferred.isDoneUnsafe(deps.stopping)
+            ) {
               return;
             }
-            const onAbort = () => resume(Effect.void);
-            signal.addEventListener("abort", onAbort, { once: true });
-            return Effect.sync(() => signal.removeEventListener("abort", onAbort));
-          });
-          yield* Effect.raceFirst(
-            Effect.asVoid(PubSub.take(sub)),
-            Effect.raceFirst(
-              abortEffect,
-              Effect.promise(() => timers.sleep(waitMs, signal).catch(() => {})),
-            ),
-          );
-        }),
-      );
-      await Effect.runPromise(waitEffect);
-    };
-
-    for (;;) {
-      const states = cloudAgents.list(orchestratorId, timers.now());
-      if (states.version !== since || signal.aborted || timers.monotonic() >= giveUpAtMs) return states;
-      const remainingMs = Math.max(1, Math.min(CLOUD_STATE_POLL_MS, giveUpAtMs - timers.monotonic()));
-      await waitOneCycle(remainingMs);
-    }
-  };
-
-  const redeem = async (req: http.IncomingMessage) => {
-    const signed = await verifySelfSignedJws(await readSignedBody(req), {
-      type: AGENT_JWS_TYPE.launchRedeem,
-      audience: deps.audience(),
-    });
-    const { launchGrant } = signed.payload;
-    if (typeof launchGrant !== "string") throw invalidProof();
-    const redeemed = registry.redeemLaunch({
-      launchGrant,
-      credentialId: signed.credentialId,
-      publicKeyJwk: signed.publicKeyJwk,
-      nowMs: timers.now(),
-    });
-    audit(`ACCEPT launch_redeem agent=${redeemed.agentId} credential=${redeemed.credentialId}`);
-    return redeemed;
-  };
-
-  /** `/v1/agents/{agentId}/machine`：这台 Agent 在哪台机器上执行命令。 */
-  const machineOf = async (
-    req: http.IncomingMessage,
-    { accountId }: ClientPrincipal,
-    agentId: string,
-  ) => {
-    if (req.method === "GET") {
-      registry.requireUsable(accountId, agentId);
-      const binding = machineBindings.forAgent(agentId);
-      return { binding: binding && toView(binding) };
-    }
-    if (req.method === "DELETE") {
-      machineBindings.unbind(accountId, agentId);
-      audit(`ACCEPT machine_unbind agent=${agentId} account=${accountId}`);
-      return { binding: null };
-    }
-    const request = parseBindRequest(await readJsonBody(req));
-    const binding = machineBindings.bind(accountId, agentId, request, timers.now());
-    audit(`ACCEPT machine_bind agent=${agentId} machine=${binding.machineId} account=${accountId}`);
-    return { binding: toView(binding) };
-  };
-
-  return (req, res, path) => {
-    const parts = path.split("/").slice(1).map(safeDecode);
-    if (parts[0] !== "v1") return false;
-    const route = `${req.method} ${parts[1]}`;
-
-    if (route === "POST agent-enrollments" && parts.length === 2) {
-      run(res, "enrollment_create", () => create(req));
-      return true;
-    }
-    if (parts[1] === "agent-enrollments" && parts[2] === "by-code" && parts[3]) {
-      const userCode = parts[3];
-      if (req.method === "GET" && parts.length === 4) {
-        deps.withPrincipal(req, res, "agent.manage", (principal) =>
-          run(res, "enrollment_review", () => enrollments.review(principal, userCode)),
-        );
-        return true;
-      }
-      if (req.method === "POST" && parts[4] === "approve" && parts.length === 5) {
-        deps.withPrincipal(req, res, "agent.manage", (principal) =>
-          run(res, "enrollment_approve", () => {
-            enrollments.approve(principal, userCode);
-            audit(`ACCEPT enrollment_approve account=${principal.accountId}`);
+            yield* Effect.raceFirst(
+              Effect.asVoid(PubSub.take(sub)),
+              Effect.raceFirst(stopWait, Effect.sleep(`${waitMs} millis`)),
+            );
           }),
         );
-        return true;
-      }
-      return false;
-    }
-    if (parts[1] === "agent-enrollments" && parts[2]) {
-      const enrollmentId = parts[2];
-      if (req.method === "GET" && parts.length === 3) {
-        run(res, "enrollment_status", () => enrollments.status(enrollmentId));
-        return true;
-      }
-      if (req.method === "POST" && parts[3] === "confirm" && parts.length === 4) {
-        run(res, "enrollment_confirm", () => confirm(req, enrollmentId));
-        return true;
-      }
-    }
-    if (route === "POST agent-launches" && parts[2] === "redeem" && parts.length === 3) {
-      run(res, "launch_redeem", () => redeem(req));
-      return true;
-    }
-    if (route === "POST agents" && parts.length === 2 && deps.withOrchestrator) {
-      deps.withOrchestrator(req, res, (principal) =>
-        run(res, "cloud_agent_create", () => createCloudAgent(req, principal)),
-      );
-      return true;
-    }
-    if (
-      route === "POST agents" &&
-      parts[2] &&
-      parts[3] === "launches" &&
-      parts.length === 4 &&
-      deps.withOrchestrator
-    ) {
-      const agentId = parts[2];
-      deps.withOrchestrator(req, res, (principal) =>
-        run(res, "launch", () => launch(req, principal, agentId)),
-      );
-      return true;
-    }
-    if (
-      route === "GET cloud-agents" &&
-      parts[2] === "state" &&
-      parts.length === 3 &&
-      deps.withOrchestrator
-    ) {
-      deps.withOrchestrator(req, res, (principal) =>
-        run(res, "cloud_agent_state", () => cloudAgentStates(req, res, principal)),
-      );
-      return true;
-    }
-    if (route === "GET machines" && parts.length === 2) {
-      deps.withPrincipal(req, res, "agent.manage", ({ accountId }) =>
-        run(res, "machine_list", () => ({ machines: machineBindings.listMachines(accountId) })),
-      );
-      return true;
-    }
-    if (
-      /^(GET|PUT|DELETE) agents$/.test(route) &&
-      parts[2] &&
-      parts[3] === "machine" &&
-      parts.length === 4
-    ) {
-      const agentId = parts[2];
-      deps.withPrincipal(req, res, "agent.manage", (principal) =>
-        run(res, "machine_binding", () => machineOf(req, principal, agentId)),
-      );
-      return true;
-    }
-    if (route === "DELETE agents" && parts[2] && parts.length === 3) {
-      const agentId = parts[2];
-      deps.withPrincipal(req, res, "agent.manage", (principal) =>
-        run(res, "unbind", () => {
-          deps.unbindAgent(principal.accountId, agentId);
-          notifyCloudState(`unbind:${agentId}`);
-          audit(`ACCEPT unbind agent=${agentId} account=${principal.accountId}`);
-        }),
-      );
-      return true;
-    }
-    return false;
-  };
-}
+      };
 
-function safeDecode(part: string): string {
-  try {
-    return decodeURIComponent(part);
-  } catch {
-    return "";
-  }
+      for (;;) {
+        const states = yield* Effect.try({
+          try: () => cloudAgents.list(orchestratorId, timers.now()),
+          catch: toAgentApiDomainError,
+        });
+        if (
+          states.version !== since ||
+          Deferred.isDoneUnsafe(deps.stopping) ||
+          timers.monotonic() >= giveUpAtMs
+        ) {
+          return states;
+        }
+        const remainingMs = Math.max(1, Math.min(CLOUD_STATE_POLL_MS, giveUpAtMs - timers.monotonic()));
+        yield* waitOneCycle(remainingMs);
+      }
+    });
+
+  return Effect.gen(function* () {
+    yield* router.add(
+      "POST",
+      "/v1/agent-enrollments",
+      wrapRoute("enrollment_create", (request) =>
+        Effect.gen(function* () {
+          const jws = yield* readSignedRequest(request);
+          const signed = yield* Effect.tryPromise({
+            try: () =>
+              verifySelfSignedJws(jws, {
+                type: AGENT_JWS_TYPE.enrollmentRequest,
+                audience: deps.audience(),
+              }),
+            catch: toAgentApiDomainError,
+          });
+          const { agentId, displayName, platform, kind } = signed.payload;
+          if (agentId !== undefined && typeof agentId !== "string") {
+            return yield* Effect.fail(toAgentApiDomainError(invalidProof()));
+          }
+          if (kind !== undefined && kind !== "agent" && kind !== "machine") {
+            return yield* Effect.fail(
+              new ValidationError({
+                code: "INVALID_REQUEST",
+                message: "Request body is invalid",
+                retryable: false,
+              }),
+            );
+          }
+          const created = yield* Effect.try({
+            try: () =>
+              enrollments.create({
+                credentialId: signed.credentialId,
+                publicKeyJwk: signed.publicKeyJwk,
+                kind,
+                agentId,
+                displayName,
+                platform,
+                sourceAddress: deps.sourceAddress(rawIncomingMessage(request)),
+              }),
+            catch: toAgentApiDomainError,
+          });
+          audit(`ACCEPT enrollment_create credential=${signed.credentialId}`);
+          return created;
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "GET",
+      "/v1/agent-enrollments/by-code/:userCode",
+      wrapRoute("enrollment_review", (request) =>
+        Effect.gen(function* () {
+          const { userCode } = yield* HttpRouter.params;
+          const principal = yield* authClient(request, "agent.manage");
+          return yield* Effect.try({
+            try: () => enrollments.review(principal, userCode ?? ""),
+            catch: toAgentApiDomainError,
+          });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "POST",
+      "/v1/agent-enrollments/by-code/:userCode/approve",
+      wrapRoute("enrollment_approve", (request) =>
+        Effect.gen(function* () {
+          const { userCode } = yield* HttpRouter.params;
+          const principal = yield* authClient(request, "agent.manage");
+          yield* Effect.try({
+            try: () => {
+              enrollments.approve(principal, userCode ?? "");
+              audit(`ACCEPT enrollment_approve account=${principal.accountId}`);
+            },
+            catch: toAgentApiDomainError,
+          });
+          return {};
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "GET",
+      "/v1/agent-enrollments/:enrollmentId",
+      wrapRoute("enrollment_status", () =>
+        Effect.gen(function* () {
+          const { enrollmentId } = yield* HttpRouter.params;
+          return yield* Effect.try({
+            try: () => enrollments.status(enrollmentId ?? ""),
+            catch: toAgentApiDomainError,
+          });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "POST",
+      "/v1/agent-enrollments/:enrollmentId/confirm",
+      wrapRoute("enrollment_confirm", (request) =>
+        Effect.gen(function* () {
+          const { enrollmentId } = yield* HttpRouter.params;
+          const id = enrollmentId ?? "";
+          const jws = yield* readSignedRequest(request);
+          const publicKey = yield* Effect.try({
+            try: () => enrollments.publicKeyOf(id),
+            catch: toAgentApiDomainError,
+          });
+          const claims = yield* Effect.tryPromise({
+            try: () =>
+              verifyAgentJws(jws, {
+                type: AGENT_JWS_TYPE.enrollmentConfirm,
+                audience: deps.audience(),
+                publicKey,
+              }),
+            catch: toAgentApiDomainError,
+          });
+          const expected = claims["expectedAccountId"];
+          if (
+            claims["enrollmentId"] !== id ||
+            (expected !== undefined && typeof expected !== "string")
+          ) {
+            return yield* Effect.fail(toAgentApiDomainError(invalidProof()));
+          }
+          const { firstTime, displayName, ...enrolled } = yield* Effect.try({
+            try: () => enrollments.confirm(id, expected),
+            catch: toAgentApiDomainError,
+          });
+          if (firstTime) {
+            audit(`ACCEPT activate agent=${enrolled.agentId} credential=${enrolled.credentialId}`);
+            deps.onEnrolled({ ...enrolled, displayName });
+          }
+          return enrolled;
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "POST",
+      "/v1/agent-launches/redeem",
+      wrapRoute("launch_redeem", (request) =>
+        Effect.gen(function* () {
+          const jws = yield* readSignedRequest(request);
+          const signed = yield* Effect.tryPromise({
+            try: () =>
+              verifySelfSignedJws(jws, {
+                type: AGENT_JWS_TYPE.launchRedeem,
+                audience: deps.audience(),
+              }),
+            catch: toAgentApiDomainError,
+          });
+          const { launchGrant } = signed.payload;
+          if (typeof launchGrant !== "string") {
+            return yield* Effect.fail(toAgentApiDomainError(invalidProof()));
+          }
+          const redeemed = yield* Effect.try({
+            try: () =>
+              registry.redeemLaunch({
+                launchGrant,
+                credentialId: signed.credentialId,
+                publicKeyJwk: signed.publicKeyJwk,
+                nowMs: timers.now(),
+              }),
+            catch: toAgentApiDomainError,
+          });
+          audit(`ACCEPT launch_redeem agent=${redeemed.agentId} credential=${redeemed.credentialId}`);
+          return redeemed;
+        }),
+      ),
+    );
+
+    if (deps.authenticateOrchestrator) {
+      yield* router.add(
+        "POST",
+        "/v1/agents",
+        wrapRoute("cloud_agent_create", (request) =>
+          Effect.gen(function* () {
+            const principal = yield* authOrchestrator(request);
+            const body = yield* readEffectJsonBody(request, CreateCloudAgentBodySchema, {
+              maxBytes: MAX_BODY_BYTES,
+              timeoutMs: BODY_TIMEOUT_MS,
+            });
+            const agentId = cloudAgentId(principal, body.requestId);
+            yield* Effect.try({
+              try: () =>
+                cloudAgents.create(
+                  {
+                    agentId,
+                    accountId: body.accountId,
+                    displayName: displayText(body.displayName, "云端 Agent"),
+                    orchestratorId: principal.orchestratorId,
+                  },
+                  timers.now(),
+                ),
+              catch: toAgentApiDomainError,
+            });
+            notifyCloudState(`create:${agentId}`);
+            audit(`ACCEPT cloud_agent_create agent=${agentId} by=${principal.orchestratorId}`);
+            return { agentId };
+          }),
+        ),
+      );
+
+      yield* router.add(
+        "POST",
+        "/v1/agents/:agentId/launches",
+        wrapRoute("launch", (request) =>
+          Effect.gen(function* () {
+            const { agentId } = yield* HttpRouter.params;
+            const principal = yield* authOrchestrator(request);
+            const launchReq: LaunchRequest = yield* readEffectJsonBody(request, LaunchRequestSchema, {
+              maxBytes: MAX_BODY_BYTES,
+              timeoutMs: BODY_TIMEOUT_MS,
+            });
+            const created = yield* Effect.try({
+              try: () => registry.createLaunch(agentId ?? "", launchReq, timers.now()),
+              catch: toAgentApiDomainError,
+            });
+            notifyCloudState(`launch:${agentId}`);
+            audit(
+              `ACCEPT launch agent=${agentId} previous=${launchReq.previousInstance} data=${launchReq.dataOrigin} by=${principal.orchestratorId}`,
+            );
+            return created;
+          }),
+        ),
+      );
+
+      yield* router.add(
+        "GET",
+        "/v1/cloud-agents/state",
+        wrapRoute("cloud_agent_state", (request) =>
+          Effect.gen(function* () {
+            const principal = yield* authOrchestrator(request);
+            return yield* waitCloudAgentStates(request, principal);
+          }),
+        ),
+      );
+    }
+
+    yield* router.add(
+      "GET",
+      "/v1/machines",
+      wrapRoute("machine_list", (request) =>
+        Effect.gen(function* () {
+          const { accountId } = yield* authClient(request, "agent.manage");
+          return yield* Effect.try({
+            try: () => ({ machines: machineBindings.listMachines(accountId) }),
+            catch: toAgentApiDomainError,
+          });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "GET",
+      "/v1/agents/:agentId/machine",
+      wrapRoute("machine_binding", (request) =>
+        Effect.gen(function* () {
+          const { agentId } = yield* HttpRouter.params;
+          const { accountId } = yield* authClient(request, "agent.manage");
+          return yield* Effect.try({
+            try: () => {
+              registry.requireUsable(accountId, agentId ?? "");
+              const binding = machineBindings.forAgent(agentId ?? "");
+              return { binding: binding && toView(binding) };
+            },
+            catch: toAgentApiDomainError,
+          });
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "PUT",
+      "/v1/agents/:agentId/machine",
+      wrapRoute("machine_binding", (request) =>
+        Effect.gen(function* () {
+          const { agentId } = yield* HttpRouter.params;
+          const { accountId } = yield* authClient(request, "agent.manage");
+          const bindReq: BindMachineRequest = yield* readEffectJsonBody(
+            request,
+            BindMachineRequestSchema,
+            { maxBytes: MAX_BODY_BYTES, timeoutMs: BODY_TIMEOUT_MS },
+          );
+          const binding = yield* Effect.try({
+            try: () => machineBindings.bind(accountId, agentId ?? "", bindReq, timers.now()),
+            catch: toAgentApiDomainError,
+          });
+          audit(`ACCEPT machine_bind agent=${agentId} machine=${binding.machineId} account=${accountId}`);
+          return { binding: toView(binding) };
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "DELETE",
+      "/v1/agents/:agentId/machine",
+      wrapRoute("machine_binding", (request) =>
+        Effect.gen(function* () {
+          const { agentId } = yield* HttpRouter.params;
+          const { accountId } = yield* authClient(request, "agent.manage");
+          yield* Effect.try({
+            try: () => {
+              machineBindings.unbind(accountId, agentId ?? "");
+              audit(`ACCEPT machine_unbind agent=${agentId} account=${accountId}`);
+            },
+            catch: toAgentApiDomainError,
+          });
+          return { binding: null };
+        }),
+      ),
+    );
+
+    yield* router.add(
+      "DELETE",
+      "/v1/agents/:agentId",
+      wrapRoute("unbind", (request) =>
+        Effect.gen(function* () {
+          const { agentId } = yield* HttpRouter.params;
+          const principal = yield* authClient(request, "agent.manage");
+          yield* Effect.try({
+            try: () => {
+              deps.unbindAgent(principal.accountId, agentId ?? "");
+              notifyCloudState(`unbind:${agentId}`);
+              audit(`ACCEPT unbind agent=${agentId} account=${principal.accountId}`);
+            },
+            catch: toAgentApiDomainError,
+          });
+          return {};
+        }),
+      ),
+    );
+  });
 }

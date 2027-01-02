@@ -14,7 +14,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import * as http from "node:http";
-import type { Socket } from "node:net";
+import { isIP, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { URL } from "node:url";
@@ -85,16 +85,23 @@ import { makeMachineTicketSigner, type MachineTicketSigner } from "@starlink/mac
 import { openPlatform, platformLive, type PlatformLayer } from "@starlink/platform";
 import { makeStarlinkLoggerLayer } from "@starlink/platform/config";
 import {
+  AuthError,
+  RateLimitError,
+  ValidationError,
+  fromProtocolInvariantError,
+  type StarlinkDomainError,
+} from "@starlink/platform/domainErrors";
+import {
   HttpRouter,
   acquireEffectHttpServer,
   jsonHttpResponse,
   makeMetricsHttpHandler,
+  readEffectTextBody,
   routerToHttpApp,
 } from "@starlink/platform/effectHttp";
 import {
   formatRawHttpResponseHead,
   parseRequestUrl,
-  readBoundedBodyEffect,
 } from "@starlink/platform/httpSecurity";
 import {
   gatewayActiveNorthSessions,
@@ -123,7 +130,7 @@ import {
 } from "@starlink/platform/wireSchemas";
 import { makeWebSocketTunnel } from "@starlink/tunnel-forward/webSocketTunnel";
 import { EnrollmentService } from "./agentEnrollment.ts";
-import { makeAgentHttpApi } from "./agentHttpApi.ts";
+import { registerAgentHttpRoutes } from "./agentHttpApi.ts";
 import type { CredentialEnded } from "./agentRegistry.ts";
 import { invalidProof, verifySelfSignedJws } from "./agentSignatures.ts";
 import { authHttpStatus, authenticateBearer, type ClientAuthenticator } from "@starlink/access-tokens";
@@ -305,11 +312,11 @@ export async function startLiveGatewayServer(opts: {
     ),
   );
   const { timers, random } = await runtime.runPromise(openPlatform);
-  const cloudStatePubSub = Effect.runSync(PubSub.sliding<string>(256));
+  const cloudStatePubSub = await runtime.runPromise(PubSub.sliding<string>(256));
   const notifyCloudState = (reason: string): void => {
     PubSub.publishUnsafe(cloudStatePubSub, reason);
   };
-  const northboundEventsPubSub = Effect.runSync(
+  const northboundEventsPubSub = await runtime.runPromise(
     PubSub.sliding<{ readonly ws: WebSocket; readonly frame: NorthboundDownlinkFrame }>(1024),
   );
   const onlineLeaseMs = opts.onlineLeaseMs ?? 30_000;
@@ -364,7 +371,7 @@ export async function startLiveGatewayServer(opts: {
     allowLoopbackDirect: () => isLoopbackOrigin(audience),
   });
 
-  const stopping = new AbortController();
+  const stoppingDeferred = Deferred.makeUnsafe<void>();
 
   const controlSessions = new Map<string, RemoteAgentControlSession>();
   const dataSocketsByAgent = new Map<
@@ -414,7 +421,7 @@ export async function startLiveGatewayServer(opts: {
   /** 不论连接因何结束，在途请求的结果都是未知，不能把结束的原因当作 Host 的答复。 */
   const failPendingRpcs = (session: RemoteAgentControlSession, { message }: ProtocolInvariantError): void => {
     const err = new ProtocolInvariantError("AGENT_TRANSPORT_INTERRUPTED", message, true);
-    for (const d of session.pendingRpcs.values()) Effect.runSync(Deferred.fail(d, err));
+    for (const d of session.pendingRpcs.values()) Deferred.doneUnsafe(d, Exit.fail(err));
     session.pendingRpcs.clear();
   };
 
@@ -435,12 +442,15 @@ export async function startLiveGatewayServer(opts: {
     );
   }
 
+  let closingServer = false;
   const retireControlSession = (
     session: RemoteAgentControlSession,
     err: ProtocolInvariantError,
   ): void => {
-    void runtime.runFork(FiberMap.remove(southHeartbeatFibers, session.agentId));
-    void runtime.runFork(Scope.close(session.scope, Exit.void));
+    if (!closingServer) {
+      void runtime.runFork(FiberMap.remove(southHeartbeatFibers, session.agentId));
+      void runtime.runFork(Scope.close(session.scope, Exit.void));
+    }
     session.handle.active = false;
     failPendingRpcs(session, err);
   };
@@ -512,7 +522,7 @@ export async function startLiveGatewayServer(opts: {
   const initiatePodDrain: LiveGatewayServerHandle["initiatePodDrain"] = (nowMs = timers.now()) => {
     const res = podDrain.initiateDrain(nowMs);
     if (res.newlyEntered) {
-      stopping.abort();
+      Deferred.doneUnsafe(stoppingDeferred, Exit.void);
       directory.markGatewayDraining({
         clusterId,
         gatewayId,
@@ -667,10 +677,16 @@ export async function startLiveGatewayServer(opts: {
     opts.maxNorthboundConnections ?? DEFAULT_MAX_NORTHBOUND_CONNS_GLOBAL;
   let pendingSouthHandshakes = 0;
   const sourceAddress = (req: http.IncomingMessage): string => {
-    const forwarded = opts.trustForwardedFor
-      ? String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1)?.trim()
-      : undefined;
-    return forwarded || (req.socket.remoteAddress ?? "unknown");
+    if (opts.trustForwardedFor) {
+      const rawHeader = req.headers["x-forwarded-for"];
+      const rawText = Array.isArray(rawHeader) ? rawHeader.at(-1) : rawHeader;
+      const candidate = typeof rawText === "string" ? rawText.split(",").at(-1)?.trim() ?? "" : "";
+      if (candidate.length > 0 && candidate.length <= 64 && isIP(candidate) !== 0) {
+        return candidate;
+      }
+    }
+    const remote = req.socket.remoteAddress ?? "unknown";
+    return remote.length <= 64 && !/[\s\x00-\x1f\x7f]/.test(remote) ? remote : "unknown";
   };
 
   const sendJson = (ws: WebSocket, frame: unknown): void => {
@@ -790,7 +806,7 @@ export async function startLiveGatewayServer(opts: {
     }).pipe(Scope.provide(serverScope)),
   );
   const dispatchReady = (agentId: string): void => {
-    if (opts.disableAutoDispatchForTest) return;
+    if (closingServer || opts.disableAutoDispatchForTest) return;
     void runtime.runPromise(dispatcher.dispatchReady(agentId)).catch(() => {});
   };
 
@@ -812,33 +828,32 @@ export async function startLiveGatewayServer(opts: {
     maxPayload: 256 * 1024,
   });
 
-  /** 所有 HTTP 入口共用：先验证身份和权限，通过后才处理请求。 */
+  const authenticateClient = (
+    authorizationHeader: string | undefined,
+    required: ClientScope | null,
+  ): Effect.Effect<ClientPrincipal, ProtocolInvariantError> =>
+    authenticateBearer(opts.clientAuthenticator, authorizationHeader).pipe(
+      Effect.tap((principal) =>
+        Effect.try({
+          try: () => assertScope(principal, required, timers.now()),
+          catch: (err) => err as ProtocolInvariantError,
+        }),
+      ),
+    );
+
+  /** 仅用于 `/a/{agentId}/*` 原始流式反向隧道入口的鉴权包装。 */
   const withPrincipal = (
     req: http.IncomingMessage,
     res: http.ServerResponse,
     required: ClientScope | null,
     handle: (principal: ClientPrincipal) => void,
-  ): void =>
-    whenAuthenticated(
-      res,
-      authenticateBearer(opts.clientAuthenticator, req.headers.authorization).pipe(
-        Effect.tap((principal) =>
-          Effect.try({
-            try: () => assertScope(principal, required, timers.now()),
-            catch: (err) => err as ProtocolInvariantError,
-          }),
-        ),
-      ),
-      handle,
-    );
-
-  const whenAuthenticated = <Principal>(
-    res: http.ServerResponse,
-    authentication: Effect.Effect<Principal, ProtocolInvariantError>,
-    handle: (principal: Principal) => void,
   ): void => {
+    if (closingServer) {
+      res.destroy();
+      return;
+    }
     void runtime
-      .runPromise(Effect.exit(authentication))
+      .runPromise(Effect.exit(authenticateClient(req.headers.authorization, required)))
       .then((exit) => {
         if (exit._tag === "Success") {
           handle(exit.value);
@@ -872,143 +887,49 @@ export async function startLiveGatewayServer(opts: {
     dialBudgetMs: endpointDialBudgetMs,
   });
 
-  const issueTicketFor = (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    principal: ClientPrincipal,
-  ): void => {
-    if (!wsTicketAccountLimiter.tryAcquire(principal.accountId, timers.monotonic())) {
-      res.writeHead(429, {
-        "Content-Type": "application/json",
-        "Retry-After": "5",
-        Connection: "close",
-      });
-      res.end(
-        JSON.stringify({
-          code: "TOO_MANY_REQUESTS",
-          message: "Too many wsTicket requests for this account",
-          retryable: true,
-        }),
-      );
-      req.destroy();
-      return;
+  const toWsTicketDomainError = (err: unknown): StarlinkDomainError => {
+    if (err instanceof ProtocolInvariantError) {
+      if (err.code === "TOO_MANY_REQUESTS") {
+        return new RateLimitError({ code: err.code, message: err.message, retryable: err.retryable });
+      }
+      if (authHttpStatus(err) !== null) {
+        return new AuthError({ code: err.code, message: err.message, retryable: err.retryable });
+      }
+      return fromProtocolInvariantError(err);
     }
-    void runtime
-      .runPromise(
-        readBoundedBodyEffect(req, {
-          maxBytes: PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES,
-          timeoutMs: WS_TICKET_BODY_TIMEOUT_MS,
-        }),
-      )
-      .then((rawBody) => {
-        if (res.destroyed) return;
-        const parsedRes = safeParseJsonText(rawBody, PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES);
-        if (!parsedRes.ok) {
-          throw new ProtocolInvariantError(
-            "INVALID_WS_TICKET_REQUEST",
-            parsedRes.reason,
-            false,
-          );
-        }
-        const parsed = parsedRes.value as Partial<IssueWsTicketRequest> | null;
-        if (
-          !parsed ||
-          typeof parsed !== "object" ||
-          Array.isArray(parsed) ||
-          typeof parsed.deviceId !== "string"
-        ) {
-          throw new ProtocolInvariantError(
-            "INVALID_WS_TICKET_REQUEST",
-            "deviceId must be a non-empty string",
-            false,
-          );
-        }
-        assertRoutingIdentifierBounds("deviceId", parsed.deviceId);
-        if (
-          parsed.platform !== undefined &&
-          !["ios", "android", "web", "desktop"].includes(parsed.platform)
-        ) {
-          throw new ProtocolInvariantError(
-            "INVALID_WS_TICKET_PLATFORM",
-            "Unsupported client platform",
-            false,
-          );
-        }
-        assertSupportedProtocol(parsed.protocolVersion);
-        const nowMs = timers.now();
-        const issued: IssueWsTicketResponse = {
-          ...kernel.issueWsTicket({ principal, deviceId: parsed.deviceId, nowMs }),
-          accountId: principal.accountId,
-          authorizationTtlMs: Math.max(0, principal.expiresAtMs - nowMs),
-        };
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify(issued));
-      })
-      .catch((err: unknown) => {
-        if (res.destroyed || res.headersSent) return;
-        const code = err instanceof ProtocolInvariantError ? err.code : "";
-        const status =
-          code === "REQUEST_BODY_TOO_LARGE"
-            ? 413
-            : code === "REQUEST_BODY_TIMEOUT"
-              ? 408
-              : code === "TOO_MANY_REQUESTS"
-                ? 429
-                : 400;
-        res.writeHead(status, {
-          "Content-Type": "application/json",
-          Connection: "close",
-          ...(status === 429 ? { "Retry-After": "5" } : {}),
-        });
-        res.end(JSON.stringify(toWireError(err)));
-        if (status === 413 || status === 408) req.destroy();
-      });
+    return new ValidationError({
+      code: "INVALID_WS_TICKET_REQUEST",
+      message: err instanceof Error ? err.message : String(err),
+      retryable: false,
+    });
   };
 
-  const agentApi = makeAgentHttpApi({
-    enrollments: new EnrollmentService({
-      registry: kernel.registry,
-      cellRoutingChar: opts.cellRoutingChar,
-      now: timers.now,
-      monotonic: timers.monotonic,
-      maxPendingEnrollments: opts.maxPendingEnrollments,
-    }),
-    audience: () => audience,
-    sourceAddress,
-    withPrincipal,
-    withOrchestrator:
-      opts.orchestratorAuthenticator &&
-      ((req, res, handle) =>
-        whenAuthenticated(
-          res,
-          authenticateBearer(opts.orchestratorAuthenticator!, req.headers.authorization),
-          handle,
-        )),
-    registry: kernel.registry,
-    cloudAgents: kernel.cloudAgents,
-    cloudStatePubSub,
-    stopping: stopping.signal,
-    timers,
-    machineBindings: kernel.machineBindings,
-    unbindAgent: (accountId, agentId) => {
-      kernel.revokeAgentCredential(accountId, agentId);
-      notifyCloudState(`unbind:${agentId}`);
-    },
-    onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
-      kernel.onPushSignals([
+  const wsTicketErrorToHttp = (err: StarlinkDomainError) => {
+    const authStatus = authHttpStatus(new ProtocolInvariantError(err.code, err.message, err.retryable));
+    const status =
+      authStatus ??
+      (err.code === "REQUEST_BODY_TOO_LARGE"
+        ? 413
+        : err.code === "REQUEST_BODY_TIMEOUT"
+          ? 408
+          : err.code === "TOO_MANY_REQUESTS" || err._tag === "RateLimitError"
+            ? 429
+            : 400);
+    return Effect.succeed(
+      jsonHttpResponse(
+        { code: err.code, message: err.message, retryable: err.retryable },
         {
-          pushId: `enrolled:${credentialId}`,
-          accountId,
-          agentId,
-          conversationId: "",
-          convSeq: 0,
-          pts: 0,
-          priority: "security_notice",
-          summary: `新机器已接入：${displayName}`,
+          status,
+          headers: {
+            connection: "close",
+            ...(status === 401 ? { "www-authenticate": "Bearer" } : {}),
+            ...(status === 429 ? { "retry-after": "5" } : {}),
+            ...(status === 503 ? { "retry-after": "3" } : {}),
+          },
         },
-      ]),
-    audit: (line) => securityGate.recordAudit(line),
-  });
+      ),
+    );
+  };
 
   const gatewayHttpRouter = await runtime.runPromise(
     Effect.gen(function* () {
@@ -1035,10 +956,132 @@ export async function startLiveGatewayServer(opts: {
             : {}),
         }),
       );
+      yield* router.add("POST", "/v1/ws-tickets", (request) =>
+        Effect.gen(function* () {
+          const principal = yield* authenticateClient(request.headers["authorization"], null).pipe(
+            Effect.mapError(toWsTicketDomainError),
+          );
+          if (!wsTicketAccountLimiter.tryAcquire(principal.accountId, timers.monotonic())) {
+            return yield* Effect.fail(
+              new RateLimitError({
+                code: "TOO_MANY_REQUESTS",
+                message: "Too many wsTicket requests for this account",
+                retryable: true,
+              }),
+            );
+          }
+          const rawBody = yield* readEffectTextBody(request, {
+            maxBytes: PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES,
+            timeoutMs: WS_TICKET_BODY_TIMEOUT_MS,
+          });
+          const parsedRes = safeParseJsonText(rawBody, PROTOCOL_LIMITS.MAILBOX_MAX_COMMAND_BYTES);
+          if (!parsedRes.ok) {
+            return yield* Effect.fail(
+              new ValidationError({
+                code: "INVALID_WS_TICKET_REQUEST",
+                message: parsedRes.reason,
+                retryable: false,
+              }),
+            );
+          }
+          const parsed = parsedRes.value as Partial<IssueWsTicketRequest> | null;
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            Array.isArray(parsed) ||
+            typeof parsed.deviceId !== "string"
+          ) {
+            return yield* Effect.fail(
+              new ValidationError({
+                code: "INVALID_WS_TICKET_REQUEST",
+                message: "deviceId must be a non-empty string",
+                retryable: false,
+              }),
+            );
+          }
+          const issued: IssueWsTicketResponse = yield* Effect.try({
+            try: () => {
+              assertRoutingIdentifierBounds("deviceId", parsed.deviceId!);
+              if (
+                parsed.platform !== undefined &&
+                !["ios", "android", "web", "desktop"].includes(parsed.platform)
+              ) {
+                throw new ProtocolInvariantError(
+                  "INVALID_WS_TICKET_PLATFORM",
+                  "Unsupported client platform",
+                  false,
+                );
+              }
+              assertSupportedProtocol(parsed.protocolVersion);
+              const nowMs = timers.now();
+              return {
+                ...kernel.issueWsTicket({ principal, deviceId: parsed.deviceId!, nowMs }),
+                accountId: principal.accountId,
+                authorizationTtlMs: Math.max(0, principal.expiresAtMs - nowMs),
+              };
+            },
+            catch: toWsTicketDomainError,
+          });
+          return jsonHttpResponse(issued, { status: 200, headers: { "cache-control": "no-store" } });
+        }).pipe(
+          Effect.withSpan("gateway.http.ws_ticket"),
+          Effect.catchTags({
+            AuthError: wsTicketErrorToHttp,
+            RateLimitError: wsTicketErrorToHttp,
+            ValidationError: wsTicketErrorToHttp,
+            MailboxError: wsTicketErrorToHttp,
+            TunnelError: wsTicketErrorToHttp,
+            MachineError: wsTicketErrorToHttp,
+            ControlPlaneError: wsTicketErrorToHttp,
+          }),
+        ),
+      );
+
+      yield* registerAgentHttpRoutes(router, {
+        enrollments: new EnrollmentService({
+          registry: kernel.registry,
+          cellRoutingChar: opts.cellRoutingChar,
+          now: timers.now,
+          monotonic: timers.monotonic,
+          maxPendingEnrollments: opts.maxPendingEnrollments,
+        }),
+        audience: () => audience,
+        sourceAddress,
+        authenticateClient,
+        authenticateOrchestrator:
+          opts.orchestratorAuthenticator &&
+          ((authHeader) => authenticateBearer(opts.orchestratorAuthenticator!, authHeader)),
+        registry: kernel.registry,
+        cloudAgents: kernel.cloudAgents,
+        cloudStatePubSub,
+        stopping: stoppingDeferred,
+        timers,
+        machineBindings: kernel.machineBindings,
+        unbindAgent: (accountId, agentId) => {
+          kernel.revokeAgentCredential(accountId, agentId);
+          notifyCloudState(`unbind:${agentId}`);
+        },
+        onEnrolled: ({ accountId, agentId, credentialId, displayName }) =>
+          kernel.onPushSignals([
+            {
+              pushId: `enrolled:${credentialId}`,
+              accountId,
+              agentId,
+              conversationId: "",
+              convSeq: 0,
+              pts: 0,
+              priority: "security_notice",
+              summary: `新机器已接入：${displayName}`,
+            },
+          ]),
+        audit: (line) => securityGate.recordAudit(line),
+      });
+
       return router;
     }),
   );
 
+  /** 控制面 HTTP 接口已全部迁入 `gatewayHttpRouter`，此处仅保留 `/a/{agentId}/*` 原始流式反向隧道。 */
   const gatewayRawIntercept = (
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -1050,11 +1093,7 @@ export async function startLiveGatewayServer(opts: {
       );
       return true;
     }
-    if (req.method === "POST" && reqUrl.pathname === "/v1/ws-tickets") {
-      withPrincipal(req, res, null, (principal) => issueTicketFor(req, res, principal));
-      return true;
-    }
-    return agentApi(req, res, reqUrl.pathname);
+    return false;
   };
 
   /** 同一凭证的旧进程若仍在运行，则保留旧连接；没有应答才由新进程接管。 */
@@ -1408,16 +1447,17 @@ export async function startLiveGatewayServer(opts: {
         updater?.(frame.hostEventLogId, session.handle.headPts);
 
         if (frame.ok) {
-          Effect.runSync(
-            Deferred.succeed(pending, {
+          Deferred.doneUnsafe(
+            pending,
+            Exit.succeed({
               hostEventLogId: frame.hostEventLogId,
               result: frame.result,
             }),
           );
         } else {
-          Effect.runSync(
-            Deferred.fail(
-              pending,
+          Deferred.doneUnsafe(
+            pending,
+            Exit.fail(
               new ProtocolInvariantError(
                 frame.error.code,
                 frame.error.message,
@@ -1449,7 +1489,9 @@ export async function startLiveGatewayServer(opts: {
         controlSessions.delete(agentId);
       }
       kernel.disconnectAgent(agentId, handle.connectionGeneration);
-      runtime.runFork(setGauge(gatewayActiveSouthSessions, controlSessions.size));
+      if (!closingServer) {
+        runtime.runFork(setGauge(gatewayActiveSouthSessions, controlSessions.size));
+      }
       notifyCloudState(`south_disconnect:${agentId}`);
     });
 
@@ -1463,16 +1505,18 @@ export async function startLiveGatewayServer(opts: {
       connId,
     };
     sendJson(ws, welcome);
-    runtime.runFork(
-      Effect.gen(function* () {
-        yield* incrementCounter(gatewaySouthHandshakesTotal);
-        yield* setGauge(gatewayActiveSouthSessions, controlSessions.size);
-      }).pipe(
-        Effect.withSpan("south.handshake", {
-          attributes: { connectionGeneration: handle.connectionGeneration },
-        }),
-      ),
-    );
+    if (!closingServer) {
+      runtime.runFork(
+        Effect.gen(function* () {
+          yield* incrementCounter(gatewaySouthHandshakesTotal);
+          yield* setGauge(gatewayActiveSouthSessions, controlSessions.size);
+        }).pipe(
+          Effect.withSpan("south.handshake", {
+            attributes: { connectionGeneration: handle.connectionGeneration },
+          }),
+        ),
+      );
+    }
     notifyCloudState(`south_connect:${agentId}`);
 
     dispatchReady(agentId);
@@ -1526,7 +1570,9 @@ export async function startLiveGatewayServer(opts: {
           expectedBootId: gatewayBootId,
           expectedConnId: dataConnId,
         });
-        void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, timers.monotonic())).catch(() => {});
+        if (!closingServer) {
+          void runtime.runPromise(pool.invalidateBrokenTunnel(tunnel, timers.monotonic())).catch(() => {});
+        }
       },
     });
     const tunnel: ForwardTunnel = {
@@ -1697,10 +1743,23 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
 
-      if (
-        (northboundSocketsByAccount.get(session.accountId)?.size ?? 0) >=
-        maxNorthboundConnectionsPerAccount
-      ) {
+      if (closingServer) {
+        kernel.disconnectDevice(session);
+        socket.destroy();
+        return;
+      }
+      const admitted = runtime.runSync(
+        Effect.tx(
+          Effect.gen(function* () {
+            const cur = yield* TxHashMap.get(northboundConnCountsTx, session.accountId);
+            const count = Option.isSome(cur) ? cur.value : 0;
+            if (count >= maxNorthboundConnectionsPerAccount) return false;
+            yield* TxHashMap.set(northboundConnCountsTx, session.accountId, count + 1);
+            return true;
+          }),
+        ),
+      );
+      if (!admitted) {
         kernel.disconnectDevice(session);
         socket.end(
           formatRawHttpResponseHead(429, "Too Many Requests", {
@@ -1712,8 +1771,33 @@ export async function startLiveGatewayServer(opts: {
         return;
       }
 
+      let slotReleased = false;
+      const releaseNorthboundSlot = (): void => {
+        if (slotReleased) return;
+        slotReleased = true;
+        if (closingServer) return;
+        runtime.runSync(
+          Effect.tx(
+            Effect.gen(function* () {
+              const cur = yield* TxHashMap.get(northboundConnCountsTx, session.accountId);
+              if (Option.isSome(cur) && cur.value > 1) {
+                yield* TxHashMap.set(northboundConnCountsTx, session.accountId, cur.value - 1);
+              } else {
+                yield* TxHashMap.remove(northboundConnCountsTx, session.accountId);
+              }
+            }),
+          ),
+        );
+      };
+      // 防止 upgrade 握手半路断开导致 TxHashMap 槽位泄漏。
+      socket.once("close", releaseNorthboundSlot);
+
       wssNorthbound.handleUpgrade(req, socket, head, (ws) => {
         ws.on("error", () => {});
+        if (closingServer) {
+          ws.terminate();
+          return;
+        }
         clientWsRef = ws;
         let accSet = northboundSocketsByAccount.get(session.accountId);
         if (!accSet) {
@@ -1721,18 +1805,6 @@ export async function startLiveGatewayServer(opts: {
           northboundSocketsByAccount.set(session.accountId, accSet);
         }
         accSet.add(ws);
-        runtime.runFork(
-          Effect.tx(
-            Effect.gen(function* () {
-              const cur = yield* TxHashMap.get(northboundConnCountsTx, session.accountId);
-              yield* TxHashMap.set(
-                northboundConnCountsTx,
-                session.accountId,
-                Option.isSome(cur) ? cur.value + 1 : 1,
-              );
-            }),
-          ),
-        );
         runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
         const clientOutputRelay = new BoundedOutputRelay<OutputStreamFrame>({
           clock: timers.clock,
@@ -1749,16 +1821,17 @@ export async function startLiveGatewayServer(opts: {
 
         // 每条北向连接拥有独立 Scope + FiberSet + Semaphore：连接关闭即自动中断全部在途 RPC 与定时器。
         const connScope = Scope.forkUnsafe(serverScope);
-        const connRpcFibers = Effect.runSync(
+        const connRpcFibers = runtime.runSync(
           FiberSet.make<void, never>().pipe(Scope.provide(connScope)),
         );
         const rpcSlots = Semaphore.makeUnsafe(maxNorthboundInFlightRpcs);
 
         /** 授权到期即断开；续期后重新计时。 */
-        const expiryFiber = Effect.runSync(
+        const expiryFiber = runtime.runSync(
           FiberHandle.make<void, never>().pipe(Scope.provide(connScope)),
         );
         const armExpiryTimer = (): void => {
+          if (closingServer) return;
           if (ws.readyState !== ws.OPEN) {
             runtime.runFork(FiberHandle.clear(expiryFiber));
             return;
@@ -1786,21 +1859,12 @@ export async function startLiveGatewayServer(opts: {
           if (accSet && accSet.size === 0) {
             northboundSocketsByAccount.delete(session.accountId);
           }
-          runtime.runFork(
-            Effect.tx(
-              Effect.gen(function* () {
-                const cur = yield* TxHashMap.get(northboundConnCountsTx, session.accountId);
-                if (Option.isSome(cur) && cur.value > 1) {
-                  yield* TxHashMap.set(northboundConnCountsTx, session.accountId, cur.value - 1);
-                } else {
-                  yield* TxHashMap.remove(northboundConnCountsTx, session.accountId);
-                }
-              }),
-            ),
-          );
+          releaseNorthboundSlot();
           clientOutputRelay.close();
-          runtime.runFork(Scope.close(connScope, Exit.void));
-          runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
+          if (!closingServer) {
+            runtime.runFork(Scope.close(connScope, Exit.void));
+            runtime.runFork(setGauge(gatewayActiveNorthSessions, wssNorthbound.clients.size));
+          }
           // B2：按连接注销，旧连接迟到的关闭不会影响同一设备的新连接。
           kernel.disconnectDevice(session);
         });
@@ -2117,6 +2181,7 @@ export async function startLiveGatewayServer(opts: {
             }),
           );
 
+          if (closingServer) return;
           runtime.runFork(FiberSet.run(connRpcFibers, dispatchRpc));
         });
       });
@@ -2361,7 +2426,8 @@ export async function startLiveGatewayServer(opts: {
     callSouthControlRpcForTest: (agentId, accountId, method, params) =>
       runtime.runPromise(callRemoteHostRpc(agentId, accountId, method, params)),
     close: async () => {
-      stopping.abort();
+      closingServer = true;
+      Deferred.doneUnsafe(stoppingDeferred, Exit.void);
       for (const pool of forwardPoolsByAgent.values()) {
         await runtime.runPromise(pool.shutdown()).catch(() => {});
       }
